@@ -178,7 +178,7 @@ class _LoopHooks(object):
         try:
             subprocess.run([sys.executable, str(SCRIPT_DIR / "factory.py"), "gate", "open", "--name",
                             "%s stopped" % self.piece, "--question", str(question), "--recommend",
-                            "Give it more rounds or stop it.", "--node", self.piece, "--build",
+                            "Give it more tries, or stop it.", "--node", self.piece, "--build",
                             self.owner.build_name], capture_output=True, text=True, timeout=60,
                            env=dict(os.environ, FACTORY_BUILD=self.owner.build_name,
                                     FACTORY_ONE_WAIT_LINE="1"))

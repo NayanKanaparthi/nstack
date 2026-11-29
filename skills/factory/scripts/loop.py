@@ -862,7 +862,7 @@ class _Loop(object):
         options.append("")
         head = "%s stopped because %s." % (self.name, why)
         for middle in options:
-            for tail in ("Do you want more attempts, to stop it, or to change a rule?",
+            for tail in ("Do you want to give it more tries, stop it, or change what done means?",
                          "What should happen next?"):
                 text = " ".join(part for part in (head, middle, tail) if part)
                 if plain(text):

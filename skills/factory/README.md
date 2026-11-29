@@ -61,6 +61,37 @@ To watch it work, ask: "open the factory dashboard". You see what needs you, whe
 
 You rarely type a command. Claude runs them for you. They are all listed in [REFERENCE.md](REFERENCE.md) if you want to run them by hand.
 
+## Your first ten minutes
+
+1. **Install** nstack in a Claude Code session (two commands, see [Part of nstack](#part-of-nstack)).
+2. **Open your project** in Claude Code. It should be a git project with at least one test you can run.
+3. **Set it up.** Say: "Set up the factory for this project." Claude creates the settings file, picks your models and runs a readiness check. If something is missing, it tells you what in plain words. If you only have Claude Code, say so; there is a setup for that.
+4. **Ask for something small first.** Say: "Use the factory to add <one small feature>." Read the plan it shows you (the goals and how each one will be proven) and say yes or ask for changes.
+5. **Watch it.** Say: "open the factory dashboard". It shows what needs you, how far along the build is, and every piece being built.
+6. **Answer when asked.** If a piece gets stuck, Factory asks one plain question. Answer it in your Claude Code chat, for example "give it more tries" or "stop it".
+
+Good to know:
+
+- Factory saves approved work to your current git branch as commits named like "factory: <piece> approved". It never pushes and never releases without your yes.
+- It adds a settings file (`factory.json`) and your plan files to the project. Keep them or commit them; they hold no secrets.
+- Everything stays on your computer. Your builds are shown only on your own dashboard.
+
+## Words you will see
+
+| Word | Meaning |
+|---|---|
+| Build | One request you gave Factory, from plan to finish. |
+| Goal | Something the finished work must do, written in plain words. |
+| Pass test | The check that proves a goal, with one clear right answer. |
+| Piece | One part of the work, small enough for one builder. Pieces that do not depend on each other run side by side. |
+| Try | One go at a piece: build, run the tests, review. A failed try goes back with the reasons. |
+| Test writer | The AI that writes the tests first. It comes from a different company than the builder. |
+| Locked test | A test that can no longer be changed by a builder. Changing it stops the piece. |
+| Builder | The AI that writes the code for a piece. |
+| Checker | A separate AI that reviews the work against the goals and tries to break it. |
+| Second opinion | When a piece fails twice, an AI from another company looks at why before the next try. |
+| Record | The log of everything that happened: which AI ran, what was checked, who decided. |
+
 ## What Factory guarantees, and why it matters
 
 | Guarantee | Why it matters | How it works |
