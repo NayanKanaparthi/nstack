@@ -1613,15 +1613,16 @@ def cmd_check(argv):
         expected = _load_expected(build.dir)
         labels = _labels(spans)
         agent_spans = [span for span in spans if span.get("kind") == "agent_call" and span.get("v", 1) == 1]
-        planned = set(entry["call"] for entry in expected)
+        _norm = lambda value: re.sub(r"\.builder\.(\d+)$", r".maker.\1", value)
+        planned = set(_norm(entry["call"]) for entry in expected)
         by_call = {}
         for span in agent_spans:
             call = span.get("call")
             if isinstance(call, str) and call:
-                by_call.setdefault(call, []).append(span)
+                by_call.setdefault(re.sub(r"\.builder\.(\d+)$", r".maker.\1", call), []).append(span)
         matched = 0
         for entry in expected:
-            closed = [s for s in by_call.get(entry["call"], []) if s.get("status") in _CLOSED]
+            closed = [s for s in by_call.get(_norm(entry["call"]), []) if s.get("status") in _CLOSED]
             if closed:
                 matched += 1
                 continue
@@ -1631,6 +1632,8 @@ def cmd_check(argv):
             missing.append("Expected but not logged: %s%s" % (where, suffix))
         for span in agent_spans:
             call = span.get("call")
+            if isinstance(call, str):
+                call = re.sub(r"\.builder\.(\d+)$", r".maker.\1", call)
             if not (isinstance(call, str) and call in planned):
                 unplanned.append("Logged but not planned: %s" % _who(
                     span.get("actor"), span.get("node"), labels, False, span.get("node_label")))

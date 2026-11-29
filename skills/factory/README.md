@@ -10,7 +10,7 @@ Version 0.1.0.
 - Keeps maker and checker apart, and asks a different vendor to review the plan and the final diff. [on trust]
 - Logs every agent call and command to an append-only log (new lines are only ever added at the end, old lines are never edited, like a ship's log). Logging is done by the tools, not typed by hand.
 - Catches gaps: a check compares the calls that were planned with the calls that were logged. [enforced by code]
-- Asks plain questions at the gates, and notifies you only through channels you configured. The gate command refuses ids and long questions. [enforced by code]
+- Asks plain questions at the gates, and notifies you only through channels you configured. The gate command refuses ids and questions over 300 characters. [enforced by code] The one sentence why and the five question limit are asked of the agents. [on trust]
 - Computes bottlenecks and a short report card from the log, with no model call.
 - Shows the board in a terminal (`factory status`) or in your browser (`factory dashboard`), and closes a build with `factory finish`.
 
@@ -22,7 +22,7 @@ Project specifics (tests, eval metrics, release steps, optional rules file) live
 
 Until now the kit only logged what the orchestrator did. This release adds an engine that runs the plan itself. Everything in this list was built piece by piece, checked by a separate model, merged, and the full test suite was green. The label on each line says how it is kept; the tests that prove each one are listed under "Rules the engine enforces" in Known limits.
 
-- **The driver.** `factory.py drive` reads the plan, finds the pieces that are ready, starts them side by side up to a hard limit of three helpers, and runs build, check, fix rounds on each piece until its written pass tests pass or a stop rule fires. Pieces that depend on others wait for them. The limit of three counts every build on the machine. [enforced by code]
+- **The driver.** `factory.py drive` reads the plan, finds the pieces that are ready, starts them side by side up to a hard limit of three helpers, and runs build, check, fix rounds on each piece until its written pass tests pass or a stop rule fires. Pieces that depend on others wait for them. A single driver never runs more than three at once, and `factory run` refuses a fourth live helper. [enforced by code] That several drivers on one machine together stay at three is [on trust].
 - **Each piece gets its own copy** of the project, and may change only the files the plan gives it. A change outside them sends the round back.
 - **The kit judges first.** The pass tests run before any checker is asked. A round that misses a test goes straight back to the builder with the failing lines. A checker's "approved" counts only when every criterion is marked passed. [enforced by code]
 - **Stop rules.** A piece stops at its round limit, its time limit, after two rounds with no progress, when the checker gives no readable answer, or when outside help is needed and cannot start. Then the driver asks you one plain question. You can allow more rounds, stop the piece, or change a criterion.
@@ -32,7 +32,7 @@ Until now the kit only logged what the orchestrator did. This release adds an en
 - **Models picked by role.** `factory.py run --role <role>` builds the launch from your settings. The kit picks the most capable model that answers a short test, outside checks stay with another company than the builder, and a builder that failed twice moves up one level. A typed model is refused; a different one needs `--override-model` and a written reason. [enforced by code]
 - **Free or data-keeping models run text only.** A model marked `free` or `keeps_data` runs only on a runner whose text-only mode is verified, in a new empty folder, with a prompt that passes the privacy scan. Otherwise the launch is refused. A missing mark, a misspelled mark, or a mark that is not true or false is refused too. The example settings keep OpenCode unverified, so the kit refuses to run a free model there until you verify a tool-free command yourself. [enforced by code]
 - **The record shows the model that really ran** when the runner reports it, and says `not observable` when it does not. A difference from the plan is written as a departure.
-- **A tamper-evident record.** Each line carries a fingerprint of the line before it. `factory check` names the first changed or hand typed line. Lines written before this release are counted as not verified. [enforced by code]
+- **A tamper-evident record.** Each line carries a fingerprint of the line before it. `factory check` names the first changed or hand typed line. Edited and hand typed lines are found. [enforced by code] The count of lines written before this release, reported as not verified, is [on trust].
 - **Release steps wait** for the release decision to be answered yes for this exact commit, and for green tests on that commit. [enforced by code]
 - **Popups only for decisions.** A desktop notice fires only when a real decision is open.
 - **One privacy list.** The kit's scan and the public export check read their patterns from one list.
@@ -67,9 +67,9 @@ You need a git project, one main agent tool signed in, and ideally a second comp
    - `models`: one entry per model, each with `name`, `runner`, `company`, `level` (a number, higher is more capable), and the marks `free` and `keeps_data`, each exactly `true` or `false`. A model from a free tier that may keep what you send gets `"free": true, "keeps_data": true`.
    - `roles`: for `planner`, `maker`, `checker`, `plan-reviewer`, `test-writer`, `stuck-diagnosis` and `final-reviewer`, give the `runner`, a `model` that is in your `models` list, and an `effort`. Outside roles must name another company than the maker.
    - Under `runners`, each runner needs a `text_only_cmd` and `"text_only_verified": true` only if you have confirmed that command cannot edit files or run commands. A free or data-keeping model is refused on a runner without it.
-   - Check it: `factory.py roles check` and `factory preflight`.
-2. **The plan.** Put `GOALS.md` and `GRAPH.yaml` in your plan folder (templates are in `templates/`). In `GOALS.md`, each criterion is one table row: an id, plain words that anyone could check, and the test that proves it. In `GRAPH.yaml`, each piece lists `depends_on`, `owns_files`, `test_files`, `criteria` (ids from `GOALS.md`), `check_cmd` (the command whose result lines show which criteria pass), `max_rounds`, `max_minutes`, `no_progress_rounds`, and the roles `tests_by`, `maker` and `checker`. Every criterion belongs to exactly one piece, and two pieces that can run at the same time may not own the same file. Check it: `factory.py graph check`, then `factory.py next --json` to see which pieces are ready.
-3. **Start the build.** `factory new <build-id> --title "..." --from-graph <plan folder>/GRAPH.yaml`.
+   - Check it: `factory.py roles check` and `factory preflight`. Two different files are read here. The engine takes roles and models from `factory.json`. Preflight checks the runners in the machine file (`machine.example.json` shows the shape), so it may warn that it ignores the `models` list. That warning is expected and does not mean the engine ignores it.
+2. **The plan.** Put `GOALS.md` and `GRAPH.yaml` in your plan folder (start from `templates/GRAPH.engine.yaml` and `templates/GOALS.engine.md`; the older `GRAPH.yaml` and `GOALS.md` templates are for the hand-run process and lack the engine fields). In `GOALS.md`, each criterion is a row of an `Id | In plain words | Proof` table. The id must look like `G<number>.<number>`, for example `G1.1`; other shapes such as `AC1` or `GQ.1` are rejected. In `GRAPH.yaml`, each piece lists `depends_on`, `owns_files`, `test_files`, `criteria` (ids from `GOALS.md`), `check_cmd` (the command whose result lines show which criteria pass), `max_rounds`, `max_minutes`, `no_progress_rounds`, and the roles `tests_by`, `maker` and `checker`. Every criterion belongs to exactly one piece, and two pieces that can run at the same time may not own the same file. Check it: `factory.py graph check`.
+3. **Start the build.** `factory new <build-id> --title "..." --from-graph <plan folder>/GRAPH.yaml`. Only after `factory new` can you run `factory.py next --json` to see which pieces are ready, running or waiting (before it, there is no build selected and the command exits 3).
 4. **Run it.** `factory.py drive` runs in the foreground and prints one plain line when it ends. It ends with exit 0 when every piece is done, 3 when everything left is waiting for you, and 4 when you ran `factory.py stop --driver`. `factory.py start` runs the same driver in the background. Watch with `factory status`, `factory.py loop` or `factory dashboard`.
 5. **Answer a stopped piece.** When a piece hits a stop rule, the driver opens one question on it and the piece, and every piece that waits on it, stays stopped. The driver then ends with exit 3. To give the piece another go, run `factory.py reopen <piece> --reason "why"` (it needs a reason, and it carries the round count on), then run `factory.py drive` again. To stop the piece for good, leave it stopped and close the question with `factory gate close <id> --answer "..."`.
 6. **Check what happened.** `factory.py conform` compares the plan with the record. `factory check` also verifies the record's fingerprints. When all pieces are done, run `factory finish`.
@@ -84,7 +84,7 @@ The release gate stays yours: no release step runs until you have said yes for t
 
 Engine commands (this release): `graph check`, `next`, `loop`, `start`, `drive`, `stop`, `reopen`, `tests`, `roles` (`roles check`, `roles resolve`), `run --role`, `conform` and `bootstrap` (`run-check`, `audit`, `tests-first`). Run any of them with `--help` where it has one. Not installed yet: `notice`, `rules`, `guard`; each says `is not installed` and does nothing.
 
-`factory finish` closes a build: `factory finish --build demo/alpha` names the build (without it, the newest one), `--leftover B2="not needed after all"` gives a reason for each call or piece you leave open on purpose (repeat it for more than one), and `--plain "..."` sets the one plain sentence shown for the close. An open question to you can never be a leftover. When something is still open and has no reason, the command prints what is open, writes nothing and exits with 1.
+`factory finish` closes a build: `factory finish --build demo/alpha` names the build (without it, the newest one), `--leftover B2="not needed after all"` gives a reason for each call or piece you leave open on purpose (repeat it for more than one), and `--plain "..."` sets the one plain sentence shown for the close. An open question to you can never be a leftover. When something is still open and has no reason, the command prints what is open, writes nothing and exits with 1. It does not refuse when `factory check` fails; run `factory check` first. [on trust]
 
 ## Dashboard
 
@@ -243,7 +243,7 @@ The model picker has now shipped for the engine path. With `factory.py run --rol
 6. Integration, end to end checks and (for projects that need them) evals run through `factory step`.
 7. You approve the release candidate at GATE B. Nothing is pushed, published or merged before then. [on trust]
 8. `factory trace-report` and `factory report-card` show where the time went. `factory status` shows the board at any moment.
-9. `factory finish` marks the build finished. It refuses while a call or a piece is still open, unless you give a reason for each one. Until then the board never says "Finished". [enforced by code]
+9. `factory finish` marks the build finished. It refuses while a call or a piece is still open, unless you give a reason for each one. Until then the board never says "Finished". The command does not check the record: it still finishes when `factory check` reports problems, so the orchestrator must run `factory check` first. [on trust]
 
 Commands: `init`, `new`, `phase`, `log`, `run`, `step`, `wait`, `gate`, `check`, `status`, `dashboard`, `finish`, `preflight`, `trace-report`, `report-card`. Run any of them with `--help`.
 
@@ -276,7 +276,7 @@ Numbers in this kit (3 plan review rounds, 5 questions per gate, a 480 second wa
    - `factory.py run --role=maker` (with an equals sign) does not reach the role path; write `--role maker`.
    - When the project has no working fast-test command, the tests line shows a bare exit 127 instead of saying so plainly.
    - Restarting the driver on a stop nobody has answered asks the question again and writes another stop line.
-   - Locking is done by the engine; there is no `factory.py lock` command to run by hand.
+   - Locking is done by the engine. `factory lock` only lists the locks recorded for a build (piece, file, short hash). It is read-only and changes nothing.
    - The dashboard test for the default port fails when that port is busy, and a few older tests can fail under heavy machine load. Run them again on a quiet machine.
 
 ### Rules the code enforces
@@ -319,7 +319,7 @@ These rules are marked `[enforced by code]` in the docs. Each test is in `tests_
 
 | Rule | Test that proves it |
 |---|---|
-| A fourth helper is refused, counted across all builds on the machine, and the driver never runs more than three at once. | `test_G2_7_fourth_live_agent_across_builds_is_refused`, `test_G2_3_driver_caps_three_calls_and_fills_slot_within_two_polls` |
+| A fourth live helper is refused by `factory run`, and one driver never runs more than three at once. | `test_G2_7_fourth_live_agent_across_builds_is_refused`, `test_G2_3_driver_caps_three_calls_and_fills_slot_within_two_polls` |
 | A piece starts only after its dependencies are approved. Starting early needs a reason and writes a departure. | `test_G2_5_dependency_approval_precedes_first_dependent_start`, `test_G2_6_out_of_order_and_hand_launch_require_reason_and_deviation` |
 | A piece builds in its own copy and a change outside its files fails the round. | `test_G2_8_piece_gets_own_worktree_and_foreign_change_fails_OWN` |
 | A failed kit check sends the round back with no checker call. | `test_G1_3_failed_kit_check_rejects_without_checker` |
@@ -347,6 +347,6 @@ These rules are marked `[enforced by code]` in the docs. Each test is in `tests_
 
 ## Tests
 
-Python tests. Run from the kit folder: `PYTHONPYCACHEPREFIX=/tmp/factory-test-cache python3 -m unittest discover -s tests -t .` (the setting keeps Python's compiled files in one temporary folder, so the many small test programs do not each recompile the kit; without it the run takes about twice as long and one timing test can fail; with it the run took about 50 seconds on the author's Mac). This one command runs the Python tests only. The tests use synthetic fixtures and fake agent programs. They never call a real model and never use the internet; the dashboard tests start a small server on this computer only (`127.0.0.1`), so they need a machine that allows that.
+Python tests. Run from the kit folder: `PYTHONPYCACHEPREFIX=/tmp/factory-test-cache python3 -m unittest discover -s tests -t .` (the setting keeps Python's compiled files in one temporary folder, so the many small test programs do not each recompile the kit; without it the run takes about twice as long and one timing test can fail; with it the run took about 50 seconds on the author's Mac). This one command runs the older Python tests only. The engine has its own suite: from the kit folder run `PYTHONPYCACHEPREFIX=/tmp/factory-test-cache FACTORY_OSASCRIPT_BIN=/usr/bin/true python3 -m unittest discover -s tests_v2 -t .` (190 tests, about a minute; the `FACTORY_OSASCRIPT_BIN` setting keeps the desktop notice from firing). Run both for a full check. The tests use synthetic fixtures and fake agent programs. They never call a real model and never use the internet; the dashboard tests start a small server on this computer only (`127.0.0.1`), so they need a machine that allows that.
 
 Browser checks. The checks that open the dashboard in a real browser are a separate, optional runner that is not part of the command above. See `tests/browser/README.md` for how to run it.

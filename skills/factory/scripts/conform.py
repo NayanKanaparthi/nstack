@@ -31,9 +31,15 @@ def _read_jsonl(path):
     return rows
 
 
+def _norm_call(value):
+    """The driver names builder calls <piece>.builder.<n>; the plan calls that role maker."""
+    import re
+    return re.sub(r"\.builder\.(\d+)$", r".maker.\1", value)
+
+
 def _call_id(row):
     value = row.get("call")
-    return value if isinstance(value, str) and value else None
+    return _norm_call(value) if isinstance(value, str) and value else None
 
 
 def compare(expected_rows, trace_rows):
@@ -59,7 +65,7 @@ def compare(expected_rows, trace_rows):
 
     seen = {}
     for call in logged:
-        seen.setdefault(call["call"], []).append(call)
+        seen.setdefault(_call_id(call), []).append(call)
 
     matched = [cid for cid, _ in expected if cid in seen]
     missing = []
