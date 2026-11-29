@@ -441,11 +441,10 @@ class PlainCommandContractTests(FactoryTestCase):
         spans = {item.get("call"): item for item in
                  self.require_module("factorylib").read_build(self.build)["spans"]}
         self.assertEqual(spans["A1.maker.done"]["plain"],
-                         "This step finished. Its original note is too technical to show here; "
-                         "turn on technical details to read it.")
+                         "No summary for this step yet. Turn on technical details to read the original note.")
         self.assertEqual(spans["A1.maker.failed"]["plain"],
-                         "This step ended early. The reason was not written down in plain words; "
-                         "turn on technical details to see the original note.")
+                         "This step ended early. The reason was not written down. "
+                         "Turn on technical details to read the original note.")
         self.assertEqual(spans["A1.maker.empty"]["plain"],
                          "The builder did not leave a note.")
         self.assertTrue(all(spans[key]["plain_source"] == "fallback" for key in

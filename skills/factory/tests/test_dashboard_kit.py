@@ -586,7 +586,7 @@ class DashboardServerTests(DashboardTestCase):
             }) + "\n")
         payload = json.loads(self.request(port, "GET", "/api/factory?build=demo/alpha")[2])
         self.assertEqual(payload["board"]["recent"][0]["plain"],
-                         "A builder finished an attempt on Newest activity.")
+                         "A builder finished a try on Newest activity.")
 
     def test_T_DB_23_json_escapes_markup_and_ampersands(self):
         """T-DB-23: raw API bytes contain no HTML delimiters while JSON round-trips text."""
@@ -665,7 +665,10 @@ class DashboardFileTests(DashboardTestCase):
         required = ("'factory-intro'", "INTRO_OUT_MS = 3000", "INTRO_END_MS = 3400",
                     "INTRO_MAX_MS = 4000", "Play the intro again", "INTRO_SKIP_MS = 150", "prefers-reduced-motion",
                     "by Nayan Kanaparthi", "'/api/factory'", "history.replaceState", "document.title",
-                    "Reply in your Claude Code session", "Built, waiting for a check")
+                    "To answer, go back to your Claude Code chat and say what you want.",
+                    "Built, not reviewed yet",
+                    "No builds yet. In Claude Code, say: Use the factory to build <what you want>.",
+                    "This page shows one build: what needs you, how far along it is, and every piece the AI is building.")
         for item in required:
             self.assertIn(item, text)
 

@@ -102,7 +102,7 @@ class TonightBoardTests(TonightFixtureCase):
         owner = board["owner"]
         self.assertEqual(
             owner.get("sentence"),
-            "Building: 1 of 4 pieces done, 1 waiting for a check, none running right now.",
+            "Building: 1 of 4 pieces done, 1 not reviewed yet, none running right now.",
         )
         self.assertNotIn("being checked", owner["sentence"])
         self.assertEqual(owner.get("counts"), {
@@ -111,12 +111,12 @@ class TonightBoardTests(TonightFixtureCase):
         })
         b1 = self.piece(board, "B1")
         self.assertEqual(b1.get("state"), "built")
-        self.assertEqual(b1.get("state_label"), "Built, waiting for a check")
-        self.assertEqual(b1.get("now"), "Built. Waiting for a check. No checker has started yet.")
-        self.assertEqual(b1.get("attempt_label"), "Attempt 1 of this piece")
+        self.assertEqual(b1.get("state_label"), "Built, not reviewed yet")
+        self.assertEqual(b1.get("now"), "Built. No checker has started reviewing it yet.")
+        self.assertEqual(b1.get("attempt_label"), "Try 1")
         self.assertIsNone(b1.get("quiet_text"))
         self.assertEqual(b1.get("roles", {}).get("builder", {}).get("note"),
-                         "finished this attempt")
+                         "finished this try")
         self.assertNotIn("checker", b1.get("roles", {}))
         stage = next(stage for stage in board["plan"]["stages"]
                      if "B1" in stage.get("pieces", []))
@@ -151,17 +151,17 @@ class TonightBoardTests(TonightFixtureCase):
         """T-TN-04: every new fixed board sentence and label passes the plain-word checks."""
         lib = self.require_module("factorylib")
         sentences = (
-            "Built. Waiting for a check. No checker has started yet.",
-            "Building: 1 of 4 pieces done, 1 waiting for a check, none running right now.",
-            "Nothing is running. Last activity Jan 10, 9:35 am. 1 of 4 pieces done, 1 waiting for a check.",
+            "Built. No checker has started reviewing it yet.",
+            "Building: 1 of 4 pieces done, 1 not reviewed yet, none running right now.",
+            "Nothing is running. Last activity Jan 10, 9:35 am. 1 of 4 pieces done, 1 not reviewed yet.",
             "Nothing is running. Last activity Jan 10, 9:35 am. 1 of 4 pieces done, 1 ended early.",
             "Finished. All 4 pieces are done.",
-            "Building: 0 of 7 pieces done, 1 waiting for a check. 1 other task running.",
+            "Building: 0 of 7 pieces done, 1 not reviewed yet. 1 other task running.",
         )
         for sentence in sentences:
             with self.subTest(sentence=sentence):
                 self.assertEqual(lib.plain_check(sentence), [])
-        self.assertEqual(lib.plain_label_check("Built, waiting for a check"), [])
+        self.assertEqual(lib.plain_label_check("Built, not reviewed yet"), [])
 
     def test_T_TN_05_all_done_is_not_finished_without_marker(self):
         """T-TN-05: all approved pieces still need the explicit finish marker."""
@@ -184,7 +184,7 @@ class TonightBoardTests(TonightFixtureCase):
         _lib, recent = self.board("built", "2026-01-10T14:37:00Z")
         self.assertEqual(
             quiet["owner"].get("sentence"),
-            "Nothing is running. Last activity Jan 10, 9:35 am. 1 of 4 pieces done, 1 waiting for a check.",
+            "Nothing is running. Last activity Jan 10, 9:35 am. 1 of 4 pieces done, 1 not reviewed yet.",
         )
         self.assertEqual(
             stale["owner"].get("sentence"),
@@ -338,7 +338,7 @@ class TonightBoardTests(TonightFixtureCase):
         """T-TN-11: owner counts use plan pieces while Other work stays visible."""
         _lib, board = self.board("other", "2026-01-10T14:37:00Z")
         self.assertEqual(board["owner"].get("sentence"),
-                         "Building: 0 of 7 pieces done, 1 waiting for a check. 1 other task running.")
+                         "Building: 0 of 7 pieces done, 1 not reviewed yet. 1 other task running.")
         self.assertEqual(board["owner"].get("counts", {}).get("total"), 7)
         self.assertEqual(board["owner"].get("other"), {"total": 1, "running": 1, "done": 0})
         pieces = board.get("plan", {}).get("pieces", [])
@@ -348,7 +348,7 @@ class TonightBoardTests(TonightFixtureCase):
         x9 = next(piece for piece in pieces if piece.get("id") == "X9")
         self.assertIs(x9["planned"], False)
         stage = board["plan"]["stages"][-1]
-        self.assertEqual(stage.get("name"), "Other work")
+        self.assertEqual(stage.get("name"), "Work outside the plan")
         self.assertEqual(stage.get("pieces"), ["X9"])
 
     def test_T_TN_12_plan_names_win_and_other_names_use_work_lines(self):

@@ -637,7 +637,7 @@ def plain_words_of(cfg):
 
 
 STOP_REASONS = ("on_purpose", "usage_limit", "stuck", "error")
-PLAIN_MISSING_TEXT = "No plain summary has been written for this step yet."
+PLAIN_MISSING_TEXT = "No summary for this step yet."
 GATE_CLOSE_PLAIN = "You answered this decision, and the build carried on."
 AUTO_COMMAND_PLAIN = "A project command ran and finished."
 
@@ -645,10 +645,26 @@ AUTO_COMMAND_PLAIN = "A project command ran and finished."
 def plain_fallback_text(status):
     """The fixed sentences of `factory plain` when no rewrite passes the check (PAGE-SPEC 1.6)."""
     if status == "done":
-        return ("This step finished. Its original note is too technical to show here; "
-                "turn on technical details to read it.")
-    return ("This step ended early. The reason was not written down in plain words; "
-            "turn on technical details to see the original note.")
+        return PLAIN_FALLBACK_DONE
+    return PLAIN_FALLBACK_EARLY
+
+
+PLAIN_FALLBACK_DONE = "No summary for this step yet. Turn on technical details to read the original note."
+PLAIN_FALLBACK_EARLY = ("This step ended early. The reason was not written down. "
+                        "Turn on technical details to read the original note.")
+# Fallback sentences older builds wrote into their logs, shown with today's words.
+_OLD_FALLBACKS = {
+    "This step finished. Its original note is too technical to show here; "
+    "turn on technical details to read it.": PLAIN_FALLBACK_DONE,
+    "This step ended early. The reason was not written down in plain words; "
+    "turn on technical details to see the original note.": PLAIN_FALLBACK_EARLY,
+    "No plain summary has been written for this step yet.": PLAIN_MISSING_TEXT,
+}
+
+
+def current_plain_words(text):
+    """A plain text from the log, with old fixed fallback sentences given in today's words."""
+    return _OLD_FALLBACKS.get(text, text) if isinstance(text, str) else text
 
 
 PLAIN_FILE_LIMIT = 4000
@@ -728,7 +744,8 @@ _PLAIN_ROLE_NAMES = {
     "judge": "Judge", "summaries": "Summary writer",
 }
 _PLAIN_GATE_LABELS = {"GATE A": "Plan approval", "GATE B": "Release decision"}
-_MODEL_FAMILY_RE = re.compile(r"^(sonnet|opus|fable|haiku)-(\d)-(\d)$")
+_MODEL_FAMILY_RE = re.compile(r"^(?:claude-)?(sonnet|opus|fable|haiku)-(\d)-(\d)(?:[-@\[][\w.\]-]*)?$", re.I)
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,47}$")
 _GPT_RE = re.compile(r"^gpt-(\d[\w.]*?)(?:-[A-Za-z][\w.-]*)?$")
 
 
@@ -745,14 +762,20 @@ def model_name(model):
     text = model.strip()
     match = _MODEL_FAMILY_RE.match(text)
     if match:
-        return "Claude %s %s.%s" % (match.group(1).capitalize(), match.group(2), match.group(3))
+        return "Claude %s %s.%s" % (match.group(1).lower().capitalize(), match.group(2), match.group(3))
     match = _GPT_RE.match(text)
     if match:
         return "GPT " + match.group(1)
     match = re.match(r"^qwen(\d+):(\d+)b$", text)
     if match:
         return "Qwen %s (%sB, local)" % (match.group(1), match.group(2))
-    return "Another AI model"
+    # Any other model is named as it was written, so the owner can tell models apart.
+    return text if _MODEL_ID_RE.match(text) else "Another AI model"
+
+
+def who_label(role, model):
+    """`Builder, Claude Sonnet 5.5`: the plain role and the model that played it."""
+    return "%s, %s" % (role_name(role), model_name(model))
 
 
 def clock_label(epoch):
@@ -775,7 +798,7 @@ def plain_duration(seconds):
     return "%d h" % hours if not rest else "%d h %d min" % (hours, rest)
 
 
-def gate_label(raw, plain=None, allowed=()):
+def gate_label(raw, plain=None, allowed=(), fallback="A deadline"):
     """Plain label of a gate or deadline name."""
     if isinstance(plain, str) and plain.strip():
         return plain.strip()
@@ -783,7 +806,31 @@ def gate_label(raw, plain=None, allowed=()):
         return _PLAIN_GATE_LABELS[raw]
     if isinstance(raw, str) and raw.strip() and not plain_check(raw, allowed):
         return raw.strip()
-    return "A deadline"
+    return fallback
+
+
+STUCK_LABEL = "A piece is stuck"
+
+
+def is_stop_question(gate):
+    """True for the question the build opens when a piece stops (named `<piece> stopped`)."""
+    return isinstance(gate, str) and gate.strip().lower().endswith(" stopped")
+
+
+def question_label(gate, stop_plain=None, deadline_names=(), allowed=()):
+    """What kind of question waits on the owner: `A piece is stuck`, a named approval, a deadline
+    (only when the name is one of the build's deadlines), else `A decision`."""
+    stop_plain = stop_plain or {}
+    plain = stop_plain.get(gate) if isinstance(gate, str) else None
+    if isinstance(plain, str) and plain.strip():
+        return plain.strip()
+    if isinstance(gate, str) and gate in _PLAIN_GATE_LABELS:
+        return _PLAIN_GATE_LABELS[gate]
+    if is_stop_question(gate):
+        return STUCK_LABEL
+    if isinstance(gate, str) and gate in deadline_names:
+        return gate_label(gate, None, allowed)
+    return gate_label(gate, None, allowed, fallback="A decision")
 
 
 def quote_plain(text, allowed=()):
@@ -2274,9 +2321,13 @@ def _int_or_none(value):
     return None
 
 
-def _day_label(epoch):
-    stamp = time.gmtime(epoch)
-    return "%s %d" % (time.strftime("%b", stamp), stamp.tm_mday)
+def _day_label(epoch, now_value=None):
+    """Nov 29, or Nov 29, 2025 when the day is not in the current year."""
+    stamp = time.localtime(epoch)
+    text = "%s %d" % (time.strftime("%b", stamp), stamp.tm_mday)
+    if now_value is not None and time.localtime(now_value).tm_year != stamp.tm_year:
+        text += ", %d" % stamp.tm_year
+    return text
 
 
 _STOP_REASON_WORDS = {
@@ -2299,7 +2350,8 @@ def _recent_piece(node, piece_names):
     return name, name
 
 
-def _board_recent(spans, labels, states, now_epoch_value, piece_names=None, stop_plain=None, allowed=()):
+def _board_recent(spans, labels, states, now_epoch_value, piece_names=None, stop_plain=None, allowed=(),
+                  deadline_names=()):
     piece_names = piece_names or {}
     stop_plain = stop_plain or {}
     entries = []
@@ -2330,8 +2382,10 @@ def _board_recent(spans, labels, states, now_epoch_value, piece_names=None, stop
                     plain = "%s sent %s back for fixes." % (actor_phrase, piece)
                 elif span.get("actor") in CHECKER_ROLES:
                     plain = "%s finished reviewing %s." % (actor_phrase, piece)
+                elif span.get("actor") in TEST_ROLES:
+                    plain = "%s finished the tests for %s." % (actor_phrase, piece)
                 else:
-                    plain = "%s finished an attempt on %s." % (actor_phrase, piece)
+                    plain = "%s finished a try on %s." % (actor_phrase, piece)
                 when = span.get("end") or span.get("event")
             elif state == "failed":
                 text = "%s failed%s" % (who, on)
@@ -2346,7 +2400,7 @@ def _board_recent(spans, labels, states, now_epoch_value, piece_names=None, stop
                 plain = "%s did not finish %s because %s." % (actor_phrase, piece, reason)
         elif kind == "wait" and span.get("waiting_on") == "human":
             gate = span.get("gate") or "A decision"
-            glabel = gate_label(span.get("gate"), stop_plain.get(span.get("gate")), allowed).lower()
+            glabel = question_label(span.get("gate"), stop_plain, deadline_names, allowed).lower()
             if state == "running":
                 text = "A decision is needed: %s" % gate
                 when = span.get("start") or span.get("event")
@@ -2354,7 +2408,12 @@ def _board_recent(spans, labels, states, now_epoch_value, piece_names=None, stop
             elif state in ("done", "failed", "stopped"):
                 text = "Decision made: %s" % gate
                 when = span.get("end") or span.get("event")
-                plain = "You answered the %s." % glabel
+                if glabel == STUCK_LABEL.lower():
+                    plain = "You answered the question about a stuck piece."
+                elif glabel.startswith(("a ", "an ")):
+                    plain = "You answered the question."
+                else:
+                    plain = "You answered the %s." % glabel
             else:
                 continue
         elif kind == "command" and state in ("done", "failed"):
@@ -2449,9 +2508,11 @@ PLAN_NAME_LIMIT = 40
 PLAN_PURPOSE_LIMIT = 160
 _PLAN_STAMPED_RE = re.compile(r"^plan-(\d{8}T\d{6}Z)(?:-(\d+))?\.json$")
 CHECKER_ROLES = ("checker", "plan-reviewer", "public-reviewer", "final-reviewer", "judge")
+TEST_ROLES = ("test-writer",)
 NON_PIECE_ROLES = ("orchestrator", "summaries")
 NO_PLAIN_NAME = "A piece without a plain name"
-OTHER_WORK_PURPOSE = "Work in the log that the plan does not list."
+OTHER_WORK_NAME = "Work outside the plan"
+OTHER_WORK_PURPOSE = "Work that was done but is not one of the planned pieces."
 LOG_PIECES_PURPOSE = "The pieces found in the log, in the order they started."
 NO_DESCRIPTION = "The plan has no description for this piece."
 PLAN_UNREADABLE_WARNING = "The plan file could not be read, so the pieces come from the log."
@@ -2708,12 +2769,62 @@ def _piece_name_from_log(node, labels, allowed, side=False):
     return label if not plain_label_check(label, allowed) else NO_PLAIN_NAME
 
 
-BUILT_LABEL = "Built, waiting for a check"
-BUILT_NOW_TEXT = "Built. Waiting for a check. No checker has started yet."
+BUILT_LABEL = "Built, not reviewed yet"
+BUILT_NOW_TEXT = "Built. No checker has started reviewing it yet."
+TESTS_ONLY_NOW_TEXT = "The tests are written. The builder starts next."
 
 
 def _call_kind(role):
     return "checker" if role in CHECKER_ROLES else "builder"
+
+
+def _then_followed(call, nxt, verdict):
+    """What happened after a finished call, told from the call that came next in the record."""
+    nxt_tests = nxt["tests"]
+    nxt_checker = nxt["cls"] == "checker"
+    if call["cls"] == "checker":
+        if verdict == "approved":
+            if nxt_checker:
+                return "Approved. Another review followed."
+            return "Approved. Later the piece was opened again for more work."
+        if verdict == "rejected":
+            return "Sent back. Another review followed." if nxt_checker else "Sent back to the builder for fixes."
+        if nxt_checker:
+            return "Another review followed."
+        return "The tests were written again." if nxt_tests else "The builder worked on it again."
+    if nxt_checker:
+        return "A checker reviewed it."
+    if nxt_tests:
+        return "The tests were written again."
+    if call["tests"]:
+        return "The builder worked on it next."
+    if verdict == "rejected":
+        return "It did not pass its checks, so another try followed."
+    return "Another try followed."
+
+
+def _then_last(call, piece_state, verdict, has_builder=True):
+    """What happened after the last call of a piece: where the piece stands now."""
+    failed_checks = verdict == "rejected"
+    if piece_state == "needs_you":
+        if failed_checks:
+            return "It did not pass its checks, so the build paused to ask for your decision."
+        return "The build paused here to ask for your decision."
+    if call["cls"] == "checker" and verdict == "approved":
+        return "Approved. This piece is finished."
+    if call["cls"] == "checker" and failed_checks:
+        return "Sent back to the builder for fixes. The builder has not started again yet."
+    if piece_state == "stopped":
+        return "Nothing else ran on this piece after this."
+    if piece_state == "built":
+        if call["tests"] and not has_builder:
+            return "The builder starts next."
+        return "Waiting for a checker. None has started yet."
+    if piece_state == "sent_back":
+        return "The builder fixes it next."
+    if failed_checks:
+        return "It did not pass its checks. Nothing else has run on this piece yet."
+    return "Nothing else has run on this piece yet."
 
 
 def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes, now_e, allowed):
@@ -2733,6 +2844,10 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
         if (span.get("kind") != "agent_call" or not isinstance(node, str) or not node
                 or span.get("actor") in NON_PIECE_ROLES):
             continue
+        if isinstance(span.get("call"), str) and span["call"].endswith(".verdict") \
+                and span.get("actor") in CHECKER_ROLES:
+            # a checker's verdict written as its own line: it belongs to that review, not a new one
+            continue
         start = to_epoch(span.get("start"))
         if start is None:
             start = to_epoch(span.get("event")) or 0
@@ -2740,7 +2855,8 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
         reason = span.get("stop_reason") if span.get("stop_reason") in STOP_REASONS else None
         role = span.get("actor") if isinstance(span.get("actor"), str) else ""
         call = {"span": span, "id": span["span_id"], "node": node, "role": role,
-                "cls": _call_kind(role), "state": state, "start_e": start, "index": index,
+                "cls": _call_kind(role), "tests": role in TEST_ROLES, "state": state,
+                "start_e": start, "index": index,
                 "group": span.get("group") if isinstance(span.get("group"), str) and span.get("group") else None,
                 "stop_reason": reason,
                 "counted": reason not in ("on_purpose", "usage_limit")}
@@ -2750,6 +2866,36 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
         by_node[node].append(call)
     for calls in by_node.values():
         calls.sort(key=lambda c: (c["start_e"], c["index"]))
+    # what the checks said: on the call itself, on a verdict line naming the call, or on a
+    # verdict line for the piece (the automatic test check writes those)
+    verdict_by_call, verdict_times = {}, {}
+    for span in spans:
+        verdict = span.get("verdict")
+        if verdict not in ("approved", "rejected"):
+            continue
+        call_id = span.get("call")
+        if isinstance(call_id, str) and call_id:
+            verdict_by_call[call_id] = verdict
+            if call_id.endswith(".verdict"):
+                verdict_by_call.setdefault(call_id[:-len(".verdict")], verdict)
+        node = span.get("node")
+        when = _span_when(span, "end", "event", "start")
+        if isinstance(node, str) and when is not None:
+            verdict_times.setdefault(node, []).append((when, verdict))
+
+    def verdict_of(call, nxt):
+        own = call["span"].get("verdict")
+        if own in ("approved", "rejected"):
+            return own
+        call_id = call["span"].get("call")
+        if isinstance(call_id, str) and call_id in verdict_by_call:
+            return verdict_by_call[call_id]
+        until = nxt["start_e"] if nxt is not None else float("inf")
+        found = None
+        for when, verdict in verdict_times.get(call["node"], []):
+            if call["start_e"] <= when <= until:
+                found = verdict
+        return found
 
     # the listed pieces
     listed = []   # (id, name, purpose, tech_name, depends_on, stage n)
@@ -2787,7 +2933,7 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
                            "purpose": NO_DESCRIPTION, "tech_name": labels.get(node),
                            "depends_on": [], "stage": None, "planned": False})
         if other:
-            stages_out.append({"n": len(stages_out) + 1, "name": "Other work", "purpose": OTHER_WORK_PURPOSE,
+            stages_out.append({"n": len(stages_out) + 1, "name": OTHER_WORK_NAME, "purpose": OTHER_WORK_PURPOSE,
                                "members": other})
     else:
         for node in log_order:
@@ -2821,7 +2967,7 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
             return "stopped"
         tail = counted[-1]
         if tail["cls"] == "checker":
-            return "sent_back" if tail["span"].get("verdict") == "rejected" else "done"
+            return "sent_back" if verdict_of(tail, None) == "rejected" else "done"
         has_checker = node in expected_checkers or any(c["cls"] == "checker" for c in calls)
         return "built" if has_checker else "done"
 
@@ -2840,13 +2986,31 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
         deps = [d for d in piece["depends_on"] if d in ids]
         waits_for = [d for d in deps if piece_state.get(d) != "done"] if state == "waiting" else []
         # counts and labels
-        builders = [c for c in calls if c["cls"] == "builder"]
+        builders = [c for c in calls if c["cls"] == "builder" and not c["tests"]]
+        test_calls = [c for c in calls if c["tests"]]
         checkers = [c for c in calls if c["cls"] == "checker"]
         grouped = any(c["group"] for c in builders)
         seen_groups, attempt_no, review_no = {}, 0, 0
+        seen_test_groups, tests_no = {}, 0
         for c in calls:
+            if c["tests"]:
+                if not c["counted"]:
+                    c["label"] = "Tests, ended early"
+                    continue
+                if c["group"] and c["group"] in seen_test_groups:
+                    number = seen_test_groups[c["group"]]
+                else:
+                    tests_no += 1
+                    number = tests_no
+                    if c["group"]:
+                        seen_test_groups[c["group"]] = number
+                if c["state"] == "running":
+                    c["label"] = "Writing tests"
+                else:
+                    c["label"] = "Tests written" if number == 1 else "Tests written again"
+                continue
             if not c["counted"]:
-                c["label"] = "%s, ended early" % ("Attempt" if c["cls"] == "builder" else "Review")
+                c["label"] = "%s, ended early" % ("Try" if c["cls"] == "builder" else "Review")
                 continue
             if c["cls"] == "builder":
                 if c["group"] and c["group"] in seen_groups:
@@ -2856,13 +3020,13 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
                     number = attempt_no
                     if c["group"]:
                         seen_groups[c["group"]] = number
-                c["label"] = "Attempt %d" % number
+                c["label"] = "Try %d" % number
             else:
                 review_no += 1
                 c["label"] = "Review %d" % review_no
         attempts, reviews = attempt_no, review_no
         if state in ("building", "checking", "built", "sent_back", "stopped") and builders and not grouped:
-            attempt_label = "Attempt %d of this piece" % max(attempts, 1)
+            attempt_label = "Try %d" % max(attempts, 1)
         elif state in ("building", "checking", "built", "sent_back", "stopped") and checkers and not builders:
             attempt_label = "Review %d" % max(reviews, 1)
         else:
@@ -2884,29 +3048,27 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
                     else "The checker is reading the work and looking for problems."
                 source = "auto"
             elif plain_text is not None:
-                text = plain_text
+                text = current_plain_words(plain_text)
                 source = span.get("plain_source") if isinstance(span.get("plain_source"), str) else None
             else:
                 text, source = PLAIN_MISSING_TEXT, "missing"
             ended_early = c["state"] in ("failed", "stopped", "unfinished", "other")
             next_step = span.get("next_step") if isinstance(span.get("next_step"), str) and span.get("next_step") else None
             if c["state"] == "running":
-                then = "Next: a checker reviews it." if c["cls"] == "builder" \
-                    else "Next: sent back for fixes, or approved."
+                if c["tests"]:
+                    then = "Next: the builder starts once the tests are written."
+                else:
+                    then = "Next: a checker reviews it." if c["cls"] == "builder" \
+                        else "Next: sent back for fixes, or approved."
             elif not c["counted"] or ended_early:
-                then = next_step or "Another attempt follows."
+                then = next_step or (_then_followed(c, nxt, None) if nxt is not None
+                                     else _then_last(c, state, None, bool(builders)))
             elif c is finished_call:
                 then = "Approved. This piece is finished." if c["cls"] == "checker" else "This piece is finished."
-            elif c["cls"] == "builder" and nxt is not None and nxt["cls"] == "checker":
-                then = "A checker reviewed it."
-            elif c["cls"] == "builder" and nxt is not None:
-                then = "Another attempt followed."
-            elif c["cls"] == "checker" and nxt is not None and nxt["cls"] == "builder":
-                then = "Sent back to the builder for fixes."
-            elif c["cls"] == "checker" and span.get("verdict") == "approved":
-                then = "Approved. This piece is finished."
             else:
-                then = "A checker reviews it next." if c["cls"] == "builder" else "The builder fixes these next."
+                verdict = verdict_of(c, nxt)
+                then = _then_followed(c, nxt, verdict) if nxt is not None \
+                    else _then_last(c, state, verdict, bool(builders))
             if c["state"] == "running":
                 result = "In progress"
             elif c["state"] == "done":
@@ -2925,6 +3087,7 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
             c["row"] = {
                 "key": span["span_id"], "call": span.get("call") if isinstance(span.get("call"), str) else None,
                 "label": c["label"], "role": c["role"] or None, "role_name": role_name(c["role"]),
+                "who": who_label(c["role"], span.get("model")),
                 "model": span.get("model") if isinstance(span.get("model"), str) and span.get("model") else None,
                 "model_name": model_name(span.get("model")),
                 "loop": _int_or_none(span.get("iteration")), "state": c["state"], "result": result,
@@ -2946,8 +3109,12 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
         elif state == "building":
             target = running_calls[-1]
             at = calls.index(target)
-            prior = calls[at - 1] if at > 0 else None
-            if prior is not None and prior["cls"] == "checker" and prior["span"].get("verdict") == "rejected":
+            before = [x for x in calls[:at] if not x["tests"]]
+            prior = before[-1] if before else None
+            if target["tests"]:
+                now_text = "The test writer is updating the tests." if before \
+                    else "The test writer is writing the tests first."
+            elif prior is not None and prior["cls"] == "checker" and verdict_of(prior, target) == "rejected":
                 now_text = "The builder is making the fixes the checker asked for."
             elif prior is not None and prior["state"] in ("failed", "stopped", "unfinished", "other"):
                 now_text = "The builder is trying again."
@@ -2961,7 +3128,7 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
             else:
                 now_text = "The builder finished. A checker reviews it next."
         elif state == "built":
-            now_text = BUILT_NOW_TEXT
+            now_text = BUILT_NOW_TEXT if builders else TESTS_ONLY_NOW_TEXT
         elif state == "sent_back":
             now_text = "The checker asked for fixes. The builder picks it up next."
         elif state == "stopped":
@@ -2969,7 +3136,7 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
             if last_call is not None and last_call["row"]["has_plain"]:
                 now_text = quote_plain(last_call["row"]["plain"], allowed)
             else:
-                now_text = "This attempt ended early. The reason was not written down."
+                now_text = "This try ended early. The reason was not written down."
         elif state == "needs_you":
             now_text = "This waits on your decision."
         else:
@@ -2977,6 +3144,8 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
         last = None
         if state in ("building", "checking", "built", "sent_back"):
             finished = [c for c in calls if c["counted"] and c["state"] == "done"]
+            # the builder's or checker's last word says more than a rerun of the tests
+            finished = [c for c in finished if not c["tests"]] or finished
             if finished:
                 row = finished[-1]["row"]
                 last = {"label": row["label"], "text": quote_plain(row["plain"], allowed),
@@ -2984,11 +3153,12 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
         roles = {}
         if state in ("building", "checking", "built", "sent_back"):
             notes = {"building": ("working now", "reviews next"),
-                     "checking": ("finished this attempt", "reviewing now"),
-                     "built": ("finished this attempt", "has not started"),
+                     "checking": ("finished this try", "reviewing now"),
+                     "built": ("finished this try", "has not started"),
                      "sent_back": ("fixes it next", "asked for fixes")}[state]
-            if builders:
-                roles["builder"] = {"name": role_name(builders[-1]["role"]), "note": notes[0]}
+            makers = builders or test_calls
+            if makers:
+                roles["builder"] = {"name": role_name(makers[-1]["role"]), "note": notes[0]}
             if checkers:
                 roles["checker"] = {"name": role_name(checkers[-1]["role"]), "note": notes[1]}
         chip_calls = [c for c in calls if c["stop_reason"] != "on_purpose"]
@@ -2997,20 +3167,25 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
         for c in shown:
             at = calls.index(c)
             if c["state"] == "running":
-                items.append({"text": "Building now" if c["cls"] == "builder" else "Checking now", "tone": "cur"})
+                word = "Writing tests" if c["tests"] else ("Building now" if c["cls"] == "builder" else "Checking now")
+                items.append({"text": word, "tone": "cur"})
             elif c["state"] in ("failed", "stopped", "unfinished", "other"):
                 items.append({"text": "Did not finish", "tone": "back"})
+            elif c["tests"]:
+                items.append({"text": "Tests written", "tone": ""})
             elif c["cls"] == "checker":
-                if at + 1 < len(calls) or c["span"].get("verdict") == "rejected":
+                verdict = verdict_of(c, calls[at + 1] if at + 1 < len(calls) else None)
+                if verdict == "rejected" or (verdict is None and at + 1 < len(calls)):
                     items.append({"text": "Sent back", "tone": "back"})
                 else:
                     items.append({"text": "Approved", "tone": "ok"})
             else:
-                fixed = at > 0 and calls[at - 1]["cls"] == "checker"
+                earlier = [x for x in calls[:at] if not x["tests"]]
+                fixed = bool(earlier) and earlier[-1]["cls"] == "checker"
                 items.append({"text": "Fixed" if fixed else "Built", "tone": ""})
         summary = None
         if state == "done" and calls:
-            summary = _plural(attempts, "attempt", "attempts") if attempts else _plural(reviews, "review", "reviews")
+            summary = _plural(attempts, "try", "tries") if attempts else _plural(reviews, "review", "reviews")
             starts = [to_epoch(c["span"].get("start")) for c in calls if to_epoch(c["span"].get("start")) is not None]
             ends = [to_epoch(c["span"].get("end")) for c in calls if to_epoch(c["span"].get("end")) is not None]
             if starts and ends and max(ends) - min(starts) >= 60:
@@ -3051,10 +3226,24 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
     return plan_out, names, warnings
 
 
-def _local_day_clock(epoch):
-    """Jan 10, 9:35 am: the day and the clock time, in the zone clock_label uses."""
-    stamp = time.localtime(epoch)
-    return "%s %d, %s" % (time.strftime("%b", stamp), stamp.tm_mday, clock_label(epoch))
+def _local_day_clock(epoch, now_value=None):
+    """Jan 10, 9:35 am: the day and the clock time, in the zone clock_label uses.
+    The year is added (Jan 10, 2025, 9:35 am) when the day is not in the current year."""
+    return "%s, %s" % (_day_label(epoch, now_value), clock_label(epoch))
+
+
+def _clock_or_day(epoch, now_value):
+    """9:35 am on the same day as now, else the day too: Jan 9, 9:35 am."""
+    if time.localtime(epoch)[:3] == time.localtime(now_value)[:3]:
+        return clock_label(epoch)
+    return _local_day_clock(epoch, now_value)
+
+
+ANSWER_HOW = "To answer, go back to your Claude Code chat and say what you want."
+ANSWER_HOW_STUCK = ("To answer, go back to your Claude Code chat and say what you want, for example: "
+                    "give it more tries, stop it, or change what done means.")
+STALLED_TITLE = "Stalled: nothing is running"
+STALLED_HINT = "To continue, ask Claude to run the build again (factory drive)."
 
 
 def _other_sentence(other_running):
@@ -3064,7 +3253,7 @@ def _other_sentence(other_running):
 
 
 def _owner_board(plan, waiting_items, meta, state, state_label, feature_closed, build_last, started,
-                 elapsed_total, now_e, allowed, stop_plain, running_any=True, quiet_s=600):
+                 elapsed_total, now_e, allowed, stop_plain, running_any=True, quiet_s=600, stale=False):
     """The `owner` part of the board: the first screen (PAGE-SPEC 4.2)."""
     pieces = plan["pieces"]
     planned = [piece for piece in pieces if piece.get("planned", True)]
@@ -3078,13 +3267,19 @@ def _owner_board(plan, waiting_items, meta, state, state_label, feature_closed, 
              "done": sum(1 for piece in others if piece["state"] == "done")}
     total = counts["total"]
     needs = bool(waiting_items)
+    raw_stops = meta.get("stop_times")
+    deadline_names = {item["label"] for item in raw_stops
+                      if isinstance(item, dict) and isinstance(item.get("label"), str)} \
+        if isinstance(raw_stops, list) else set()
     items = []
     for item in waiting_items:
-        items.append({"gate_label": gate_label(item["gate"], stop_plain.get(item["gate"]), allowed),
+        label = question_label(item["gate"], stop_plain, deadline_names, allowed)
+        stuck = label == STUCK_LABEL
+        items.append({"gate_label": label, "kind": "stuck" if stuck else "question",
                       "question": item["question"], "recommend": item["recommend"],
-                      "asked_label": clock_label(item["since_e"]) if item["since_e"] is not None else None,
+                      "asked_label": _clock_or_day(item["since_e"], now_e) if item["since_e"] is not None else None,
                       "waiting_label": plain_duration(now_e - item["since_e"]) if item["since_e"] is not None else None,
-                      "how": "Answer in the session where you are running the build."})
+                      "how": ANSWER_HOW_STUCK if stuck else ANSWER_HOW})
     all_done = total > 0 and counts["done"] == total
     finished = feature_closed and not needs
     stopped = counts["stopped"]
@@ -3099,9 +3294,14 @@ def _owner_board(plan, waiting_items, meta, state, state_label, feature_closed, 
     elif needs:
         sentence = "%d of %d %s %s done." % (counts["done"], total, noun, "is" if total == 1 else "are")
         if stopped:
-            sentence += (" 1 piece ended early, so it needs another attempt." if stopped == 1 else
-                         " %d pieces ended early, so they need another attempt." % stopped)
-        sentence += " Your answer is needed: %s." % items[0]["gate_label"].lower()
+            sentence += (" 1 piece ended early, so it needs another try." if stopped == 1 else
+                         " %d pieces ended early, so they need another try." % stopped)
+        stuck_items = sum(1 for item in items if item["kind"] == "stuck")
+        if items[0]["kind"] == "stuck":
+            sentence += (" One piece is stuck and needs your decision." if stuck_items == 1 else
+                         " %d pieces are stuck and need your decision." % stuck_items)
+        else:
+            sentence += " Your answer is needed: %s." % items[0]["gate_label"].lower()
         sentence += tail
     elif total == 0:
         sentence = ("Nothing has started yet." if build_last is None else "No pieces have started yet.") + tail
@@ -3115,7 +3315,7 @@ def _owner_board(plan, waiting_items, meta, state, state_label, feature_closed, 
         if counts["building"]:
             parts.append("%d being built" % counts["building"])
         if counts["built"]:
-            parts.append("%d waiting for a check" % counts["built"])
+            parts.append("%d not reviewed yet" % counts["built"])
         if counts["sent_back"]:
             parts.append("%d sent back for fixes" % counts["sent_back"])
         if stopped:
@@ -3123,21 +3323,27 @@ def _owner_board(plan, waiting_items, meta, state, state_label, feature_closed, 
         quiet = (not running_any and build_last is not None and now_e - build_last > quiet_s)
         if quiet:
             head = "Nothing is running. Last activity %s. %d of %d %s done" % (
-                _local_day_clock(build_last), counts["done"], total, noun)
+                _local_day_clock(build_last, now_e), counts["done"], total, noun)
         else:
             if not counts["building"] and not counts["checking"] and not other["running"]:
                 parts.append("none running right now")
             head = "Building: %d of %d %s done" % (counts["done"], total, noun)
         sentence = head + "".join(", " + part for part in parts) + "." + tail
     calm = None
-    if not needs:
+    stalled = (not needs and not finished and not all_done and not running_any and stale
+               and build_last is not None)
+    if stalled:
+        calm = {"title": STALLED_TITLE, "tone": "stalled",
+                "text": "Last activity %s." % _local_day_clock(build_last, now_e),
+                "hint": STALLED_HINT}
+    elif not needs:
         if state == "done":
             text = "This build is finished. Nothing is left to decide."
         elif state == "running":
             text = "The build is moving on its own. A question will appear here the moment it needs you."
         elif build_last is not None:
             text = ("Nothing needs you right now, but nothing is running either. "
-                    "The last activity was at %s." % clock_label(build_last))
+                    "The last activity was at %s." % _clock_or_day(build_last, now_e))
         else:
             text = "No activity has been logged yet."
         calm = {"title": "Nothing needs you", "text": text}
@@ -3168,8 +3374,8 @@ def _owner_board(plan, waiting_items, meta, state, state_label, feature_closed, 
         d.pop("_at")
     started_e = to_epoch(started)
     return {"needs_you": needs, "items": items, "calm": calm, "sentence": sentence, "counts": counts,
-            "other": other,
-            "started_label": clock_label(started_e) if started_e is not None else None,
+            "other": other, "stalled": stalled,
+            "started_label": _clock_or_day(started_e, now_e) if started_e is not None else None,
             "elapsed_label": plain_duration(elapsed_total) if elapsed_total is not None else None,
             "next_deadline": nxt, "deadlines": deadlines, "deadline_text": deadline_text}
 
@@ -3452,7 +3658,7 @@ def board(build_dir, now_value=None, cfg=None):
         state_label = BUILD_STATE_LABELS["running"]
     else:
         state = "idle"
-        state_label = ("No activity since %s" % _day_label(build_last)) if build_last is not None \
+        state_label = ("No activity since %s" % _day_label(build_last, now_e)) if build_last is not None \
             else "No activity logged yet"
 
     current_phase = None
@@ -3502,8 +3708,8 @@ def board(build_dir, now_value=None, cfg=None):
                                       "%d lines in the log could not be read and were skipped"))
     if read["bad_fields"]:
         count = len(read["bad_fields"])
-        warnings.append(_count_phrase(count, "%d value in the log had the wrong kind and shows as not recorded",
-                                      "%d values in the log had the wrong kind and show as not recorded"))
+        warnings.append(_count_phrase(count, "%d detail in the build record could not be read, so it shows as not recorded",
+                                      "%d details in the build record could not be read, so they show as not recorded"))
     open_work = [item for item in unfinished(read, now_text, cfg) if item["reason"] != "human"]
     if open_work:
         oldest = max(item["age_s"] for item in open_work)
@@ -3518,8 +3724,8 @@ def board(build_dir, now_value=None, cfg=None):
     except OSError:
         errors = []
     if errors:
-        warnings.append(_count_phrase(len(errors), "%d log entry failed and was not recorded",
-                                      "%d log entries failed and were not recorded"))
+        warnings.append(_count_phrase(len(errors), "%d note could not be saved to the build record",
+                                      "%d notes could not be saved to the build record"))
     eval_rows, eval_unreadable = _eval_board(build_dir, now_e)
     if eval_unreadable:
         warnings.append(_count_phrase(eval_unreadable, "%d eval result could not be read and was skipped",
@@ -3541,12 +3747,21 @@ def board(build_dir, now_value=None, cfg=None):
         owner_items.append(dict(entry, since_e=extra["since_e"]))
     owner = _owner_board(plan_out, owner_items, meta, state, state_label, feature_closed, build_last,
                          started, elapsed_total, now_e, allowed, stop_plain,
-                         running_any=running_any, quiet_s=timers["quiet_s"])
+                         running_any=running_any, quiet_s=timers["quiet_s"], stale=stale)
+    deadline_names = {item["label"] for item in stops}
+    shown_phase = phase_label(current_phase)
+    if state == "done":
+        shown_phase = "Finished"
+    elif current_phase in (None, "intake") and any(
+            span.get("kind") == "agent_call" and isinstance(span.get("node"), str) and span.get("node")
+            and span.get("actor") not in NON_PIECE_ROLES for span in spans):
+        # the phase was never moved on, but pieces were built
+        shown_phase = "Building"
 
     return {
         "build": {
             "project": project, "id": build_id, "title": title, "state": state,
-            "state_label": state_label, "phase": current_phase, "phase_label": phase_label(current_phase),
+            "state_label": state_label, "phase": current_phase, "phase_label": shown_phase,
                         "started": started,
             "last_activity": from_epoch(build_last) if build_last is not None else None,
             "elapsed_s": elapsed_total,
@@ -3559,7 +3774,7 @@ def board(build_dir, now_value=None, cfg=None):
         "agents": agent_entries,
         "agents_total": len(agent_entries),
         "pieces": pieces,
-        "recent": _board_recent(spans, labels, states, now_e, piece_names, stop_plain, allowed),
+        "recent": _board_recent(spans, labels, states, now_e, piece_names, stop_plain, allowed, deadline_names),
         "warnings": warnings,
         "evals": eval_rows,
         "owner": owner,
@@ -3602,7 +3817,10 @@ def list_builds(factory_home=None, now_value=None, cfg=None):
             waiting = len(data["waiting_on_you"])
             word = ("Needs you" if waiting > 0
                     else "Working" if data["build"]["state"] == "running"
-                    else "Finished" if data["build"]["state"] == "done" else "Quiet")
+                    else "Finished" if data["build"]["state"] == "done"
+                    else "Stalled" if data["owner"].get("stalled")
+                    else "All done" if data["owner"]["counts"]["total"]
+                    and data["owner"]["counts"]["done"] == data["owner"]["counts"]["total"] else "Quiet")
             found.append({"project": project, "id": build, "state": data["build"]["state"],
                           "state_label": data["build"]["state_label"],
                           "last_activity": data["build"]["last_activity"],
