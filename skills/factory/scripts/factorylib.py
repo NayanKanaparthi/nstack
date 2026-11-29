@@ -3449,33 +3449,35 @@ def settled_waits(build_dir, spans):
     again, given more rounds, had a rule changed, or was approved after the question was asked,
     the question is answered even if no line closed it. Questions without a piece never settle here.
     """
-    later = {}
+    # Order comes from the position in the record (lines are only ever added at the end), so a
+    # question and the reopen that answers it in the same second still read in the right order.
+    later, asked = {}, {}
     try:
         with open(str(Path(build_dir) / "trace.jsonl"), encoding="utf-8", errors="replace") as stream:
-            for raw in stream:
+            for position, raw in enumerate(stream):
                 try:
                     line = json.loads(raw)
                 except ValueError:
                     continue
-                if not isinstance(line, dict) or not isinstance(line.get("node"), str):
+                if not isinstance(line, dict):
+                    continue
+                if line.get("kind") == "wait" and isinstance(line.get("span_id"), str):
+                    asked.setdefault(line["span_id"], position)
+                if not isinstance(line.get("node"), str):
                     continue
                 kind = line.get("kind")
-                if not ((kind == "verdict" and line.get("verdict") == "approved")
+                if ((kind == "verdict" and line.get("verdict") == "approved")
                         or (kind == "deviation" and line.get("failure_class") in SETTLING_DEVIATIONS)):
-                    continue
-                when = to_epoch(line.get("ts"))
-                if when is not None and when > later.get(line["node"], float("-inf")):
-                    later[line["node"]] = when
+                    later[line["node"]] = position
     except OSError:
         return set()
     out = set()
     for span in spans:
         if span.get("kind") != "wait" or span.get("status") != "running":
             continue
-        node = span.get("node")
-        since = to_epoch(span.get("start") or span.get("event"))
-        if isinstance(node, str) and node in later and since is not None and since < later[node]:
-            out.add(span.get("span_id"))
+        node, sid = span.get("node"), span.get("span_id")
+        if isinstance(node, str) and node in later and sid in asked and asked[sid] < later[node]:
+            out.add(sid)
     return out
 
 

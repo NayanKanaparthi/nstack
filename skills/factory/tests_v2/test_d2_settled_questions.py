@@ -93,3 +93,20 @@ class SettledQuestions(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SameSecond(unittest.TestCase):
+    """A reopen written in the same second as the question still answers it: order is by record position."""
+
+    def test_same_second_reopen_settles(self):
+        lib = _load()
+        with tempfile.TemporaryDirectory(prefix="factory-d2s-") as tmp:
+            build = Path(tmp) / "runs" / "toy" / "b"
+            build.mkdir(parents=True)
+            at = "2026-11-29T15:00:00Z"
+            lines = [_wait("s1", "A", at, "Alpha stopped"),
+                     {"v": 1, "ts": at, "kind": "deviation", "node": "A", "failure_class": "reopened"},
+                     _wait("s2", "A", at, "Alpha stopped again")]
+            (build / "trace.jsonl").write_text("".join(json.dumps(l) + "\n" for l in lines))
+            spans = lib.read_build(build)["spans"]
+            self.assertEqual(lib.settled_waits(build, spans), {"s1"})
