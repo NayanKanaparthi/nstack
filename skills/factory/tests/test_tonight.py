@@ -20,7 +20,8 @@ from tests.test_plan_board import pg1_lines, plan_value
 
 
 FIXTURE_MAKER = Path(__file__).parent / "fixtures" / "tonight" / "make_tonight_fixtures.py"
-DOCS = (KIT_DIR / "README.md", KIT_DIR / "SKILL.md", KIT_DIR / "PROCESS.md")
+DOCS = (KIT_DIR / "REFERENCE.md", KIT_DIR / "SKILL.md", KIT_DIR / "PROCESS.md")
+ALL_DOCS = (KIT_DIR / "README.md",) + DOCS
 HOSTILE_TAGS = (
     "f-title", "f-piece", "f-purpose", "f-stage", "f-actor", "f-model", "f-call",
     "f-node-label", "f-plain", "f-notes", "f-next-step", "f-question", "f-answer",
@@ -514,7 +515,7 @@ class TonightModelAndDocsTests(FactoryTestCase):
         lib = self.require_module("factorylib")
         self.assertTrue(hasattr(lib, "model_family"),
                         "planned function missing: factorylib.model_family")
-        text = (KIT_DIR / "README.md").read_text()
+        text = (KIT_DIR / "REFERENCE.md").read_text()
         example = json.loads((KIT_DIR / "factory.example.json").read_text())
         cases = (("Only Claude Code", "anthropic", ["claude", "opencode"]),
                  ("Only Codex", "openai", ["codex", "opencode"]))
@@ -537,7 +538,7 @@ class TonightModelAndDocsTests(FactoryTestCase):
 
     def test_T_TN_17_readme_has_ordered_setup_guide_and_known_commands(self):
         """T-TN-17: README contains the complete setup path and only real factory commands."""
-        text = (KIT_DIR / "README.md").read_text()
+        text = (KIT_DIR / "REFERENCE.md").read_text()
         headings = (
             "## Install", "## Set up your models", "### 1. Sign in to one main tool",
             "### 2. Add free models with OpenCode (no key)",
@@ -564,7 +565,7 @@ class TonightModelAndDocsTests(FactoryTestCase):
 
     def test_T_TN_18_who_does_what_table_is_exact(self):
         """T-TN-18: the README model table has five jobs and the honest enforcement note."""
-        text = (KIT_DIR / "README.md").read_text()
+        text = (KIT_DIR / "REFERENCE.md").read_text()
         self.assertTrue("### Who does what" in text,
                         "planned README heading missing: ### Who does what")
         section = text.split("### Who does what", 1)[1]
@@ -664,13 +665,13 @@ class TonightModelAndDocsTests(FactoryTestCase):
             line = next((line for line in process.splitlines() if line.startswith("| " + role + " |")), "")
             self.assertTrue(line, "PROCESS role row missing: " + role)
             self.assertRegex(line, r"\[on trust\]\s*\|\s*$")
-        for text in (readme, skill, process):
+        for text in (path.read_text() for path in ALL_DOCS):
             for match in re.finditer(r"\[(?:enforced[^\]]*|on trust[^\]]*)\]", text):
                 self.assertIn(match.group(0), ("[enforced by code]", "[on trust]"))
 
     def test_T_TN_23_known_limits_has_proved_and_on_trust_rules(self):
         """T-TN-23: Known limits links enforced claims to tests and lists trust rules exactly."""
-        readme = (KIT_DIR / "README.md").read_text()
+        readme = (KIT_DIR / "REFERENCE.md").read_text()
         self.assertIn("## Known limits", readme)
         known = readme.split("## Known limits", 1)[1]
         enforced_at = known.find("### Rules the code enforces")
@@ -709,8 +710,8 @@ class TonightModelAndDocsTests(FactoryTestCase):
         for row in rows:
             self.assertIn("def %s(" % row[1], source,
                           "enforced rule names no real unittest function: " + row[1])
-        tags = sum(path.read_text().count("[enforced by code]") for path in DOCS)
-        self.assertLessEqual(tags, 3 * len(rows))
+        tags = sum(path.read_text().count("[enforced by code]") for path in ALL_DOCS)
+        self.assertLessEqual(tags, 4 * len(rows))
 
     @staticmethod
     def untagged_rule_lines(text):
@@ -736,15 +737,15 @@ class TonightModelAndDocsTests(FactoryTestCase):
 
     def test_T_TN_24_rule_phrase_lint_bites(self):
         """T-TN-24: governance phrases require a trust or code-enforcement label."""
-        for path in DOCS:
+        for path in ALL_DOCS:
             bad = self.untagged_rule_lines(path.read_text())
             self.assertEqual(bad, [], "%s has untagged rule lines:\n%s" %
                              (path.name, "\n".join(bad)))
-        mutation = (KIT_DIR / "README.md").read_text() + "\nMakers cannot change locked tests.\n"
+        mutation = (KIT_DIR / "REFERENCE.md").read_text() + "\nMakers cannot change locked tests.\n"
         mutation_bad = self.untagged_rule_lines(mutation)
         self.assertTrue(mutation_bad, "rule lint did not reject an untagged added sentence")
         self.assertIn("Makers cannot change locked tests.", "\n".join(mutation_bad))
-        mutated = (KIT_DIR / "README.md").read_text() + "\nMakers cannot change locked tests.\n"
+        mutated = (KIT_DIR / "REFERENCE.md").read_text() + "\nMakers cannot change locked tests.\n"
         bad = self.untagged_rule_lines(mutated)
         self.assertTrue(bad, "rule phrase lint did not reject an untagged sentence")
         self.assertIn("Makers cannot change locked tests.", "\n".join(bad))

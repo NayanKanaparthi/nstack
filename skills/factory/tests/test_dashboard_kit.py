@@ -763,7 +763,8 @@ class DashboardFileTests(DashboardTestCase):
 
     def test_T_DB_35_documentation_contract(self):
         """T-DB-35: README, skill, and process document dashboard and finish exactly."""
-        readme = (KIT_DIR / "README.md").read_text()
+        readme = (KIT_DIR / "REFERENCE.md").read_text()
+        short_readme = (KIT_DIR / "README.md").read_text()
         skill = (KIT_DIR / "SKILL.md").read_text()
         process = (KIT_DIR / "PROCESS.md").read_text()
         for heading in ("## Commands", "## Dashboard", "## Evals"):
@@ -793,7 +794,7 @@ class DashboardFileTests(DashboardTestCase):
         combined = readme + skill + process
         for item in exact:
             self.assertIn(item, combined)
-        for text in (readme, skill, process):
+        for text in (short_readme, readme, skill, process):
             self.assertNotIn("\u2014", text)
 
     def test_T_DB_56_browser_text_is_plain(self):
