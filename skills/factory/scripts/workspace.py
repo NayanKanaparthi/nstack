@@ -174,16 +174,20 @@ class _LoopHooks(object):
         self.owner.collect(self.piece, {"kind": "test_lock", "node": self.piece, "path": path, "sha256": sha256})
 
     def open_decision(self, question):
-        lib = importlib.import_module("factorylib")
-        try:
-            subprocess.run([sys.executable, str(SCRIPT_DIR / "factory.py"), "gate", "open", "--name",
-                            "%s stopped" % self.piece, "--question", str(question), "--recommend",
-                            "Give it more tries, or stop it.", "--node", self.piece, "--build",
-                            self.owner.build_name], capture_output=True, text=True, timeout=60,
-                           env=dict(os.environ, FACTORY_BUILD=self.owner.build_name,
-                                    FACTORY_ONE_WAIT_LINE="1"))
-        except (OSError, subprocess.SubprocessError, lib.FactoryError):
-            pass
+        open_gate(self.owner.build_name, self.piece, question, "Give it more tries, or stop it.")
+        return None
+
+
+def open_gate(build_name, piece, question, recommend):
+    """Open one owner question on a stopped piece through `factory gate open` (the one gate path)."""
+    lib = importlib.import_module("factorylib")
+    try:
+        return subprocess.run([sys.executable, str(SCRIPT_DIR / "factory.py"), "gate", "open", "--name",
+                               "%s stopped" % piece, "--question", str(question), "--recommend",
+                               str(recommend), "--node", piece, "--build", build_name],
+                              capture_output=True, text=True, timeout=60,
+                              env=dict(os.environ, FACTORY_BUILD=build_name, FACTORY_ONE_WAIT_LINE="1"))
+    except (OSError, subprocess.SubprocessError, lib.FactoryError):
         return None
 
 
@@ -204,6 +208,10 @@ class RealHooks(object):
         self.stopping = False
         self.lock = threading.RLock()
         self.started_at = time.time()
+
+    def open_question(self, piece, question, recommend):
+        """The driver's question for a piece that could not start (same gate path as other stops)."""
+        return open_gate(self.build_name, piece, question, recommend)
 
     # -- plain summaries -----------------------------------------------------
 

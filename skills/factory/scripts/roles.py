@@ -303,6 +303,28 @@ def _with_empty_tools(cmd):
     return out + [TOOLS_FLAG, ""]
 
 
+# Roles the engine never starts through `factory run --role`: the summary writer (factory plain)
+# picks its own effort when it has none.
+NO_EFFORT_NEEDED = ("summaries",)
+EFFORT_EXAMPLE = "medium"
+
+
+def effort_problem(role, entry):
+    """Plain reason when a role the engine launches has no usable effort, else None."""
+    if role in NO_EFFORT_NEEDED or not isinstance(entry, dict):
+        return None
+    effort = entry.get("effort")
+    if isinstance(effort, str) and effort.strip():
+        return None
+    return 'roles.%s.effort is missing (for example "%s")' % (role, EFFORT_EXAMPLE)
+
+
+def effort_problems(cfg):
+    """Every effort problem in the settings, one plain reason per role, sorted by role."""
+    roles = cfg.get("roles") if isinstance(cfg.get("roles"), dict) else {}
+    return [p for p in (effort_problem(role, entry) for role, entry in sorted(roles.items())) if p]
+
+
 def _fill(cmd, model, effort):
     return [str(part).replace("{model}", str(model)).replace("{effort}", str(effort)) for part in cmd]
 
@@ -330,6 +352,10 @@ def cmd_check(argv):
         if isinstance(entry, dict) and entry.get("model") and names and entry["model"] not in names:
             _fail(lib.EXIT.USAGE, "role %s names the model %s, which is not in the models list"
                   % (role, entry["model"]), "role model not in models list")
+    missing = effort_problems(cfg)
+    if missing:
+        _fail(lib.EXIT.USAGE, "%s. Every role the engine starts needs an effort: low, medium, high or xhigh."
+              % "; ".join(missing), "role without effort")
     print("roles check: ok")
     return lib.EXIT.OK
 
@@ -376,8 +402,8 @@ def cmd_run_role(argv):
         _fail(lib.EXIT.USAGE, "role %s has a blank effort in the settings. Set roles.%s.effort." % (args.role, args.role),
               "role with blank effort")
     if not effort:
-        _fail(lib.EXIT.USAGE, "role %s has no effort in the settings. Set roles.%s.effort." % (args.role, args.role),
-              "role without effort")
+        _fail(lib.EXIT.USAGE, "role %s has no effort in the settings. Set roles.%s.effort in factory.json "
+              "(for example \"%s\")." % (args.role, args.role, EFFORT_EXAMPLE), "role without effort")
     planned = entry.get("model")
     if _model_entry(cfg, planned) is None:
         _fail(lib.EXIT.USAGE, "role %s uses the model %s, which is not in the models list of the settings"

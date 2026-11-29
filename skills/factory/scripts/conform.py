@@ -33,8 +33,7 @@ def _read_jsonl(path):
 
 def _norm_call(value):
     """The driver names builder calls <piece>.builder.<n>; the plan calls that role maker."""
-    import re
-    return re.sub(r"\.builder\.(\d+)$", r".maker.\1", value)
+    return lib.norm_call(value)
 
 
 def _call_id(row):
@@ -43,9 +42,9 @@ def _call_id(row):
 
 
 def kit_summary_call(row):
-    """True for the kit's own summary-writer calls (actor summaries, call plain.*): never planned, never a gap."""
-    call = row.get("call")
-    return row.get("actor") == "summaries" and isinstance(call, str) and call.startswith("plain.")
+    """True for the kit's own helper calls (the summary writer): never planned, never a gap.
+    The same rule as factory check (factorylib.kit_helper_call)."""
+    return lib.kit_helper_call(row)
 
 
 def compare(expected_rows, trace_rows):
@@ -135,6 +134,7 @@ def main(argv):
     else:
         out = ["Plan compared with the record for %s: %s" % (result["build"], "conforms" if ok else "does not conform")]
         out.append("  " + ", ".join("%s %d" % (k, v) for k, v in counts.items()))
+        out.append("  " + lib.CALL_COUNT_NOTE)
         for title, items in (("missing", missing), ("unplanned", unplanned),
                              ("duplicate", duplicate), ("unfinished", unfinished)):
             for item in items:

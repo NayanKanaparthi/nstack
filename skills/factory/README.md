@@ -91,6 +91,7 @@ Good to know:
 | Checker | A separate AI that reviews the work against the goals and tries to break it. |
 | Second opinion | When a piece fails twice, an AI from another company looks at why before the next try. |
 | Record | The log of everything that happened: which AI ran, what was checked, who decided. |
+| Summaries | A small helper that rewrites each step's note in plain words for the board. It is not build work: when it is slow or stuck, the build still goes on and can still be closed. |
 
 ## What Factory guarantees, and why it matters
 

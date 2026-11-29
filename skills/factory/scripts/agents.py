@@ -255,10 +255,27 @@ def _stop_group(process, grace):
         pass
 
 
+# Terminal control codes a model's command line tool may print (colours, cursor moves, the spinner
+# ollama draws while it thinks). They are not words: they are taken out before anything is stored or shown.
+_TERMINAL_CODES_RE = re.compile(
+    "\x1b\\[[0-?]*[ -/]*[@-~]"           # CSI: colours, cursor moves, show and hide cursor
+    "|\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)"  # OSC: window titles, links
+    "|\x1b[@-Z\\\\-_]"                 # other two-character escapes
+    "|\\[\\?[0-9;]+[hl]"                 # a cursor code whose escape character was already lost
+    "|[\u2800-\u28ff]"                  # braille spinner frames
+    "|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # other control characters (tabs and line ends stay)
+
+
+def strip_terminal_codes(text):
+    """Text without terminal control codes (ANSI sequences, spinner frames, stray control characters)."""
+    return _TERMINAL_CODES_RE.sub("", text) if isinstance(text, str) and text else (text or "")
+
+
 class _Capture(object):
     """Streams a program's output to its file and to the caller, keeping a bounded tail."""
 
-    def __init__(self, stream, out_path, echo=True):
+    def __init__(self, stream, out_path, echo=True, strip_codes=False):
+        self.strip_codes = strip_codes
         self.stream = stream
         self.out = open(str(out_path), "a", encoding="utf-8")
         self.chars = 0
@@ -267,6 +284,9 @@ class _Capture(object):
         self.thread = threading.Thread(target=self._pump)
         self.thread.daemon = True
         self.thread.start()
+
+    def _clean(self, text):
+        return strip_terminal_codes(text) if self.strip_codes else text
 
     def _emit(self, text):
         """Write text that has already been through factorylib.redact."""
@@ -373,10 +393,10 @@ class _Capture(object):
                 held += text
                 ends = max(held.rfind("\n", start), held.rfind("\r", start)) + 1
                 if ends and not self._open(held[:ends]):
-                    self._emit(lib.redact(held[:ends]))
+                    self._emit(lib.redact(self._clean(held[:ends])))
                     held = held[ends:]
                 if done:
-                    self._emit(lib.redact(held))
+                    self._emit(lib.redact(self._clean(held)))
                 elif len(held) > self._CAP:
                     skipped, sig, held = len(held.encode("utf-8")), self._sig(held), ""
         except (OSError, ValueError):
@@ -587,7 +607,8 @@ def _execute(build, spec, finalize=None):
         except OSError as exc:
             launch_error = ("program could not be started: %s" % (exc.strerror or exc), 126)
         if process is not None:
-            capture = _Capture(process.stdout, out_path, echo=not spec.get("quiet"))
+            capture = _Capture(process.stdout, out_path, echo=not spec.get("quiet"),
+                               strip_codes=kind == "agent_call")
             if feed:
                 writer = threading.Thread(target=_feed, args=(process.stdin, input_text.encode("utf-8")))
                 writer.daemon = True
@@ -1429,7 +1450,7 @@ def _summary_prompt(role, piece_name, span, note, rejected, before, after, rules
 
 
 def _reply_text(raw):
-    text = lib.plain_clean(" ".join((raw or "").split()))
+    text = lib.plain_clean(" ".join(strip_terminal_codes(raw or "").split()))
     text = re.sub(r"(?i)^plain\s*:\s*", "", text).strip().strip("\"'“”").strip()
     return " ".join(lib.plain_sentences(text)[:3])
 
@@ -1468,6 +1489,47 @@ def _summary_argv(cfg, role):
     return [program, "-p"] + (["--model", model] if model else []), True
 
 
+SUMMARY_LIMIT_S = 60.0     # the default time limit of one summary call
+SUMMARY_GRACE_S = 30.0     # time on top of the limit before the kit closes a summary call itself
+
+
+def close_overdue_summaries(build_dir, now_epoch=None):
+    """Close every summary call still open past its time limit as timed out. Returns the closed ids.
+
+    The summary writer runs in the background. If its program was cut off (a closed terminal, a
+    stopped driver) its call would stay open forever; this writes the ending it never wrote."""
+    try:
+        spans = lib.read_build(build_dir)["spans"]
+    except Exception:
+        return []
+    now_value = lib.now_epoch() if now_epoch is None else now_epoch
+    closed = []
+    for span in spans:
+        if span.get("actor") != "summaries" or span.get("status") != "running":
+            continue
+        started = lib.to_epoch(span.get("start"))
+        limit = span.get("limit_s")
+        limit = float(limit) if lib._is_number(limit) and limit > 0 else SUMMARY_LIMIT_S
+        if started is None or now_value - started <= limit + SUMMARY_GRACE_S:
+            continue
+        fields = {"kind": span.get("kind") or "agent_call", "span_id": span["span_id"], "status": "failed",
+                  "end": lib.from_epoch(now_value), "duration_s": _number(round(now_value - started, 1)),
+                  "exit_code": lib.EXIT.TIMEOUT, "failure_class": "model-stall",
+                  "notes": "timed out after %gs; the kit closed it because the summary writer passed its "
+                           "time limit" % limit,
+                  "plain": "The summary writer ended early because it ran past its time limit of %s. "
+                           "It is only a helper, so the build goes on." % lib.plain_duration(limit),
+                  "plain_source": "auto", "stop_reason": "stuck"}
+        if span.get("call"):
+            fields["call"] = span["call"]
+        try:
+            lib.append(build_dir, fields)
+            closed.append(span["span_id"])
+        except (OSError, lib.FactoryError):
+            continue
+    return closed
+
+
 def cmd_plain(argv):
     p = _parser("plain")
     p.add_argument("--build")
@@ -1488,6 +1550,7 @@ def cmd_plain(argv):
     if args.dry_run:
         print("factory: %d entries would be rewritten" % len(chosen))
         return lib.EXIT.OK
+    close_overdue_summaries(build.dir)
     role = (cfg.get("roles") or {}).get("summaries")
     if not args.fallback_only and (not isinstance(role, dict) or not role.get("runner")):
         _fail(lib.EXIT.MISSING, "no summaries role in factory.json; add roles.summaries, "
@@ -1542,7 +1605,8 @@ def cmd_plain(argv):
                     "kind": "agent_call", "actor": "summaries", "call": "plain.%s.%d" % (span["span_id"], attempt),
                     "model": role.get("model"), "runner": role.get("runner"), "argv": argv_base,
                     "input_text": prompt, "input_as_arg": as_arg, "timeout": timeout, "quiet": True,
-                    "no_expected": True, "auto_plain": SUMMARY_AUTO_PLAIN, "result": result})
+                    "no_expected": True, "auto_plain": SUMMARY_AUTO_PLAIN, "result": result,
+                    "extra": {"limit_s": _number(timeout)}})
                 if code == lib.EXIT.TIMEOUT:
                     timeouts += 1 if attempt == 1 else 0
                     break
@@ -1628,13 +1692,16 @@ def cmd_check(argv):
     counts = {"expected": 0, "logged": 0, "matched": 0, "missing": 0, "unplanned": 0,
               "duplicate": 0, "unfinished": len(unfinished)}
     if not args.orphans_only:
-        expected = _load_expected(build.dir)
+        _norm = lib.norm_call
+        expected, seen_calls = [], set()
+        for entry in _load_expected(build.dir):  # one entry per call, counted as factory conform counts
+            if _norm(entry["call"]) not in seen_calls:
+                seen_calls.add(_norm(entry["call"]))
+                expected.append(entry)
         labels = _labels(spans)
-        # the kit's own summary-writer calls (actor summaries, call plain.*) are housekeeping, not plan work
+        # the kit's own helper calls (the summary writer) are housekeeping, not plan work (same rule as conform)
         agent_spans = [span for span in spans if span.get("kind") == "agent_call" and span.get("v", 1) == 1
-                       and not (span.get("actor") == "summaries"
-                                and str(span.get("call") or "").startswith("plain."))]
-        _norm = lambda value: re.sub(r"\.builder\.(\d+)$", r".maker.\1", value)
+                       and not lib.kit_helper_call(span)]
         planned = set(_norm(entry["call"]) for entry in expected)
         by_call = {}
         for span in agent_spans:
@@ -1678,6 +1745,8 @@ def cmd_check(argv):
         for line in findings:
             print(line)
         print(summary)
+        if not args.orphans_only:
+            print(lib.CALL_COUNT_NOTE)
     return lib.EXIT.NO if findings else lib.EXIT.OK
 
 

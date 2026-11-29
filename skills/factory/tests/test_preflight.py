@@ -19,9 +19,9 @@ class PreflightTests(FactoryTestCase):
         self.config.update({
             "constitution": "CONSTITUTION.md",
             "roles": {
-                "maker": {"runner": "claude", "model": "maker-model"},
+                "maker": {"runner": "claude", "model": "maker-model", "effort": "low"},
                 "reviewer": {
-                    "runner": "codex", "model": "review-model",
+                    "runner": "codex", "model": "review-model", "effort": "low",
                     "fallback": [
                         {"runner": "opencode", "model": "opencode/free-model"},
                         {"runner": "opencode", "model": "ollama/local-model"},
@@ -204,10 +204,10 @@ class PreflightTests(FactoryTestCase):
             "claude": 0.3, "codex": 0.3, "opencode": 0.3, "cursor": 0.3,
         }
         self.config["roles"] = {
-            "one": {"runner": "claude", "model": "one"},
-            "two": {"runner": "codex", "model": "two"},
-            "three": {"runner": "opencode", "model": "three"},
-            "four": {"runner": "cursor", "model": "four"},
+            "one": {"runner": "claude", "model": "one", "effort": "low"},
+            "two": {"runner": "codex", "model": "two", "effort": "low"},
+            "three": {"runner": "opencode", "model": "three", "effort": "low"},
+            "four": {"runner": "cursor", "model": "four", "effort": "low"},
         }
         self.config["vendors"] = {"required": [], "optional": []}
         self.write_config()
@@ -237,7 +237,7 @@ class PreflightTests(FactoryTestCase):
             with self.subTest(runner=runner, index=index):
                 fake = self.fake_program("exact-%d" % index, body)
                 model = "probe-%d" % index
-                self.config["roles"] = {"probe": {"runner": runner, "model": model}}
+                self.config["roles"] = {"probe": {"runner": runner, "model": model, "effort": "low"}}
                 self.config["vendors"] = {"required": [], "optional": []}
                 self.write_config()
                 variable = "FACTORY_%s_BIN" % runner.upper()

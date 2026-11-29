@@ -418,10 +418,28 @@ def _bad_setting(cfg):
     return None
 
 
+def _effort_problem(role, entry):
+    """The same effort rule `factory roles check` and `factory run --role` use."""
+    try:
+        import roles as roles_module
+    except ImportError:
+        return None
+    return roles_module.effort_problem(role, entry)
+
+
+def _optional_vendors(cfg):
+    vendors = cfg.get("vendors") if isinstance(cfg.get("vendors"), dict) else {}
+    required = set(vendors.get("required") or [])
+    return set(v for v in (vendors.get("optional") or []) if v not in required)
+
+
 def _model_line(cfg, runner, model, probe):
     klass = _class_words(cfg, runner, model)
     if probe["ok"]:
         return ("PASS", "answered in %s, %s" % (_seconds_words(probe["seconds"]), klass), "")
+    if runner in _optional_vendors(cfg) and probe.get("reason") in ("not installed", "not running"):
+        # an optional tool that is not here is a note; the role line says whether a role is left without a model
+        return ("WARN", "%s (optional), %s" % (probe["reason"], klass), probe["fix"])
     return ("FAIL", "%s, %s" % (probe["reason"], klass), probe["fix"])
 
 
@@ -462,6 +480,10 @@ def build_plan(cfg, release):
         def compute(res):
             main_runner, main_model = models[0]
             main = res[keys[0]]["value"]
+            effort = _effort_problem(role, (cfg.get("roles") or {}).get(role))
+            if effort:
+                return ("FAIL", "the engine cannot start this role: %s" % effort,
+                        'add "effort": "medium" to roles.%s in factory.json' % role)
             if main["ok"]:
                 if _may_keep(cfg, main_runner, main_model):
                     return ("WARN", "%s works, but it may keep what it is sent, so it only gets calls marked non-private"
@@ -485,6 +507,15 @@ def build_plan(cfg, release):
             detail = "no working model for the %s role: %s failed (%s)" % (role, main_model, main["reason"])
             if notes:
                 detail += "; " + "; ".join(notes)
+            missing = []
+            for (runner, _model), key in zip(models, keys):
+                if res[key]["value"].get("reason") in ("not installed", "not running") and runner not in missing:
+                    missing.append(runner)
+            if missing:
+                detail += "; this role needs %s, which %s not installed or not running here" % (
+                    " or ".join(missing), "is" if len(missing) == 1 else "are")
+                return ("FAIL", detail, "install %s, or point roles.%s and its fallbacks at a model you have "
+                        "(REFERENCE.md, Set up your models)" % (" or ".join(missing), role))
             return ("FAIL", detail, main["fix"])
         return keys, compute
 
@@ -737,15 +768,22 @@ def main(argv):
         out.append("")
         out.append(CREDIT_LINE)
         out.append(summary)
-        seen = []
-        fixed = [r for r in rows if r["result"] in ("FAIL", "WARN") and (r["fix"] or r["result"] == "FAIL")]
-        fixed.sort(key=lambda r: r["result"] != "FAIL")
-        for row in fixed:
-            fix = row["fix"] or "see the line above"
-            if fix not in [f for _n, f in seen]:
-                seen.append((row["name"], fix))
+        # Only failures are numbered problems. A warning (an optional tool that is missing, a fallback
+        # in use) is a note: it never makes the build not ready.
+        seen, notes = [], []
+        for row in rows:
+            if row["result"] == "FAIL":
+                fix = row["fix"] or "see the line above"
+                if fix not in [f for _n, f in seen]:
+                    seen.append((row["name"], fix))
+            elif row["result"] == "WARN" and row["fix"] and row["fix"] not in [f for _n, f in notes]:
+                notes.append((row["name"], row["fix"]))
         for number, (name, fix) in enumerate(seen, 1):
             out.append("%d. %s: %s" % (number, name, fix))
+        if notes:
+            out.append("Notes (not problems; nothing here stops a build):")
+            for name, fix in notes:
+                out.append("- %s: %s" % (name, fix))
     sys.stdout.write("\n".join(out) + "\n")
     sys.stdout.flush()
 

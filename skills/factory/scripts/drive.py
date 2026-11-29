@@ -10,6 +10,7 @@ Python 3.9 standard library only.
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -57,6 +58,46 @@ def _same_or_nested(a, b):
 
 def _tail(text, count=TESTS_TAIL):
     return "\n".join(str(text or "").splitlines()[-count:])
+
+
+def launch_reason(detail):
+    """The plain reason a launch failed, from the recorded launch note: the kit's own refusal line
+    when there is one (for example a role with no effort), else the program's last words."""
+    text = " ".join(str(detail or "").split())
+    if not text:
+        return ""
+    found = text.rfind("factory: ")
+    if found >= 0:
+        text = text[found + len("factory: "):]
+    else:
+        head = re.match(r"^launch of (\S+) for \S+ ended with exit (\S+): (.*)$", text)
+        if head:
+            text = "the %s program ended with exit %s (%s)" % (head.group(1), head.group(2), head.group(3))
+    return text.strip().rstrip(".")
+
+
+_EFFORT_RE = re.compile(r"\brole ([A-Za-z0-9_-]+) has (?:no|a blank) effort\b")
+
+
+def launch_question(name, reason, plain_check=None):
+    """A plain owner question for a piece that could not start, short enough for the gate."""
+    effort = _EFFORT_RE.search(reason or "")
+    plain_reasons = []
+    if effort:
+        plain_reasons.append("the %s role has no effort setting" % effort.group(1).replace("-", " "))
+    elif reason.startswith("the ") and " program ended with exit " in reason:
+        plain_reasons.append(reason.split(" (", 1)[0])
+    if reason:
+        plain_reasons.append(reason[:160])
+    plain_reasons.append("its settings stopped the launch")
+    for why in plain_reasons:
+        text = "%s could not start: %s. Fix the settings, then ask for another try." % (name, why)
+        if len(text) <= 300 and (plain_check is None or not plain_check(text)):
+            return text
+    return "%s could not start. Fix the settings, then ask for another try." % name
+
+
+LAUNCH_RECOMMEND = "Fix the settings, then reopen the piece and run the build again."
 
 
 class _Driver(object):
@@ -382,6 +423,8 @@ class _Driver(object):
                 reason = "stopped_by_owner" if outcome.get("owner_stop") else "launch_failed"
                 self.add("loop_stop", node=piece, reason=reason, detail=str(failed_launch)[:400],
                          round=number, group=[piece] + self.dependents(piece))
+                if reason == "launch_failed":
+                    self.ask_launch_question(piece, failed_launch)
             return
         stopped_here = any(r.get("kind") == "loop_stop" for r in records)
         if not verdict_here and not outside and not (stopped_here and self.is_held(piece)):
@@ -404,6 +447,26 @@ class _Driver(object):
             self.add("loop_stop", node=piece, reason=outcome["loop_stop"], group=group)
         elif not any(r.get("kind") == "loop_stop" for r in records):
             self.retry_or_stop(piece)
+
+    def plain_name(self, piece):
+        specs = self.spec.get("loop_specs") if isinstance(self.spec.get("loop_specs"), dict) else {}
+        return (specs.get(piece) or {}).get("plain_name") or self.by_id[piece].get("plain_name") or piece
+
+    def ask_launch_question(self, piece, detail):
+        """A failed launch waits for the owner like any other stop: one question through the gate."""
+        opener = getattr(self.hooks, "open_question", None)
+        if not callable(opener):
+            return
+        check = None
+        try:
+            check = importlib.import_module("factorylib").plain_check
+        except Exception:
+            pass
+        question = launch_question(self.plain_name(piece), launch_reason(detail), check)
+        try:
+            opener(piece, question, LAUNCH_RECOMMEND)
+        except Exception:  # the stop is already on record; a lost question must not end the driver
+            pass
 
     def reject_own(self, piece, outcome, outside):
         number = self.top_round(piece) or outcome.get("round") or 1
@@ -535,7 +598,9 @@ class _Driver(object):
                 elif reason == "stopped_by_owner":
                     parts.append("%s was stopped by you" % pid)
                 elif reason == "launch_failed":
-                    parts.append("%s stopped because its launch failed" % pid)
+                    why_text = launch_reason(why[-1].get("detail")) if why else ""
+                    parts.append("%s stopped because its launch failed%s" % (
+                        pid, " (%s)" % why_text if why_text else ""))
                 else:
                     detail = (why[-1].get("why") if why else None) or ""
                     parts.append("%s stopped on a loop rule%s%s" % (

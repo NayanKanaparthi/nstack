@@ -2510,6 +2510,23 @@ _PLAN_STAMPED_RE = re.compile(r"^plan-(\d{8}T\d{6}Z)(?:-(\d+))?\.json$")
 CHECKER_ROLES = ("checker", "plan-reviewer", "public-reviewer", "final-reviewer", "judge")
 TEST_ROLES = ("test-writer",)
 NON_PIECE_ROLES = ("orchestrator", "summaries")
+
+# How `factory check` and `factory conform` count agent calls (one rule for both).
+KIT_HELPER_ACTORS = ("summaries",)
+CALL_COUNT_NOTE = ("Counted: the agent calls the plan expects (builder, checker, test writer and the "
+                   "other roles, one per try). Summary writers and other kit helpers are not counted.")
+
+
+def norm_call(value):
+    """One name per call: the driver names builder calls <piece>.builder.<n>; the plan says maker."""
+    return re.sub(r"\.builder\.(\d+)$", r".maker.\1", value) if isinstance(value, str) else value
+
+
+def kit_helper_call(row):
+    """True for the kit's own helper calls (the summary writer): never planned, never counted."""
+    call = row.get("call") if isinstance(row, dict) else None
+    return isinstance(row, dict) and (row.get("actor") in KIT_HELPER_ACTORS
+                                      or (isinstance(call, str) and call.startswith("plain.")))
 NO_PLAIN_NAME = "A piece without a plain name"
 OTHER_WORK_NAME = "Work outside the plan"
 OTHER_WORK_PURPOSE = "Work that was done but is not one of the planned pieces."

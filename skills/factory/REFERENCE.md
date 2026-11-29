@@ -68,14 +68,14 @@ You need a git project, one main agent tool signed in, and ideally a second comp
 1. **Settings.** In the project folder run `factory init`, then open `factory.json` and set three things.
    - `tests.fast.cmd`: the command that runs your quick tests, with its `timeout_s`. The kit runs it before and after every merge.
    - `models`: one entry per model, each with `name`, `runner`, `company`, `level` (a number, higher is more capable), and the marks `free` and `keeps_data`, each exactly `true` or `false`. A model from a free tier that may keep what you send gets `"free": true, "keeps_data": true`.
-   - `roles`: for `planner`, `maker`, `checker`, `plan-reviewer`, `test-writer`, `stuck-diagnosis` and `final-reviewer`, give the `runner`, a `model` that is in your `models` list, and an `effort`. Outside roles must name another company than the maker.
+   - `roles`: for `planner`, `maker`, `checker`, `plan-reviewer`, `test-writer`, `stuck-diagnosis` and `final-reviewer`, give the `runner`, a `model` that is in your `models` list, and an `effort` (`low`, `medium`, `high` or `xhigh`). A role without an effort cannot start, so `roles check` and `preflight` refuse it: `roles.test-writer.effort is missing (for example "medium")`. Outside roles must name another company than the maker.
    - Under `runners`, each runner needs a `text_only_cmd` and `"text_only_verified": true` only if you have confirmed that command cannot edit files or run commands. A free or data-keeping model is refused on a runner without it.
    - Check it: `factory.py roles check` and `factory preflight`. Two different files are read here. The engine takes roles and models from `factory.json`. Preflight checks the runners in the machine file (`machine.example.json` shows the shape), so it may warn that it ignores the `models` list. That warning is expected and does not mean the engine ignores it.
 2. **The plan.** Put `GOALS.md` and `GRAPH.yaml` in your plan folder (start from `templates/GRAPH.engine.yaml` and `templates/GOALS.engine.md`; the older `GRAPH.yaml` and `GOALS.md` templates are for the hand-run process and lack the engine fields). In `GOALS.md`, each criterion is a row of an `Id | In plain words | Proof` table. The id must look like `G<number>.<number>`, for example `G1.1`; other shapes such as `AC1` or `GQ.1` are rejected. In `GRAPH.yaml`, each piece lists `depends_on`, `owns_files`, `test_files`, `criteria` (ids from `GOALS.md`), `check_cmd` (the command whose result lines show which criteria pass), `max_rounds`, `max_minutes`, `no_progress_rounds`, and the roles `tests_by`, `maker` and `checker`. Every criterion belongs to exactly one piece, and two pieces that can run at the same time may not own the same file. A list can be written on one line like `[a.py, b.py]` or one item per line, each starting with a dash, and `owns_files` must name at least one file. In the Proof column, name the file and the function the test should use, so the test writer and the builder agree on where the code lives. Check it: `factory.py graph check` (add a plan folder or a `GRAPH.yaml` path to check a plan somewhere else). It runs the same checks as `factory new --from-graph`.
 3. **Start the build.** `factory new <build-id> --title "..." --from-graph <plan folder>/GRAPH.yaml`. Only after `factory new` can you run `factory.py next --json` to see which pieces are ready, running or waiting (before it, there is no build selected and the command exits 3).
 4. **Run it.** `factory.py drive` runs in the foreground and prints one plain line when it ends. It ends with exit 0 when every piece is done, 3 when everything left is waiting for you, and 4 when you ran `factory.py stop --driver`. `factory.py start` runs the same driver in the background. Watch with `factory status`, `factory.py loop` or `factory dashboard`.
-5. **Answer a stopped piece.** When a piece hits a stop rule, the driver opens one question on it and the piece, and every piece that waits on it, stays stopped. The driver then ends with exit 3. To give the piece another go, run `factory.py reopen <piece> --reason "why"` (it needs a reason, and it carries the round count on), then run `factory.py drive` again. To stop the piece for good, leave it stopped and close the question with `factory gate close <id> --answer "..."`.
-6. **Check what happened.** `factory.py conform` compares the plan with the record. `factory check` also verifies the record's fingerprints. When all pieces are done, run `factory finish`.
+5. **Answer a stopped piece.** When a piece hits a stop rule, the driver opens one question on it and the piece, and every piece that waits on it, stays stopped. The driver then ends with exit 3. A piece that could not start at all (its launch failed, for example because a role has no effort) stops the same way: the driver's last line gives the reason, and the question says what to fix. To give the piece another go, run `factory.py reopen <piece> --reason "why"` (it needs a reason, and it carries the round count on; a piece that never started keeps 0 rounds and its next round is 1), then run `factory.py drive` again. Fix the settings first when the launch failed. To stop the piece for good, leave it stopped and close the question with `factory gate close <id> --answer "..."`.
+6. **Check what happened.** `factory.py conform` compares the plan with the record. `factory check` also verifies the record's fingerprints. Both count the same calls: the agent calls the plan expects, one per try; summary writers and other kit helpers are not counted. When all pieces are done, run `factory finish`.
 
 The release gate stays yours: no release step runs until you have said yes for the exact commit and the tests on it are green. [enforced by code]
 
@@ -85,9 +85,9 @@ The release gate stays yours: no release step runs until you have said yes for t
 
 `log end`, `log event`, `run` and `step` take `--plain` (a one to three sentence summary in plain words), `--stop-reason` (`on_purpose`, `usage_limit`, `stuck`, `error`), and `--next-step`; `run` also takes `--plain-file` and `--group`. `factory plain` writes summaries for steps that have none (`--dry-run`, `--limit`, `--timeout`, `--fallback-only`). `factory new --from-graph` writes `plan.json` from the graph's `stages:` block, and `--stop-plain "GATE B=Release decision"` names a deadline in plain words. `gate open --node <piece>` ties a question to a piece.
 
-Engine commands (this release): `graph check`, `next`, `loop`, `start`, `drive`, `stop`, `reopen`, `tests`, `roles` (`roles check`, `roles resolve`), `run --role`, `conform` and `bootstrap` (`run-check`, `audit`, `tests-first`). Run any of them with `--help` where it has one. Not installed yet: `notice`, `rules`, `guard`; each says `is not installed` and does nothing.
+Engine commands (this release): `graph check`, `next`, `loop`, `start`, `drive`, `stop`, `reopen`, `tests`, `roles` (`roles check`, `roles resolve`), `run --role`, `conform` and `bootstrap` (`run-check`, `audit`, `tests-first`). Run any of them with `--help` where it has one. Not installed yet: `notice`, `rules`, `guard`; each says `is not installed` and does nothing, and `factory --help` lists them only under "Planned, not installed yet".
 
-`factory finish` closes a build: `factory finish --build demo/alpha` names the build (without it, the newest one), `--leftover B2="not needed after all"` gives a reason for each call or piece you leave open on purpose (repeat it for more than one), and `--plain "..."` sets the one plain sentence shown for the close. An open question to you can never be a leftover. When something is still open and has no reason, the command prints what is open, writes nothing and exits with 1. It does not refuse when `factory check` fails; run `factory check` first. [on trust]
+`factory finish` closes a build: `factory finish --build demo/alpha` names the build (without it, the newest one), `--leftover B2="not needed after all"` gives a reason for each call or piece you leave open on purpose (repeat it for more than one), and `--plain "..."` sets the one plain sentence shown for the close. An open question to you can never be a leftover. The summary writer (`factory plain`, which the driver starts in the background) is not build work, so its calls never keep a build from closing; a summary call still open past its time limit is closed as timed out. When something is still open and has no reason, the command prints what is open, writes nothing and exits with 1. It does not refuse when `factory check` fails; run `factory check` first. [on trust]
 
 ## Dashboard
 
@@ -141,7 +141,7 @@ Start a build with `factory new demo --title Demo`, then run `factory eval run u
 
 ## Install
 
-Requirements: Python 3.9 or newer, standard library only. Git. The agent CLIs the default settings require: `claude`, `codex` and `opencode` (`ollama` and `cursor` are optional). See "Set up your models" below if you have only one of them. If one is missing, preflight reports `Not ready`. Change `vendors` and `roles` in `factory.json` to fit what you have.
+Requirements: Python 3.9 or newer, standard library only. Git. The example settings require only the `claude` agent CLI; `codex`, `opencode`, `ollama` and `cursor` are optional. The outside roles in the example (plan review, test writing, a second opinion when stuck, final review) use Codex first, then OpenCode, then Ollama, so at least one of those must work. Preflight names each role that has no working tool and the tools it could use; a missing optional tool alone is a note, not a problem. See "Set up your models" below if you have only one of them. Change `vendors` and `roles` in `factory.json` to fit what you have.
 
 1. Copy this folder to `~/.claude/skills/factory` (or link it there).
 2. In a project folder, run `python3 ~/.claude/skills/factory/scripts/factory.py init`. This writes `factory.json`.
@@ -188,17 +188,17 @@ Edit `vendors` and `roles` in `factory.json`, then run `factory preflight`. `ven
   "vendors": {"required": ["claude", "opencode"], "optional": ["ollama", "cursor"]},
   "roles": {
     "planner": {"runner": "claude", "model": "PICK-A-CLAUDE-MODEL-FROM-YOUR-LIST", "effort": "medium"},
-    "maker": {"runner": "claude", "model": "PICK-A-CLAUDE-MODEL-FROM-YOUR-LIST"},
-    "checker": {"runner": "claude", "model": "PICK-A-CLAUDE-MODEL-FROM-YOUR-LIST"},
+    "maker": {"runner": "claude", "model": "PICK-A-CLAUDE-MODEL-FROM-YOUR-LIST", "effort": "high"},
+    "checker": {"runner": "claude", "model": "PICK-A-CLAUDE-MODEL-FROM-YOUR-LIST", "effort": "high"},
     "plan-reviewer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS", "effort": "high",
                       "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
-    "test-writer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS",
+    "test-writer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS", "effort": "high",
                     "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
-    "final-reviewer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS",
+    "final-reviewer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS", "effort": "high",
                        "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
-    "stuck-diagnosis": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS",
+    "stuck-diagnosis": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS", "effort": "high",
                         "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
-    "summaries": {"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST", "fallback": []}
+    "summaries": {"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST", "effort": "low", "fallback": []}
   }
 }
 ```
@@ -210,20 +210,22 @@ Edit `vendors` and `roles` in `factory.json`, then run `factory preflight`. `ven
   "vendors": {"required": ["codex", "opencode"], "optional": ["ollama", "cursor"]},
   "roles": {
     "planner": {"runner": "codex", "model": "PICK-A-CODEX-MODEL-FROM-YOUR-LIST", "effort": "medium"},
-    "maker": {"runner": "codex", "model": "PICK-A-CODEX-MODEL-FROM-YOUR-LIST"},
-    "checker": {"runner": "codex", "model": "PICK-A-CODEX-MODEL-FROM-YOUR-LIST"},
+    "maker": {"runner": "codex", "model": "PICK-A-CODEX-MODEL-FROM-YOUR-LIST", "effort": "high"},
+    "checker": {"runner": "codex", "model": "PICK-A-CODEX-MODEL-FROM-YOUR-LIST", "effort": "high"},
     "plan-reviewer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS", "effort": "high",
                       "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
-    "test-writer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS",
+    "test-writer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS", "effort": "high",
                     "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
-    "final-reviewer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS",
+    "final-reviewer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS", "effort": "high",
                        "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
-    "stuck-diagnosis": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS",
+    "stuck-diagnosis": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS", "effort": "high",
                         "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
-    "summaries": {"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST", "fallback": []}
+    "summaries": {"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST", "effort": "low", "fallback": []}
   }
 }
 ```
+
+If you do not have OpenCode: remove it from vendors, and replace the opencode entries in roles and fallbacks with a model you have. For example, with Claude and Codex only, keep `"vendors": {"required": ["claude", "codex"], "optional": ["ollama", "cursor"]}`, give `plan-reviewer`, `test-writer`, `stuck-diagnosis` and `final-reviewer` a Codex model, and drop the opencode fallbacks. The same goes for Ollama: remove an Ollama fallback you do not have, and give `summaries` a model you have. Then run `factory roles check` and `factory preflight`.
 
 These blocks set only `vendors` and `roles`. The engine also needs every model you name in the `models` list (`name`, `runner`, `company`, `level`, `free`, `keeps_data`), and a runner that carries a free or data-keeping model needs a `text_only_cmd` you have verified (`"text_only_verified": true`). Copy the shape from `factory.example.json`, then run `factory roles check`. `stuck-diagnosis` is the outside second opinion after a piece fails twice; without it, a piece that fails twice stops and asks you.
 
@@ -245,7 +247,7 @@ On the engine path the model picker chooses. With `factory.py run --role <role>`
 
 ## How a run goes
 
-1. `factory preflight` checks settings, the log folder, every model your roles use, the vendors, that the machine stays awake and that notifications reach you.
+1. `factory preflight` checks settings, the log folder, every model your roles use, the vendors, that the machine stays awake and that notifications reach you. Only failures are numbered problems. Warnings, such as an optional tool you do not have, are listed under "Notes" and never make it `Not ready`.
 2. `factory new <build-id> --title "..."` starts a build and its log.
 3. The orchestrator writes the plan from `templates/`, a reviewer from another vendor checks it, and you answer a short list of plain questions at GATE A. [on trust]
 4. A test writer writes failing tests. Their hashes are recorded in `TESTLOCK`. Makers cannot change them. [on trust]

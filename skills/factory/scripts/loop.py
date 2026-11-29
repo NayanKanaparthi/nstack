@@ -1066,7 +1066,9 @@ class _QuietParser(argparse.ArgumentParser):
 
 
 def _piece_state(build_dir, piece):
-    """(state, top round, seen a verdict) from the trace: approved, rejected, stopped, reopened."""
+    """(state, top round, seen a verdict) from the trace: approved, rejected, stopped, reopened.
+
+    A piece whose launch failed before any round counts as seen: it is stopped and can be reopened."""
     state, top, seen, stop_round, later_work = None, 0, False, None, False
     with open(str(Path(build_dir) / "trace.jsonl"), encoding="utf-8", errors="replace") as stream:
         for raw in stream:
@@ -1093,6 +1095,8 @@ def _piece_state(build_dir, piece):
                 later_work = False
                 state = "stopped"
                 stop_round = line.get("round") if isinstance(line.get("round"), int) else None
+                if line.get("reason") == "launch_failed":
+                    seen = True  # stopped before its first try: nothing ran, but it waits for the owner
             elif kind == "deviation":
                 if isinstance(line.get("next_round"), int):
                     top = max(top, line["next_round"] - 1)

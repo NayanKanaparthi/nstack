@@ -992,6 +992,8 @@ def _open_work(spans, board_data, settled=()):
                  and span.get("waiting_on") == "human" and span.get("span_id") not in settled]
     calls = []
     for span in spans:
+        if span.get("actor") == "summaries":
+            continue  # the summary writer is not build work: it never keeps a build from closing
         if span.get("kind") in ("agent_call", "command") and span.get("status") == "running":
             node = span.get("node") if isinstance(span.get("node"), str) else None
             name = names.get(node)
@@ -1016,6 +1018,11 @@ def cmd_finish(argv):
     leftovers = _parse_leftovers(args.leftover)
     build = lib.select_build(args)
     notices = []
+    if (SCRIPT_DIR / "agents.py").is_file():  # a summary call left open past its limit is closed as timed out
+        try:
+            importlib.import_module("agents").close_overdue_summaries(build.dir)
+        except ImportError:
+            pass
     with lib.transaction(build.dir) as tx:
         spans = tx.read()["spans"]
         if lib._finish_marker(spans) is not None:
@@ -1091,11 +1098,26 @@ LOCAL["dashboard"] = cmd_dashboard
 LOCAL["finish"] = cmd_finish
 
 
+def _installed(name):
+    """True when the file behind a command is in this kit (a planned part may not be built yet)."""
+    if name in SEAMS:
+        return (SCRIPT_DIR / (SEAMS[name] + ".py")).is_file()
+    if name in MODULES:
+        return (SCRIPT_DIR / MODULES[name][1]).is_file()
+    return True
+
+
 def print_help(stream):
     stream.write("factory %s: the factory kit. Usage: python3 factory.py <command> [args]\n\n" % lib.VERSION)
     stream.write("Commands:\n")
+    planned = []
     for name, text in COMMAND_HELP:
-        stream.write("  %-13s %s\n" % (name, text))
+        if _installed(name):
+            stream.write("  %-13s %s\n" % (name, text))
+        else:
+            planned.append(name)
+    if planned:
+        stream.write("\nPlanned, not installed yet: %s.\n" % ", ".join(planned))
     stream.write("\nRun 'factory <command> --help' for the flags of one command.\n")
 
 
