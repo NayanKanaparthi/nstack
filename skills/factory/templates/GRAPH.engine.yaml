@@ -4,7 +4,9 @@
 #
 # One entry per piece. Every file has exactly one owner, and two pieces that can
 # run at the same time may not own the same file.
-# depends_on is written on one line like [A, B].
+# Lists (depends_on, owns_files, test_files, criteria, members) can be written on one
+# line like [A, B] or one item per line, each starting with a dash, as below.
+# owns_files must name at least one file: the builder may change only these.
 # criteria are ids from GOALS.md and look like G1.1, G1.2, G2.1. Every criterion
 # belongs to exactly one piece.
 # tests_by, maker and checker are role names from the roles block of factory.json.
@@ -14,7 +16,7 @@ nodes:
   - id: A
     name: Export button
     plain_name: Export button
-    purpose: Lets a person save their list as a CSV file.
+    purpose: Lets a person save their list as a spreadsheet file.
     depends_on: []
     owns_files:
       - src/export.py

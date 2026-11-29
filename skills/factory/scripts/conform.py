@@ -42,6 +42,12 @@ def _call_id(row):
     return _norm_call(value) if isinstance(value, str) and value else None
 
 
+def kit_summary_call(row):
+    """True for the kit's own summary-writer calls (actor summaries, call plain.*): never planned, never a gap."""
+    call = row.get("call")
+    return row.get("actor") == "summaries" and isinstance(call, str) and call.startswith("plain.")
+
+
 def compare(expected_rows, trace_rows):
     expected = []
     for row in expected_rows:
@@ -61,7 +67,7 @@ def compare(expected_rows, trace_rows):
             order.append(key)
         else:
             spans[key].update({k: v for k, v in row.items() if v is not None})
-    logged = [spans[k] for k in order if _call_id(spans[k])]
+    logged = [spans[k] for k in order if _call_id(spans[k]) and not kit_summary_call(spans[k])]
 
     seen = {}
     for call in logged:

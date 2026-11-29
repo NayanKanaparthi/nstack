@@ -189,8 +189,6 @@ class PlanCreationContractTests(PageFixtureCase):
                                 "    depends_on: []\n    owns_files: [a.py]",
                                 "    depends_on: [C1]\n    owns_files: [a.py]", 1),
              ("cycle through",)),
-            (source.replace("    depends_on: [A1]\n", "    depends_on:\n      - A1\n", 1),
-             ("must be written on one line",)),
             (source.replace("  - id: B1", "\t- id: B1"), ("uses tabs",)),
             (source.replace("plain_name: Shout option", "plain_name: " + "x" * 41),
              ("plain_name", "40")),

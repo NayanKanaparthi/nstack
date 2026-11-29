@@ -13,6 +13,7 @@ fact) when one of the facts (a) to (h) does not hold. Python 3.9, standard libra
 import argparse
 import ast
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -80,6 +81,7 @@ def _items(raw):
 def read_nodes(text):
     nodes, current = {}, None
     in_nodes = False
+    text = importlib.import_module("sched").normalize_lists(text)  # dash-per-line lists too
     for raw in text.splitlines():
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue

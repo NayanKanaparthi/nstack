@@ -1,9 +1,9 @@
 {
   "roles": {
-    "planner": {"runner": "claude", "model": "fable-5-2", "effort": "medium"},
-    "maker": {"runner": "claude", "model": "opus-5-5",
-              "fallback": [{"runner": "claude", "model": "fable-5-2"}]},
-    "checker": {"runner": "claude", "model": "fable-5-2"}
+    "planner": {"runner": "claude", "model": "claude-fable-5-2", "effort": "medium"},
+    "maker": {"runner": "claude", "model": "claude-opus-5-5",
+              "fallback": [{"runner": "claude", "model": "claude-fable-5-2"}]},
+    "checker": {"runner": "claude", "model": "claude-fable-5-2"}
   },
   "runners": {
     "claude": {"bin": null, "bin_glob": null},

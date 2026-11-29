@@ -70,7 +70,7 @@ SEAMS = {
 }
 # Help for the engine commands, printed by factory itself: asking for help never runs a command.
 SEAM_HELP = {
-    "graph": ("factory graph check",
+    "graph": ("factory graph check [plan folder or GRAPH.yaml] [--json]",
               "Read the plan (GOALS.md and GRAPH.yaml) and report every problem in plain words."),
     "next": ("factory next [--json] [--build project/id]",
              "List which pieces are ready to start, running, or waiting. Needs a build (factory new)."),
@@ -201,6 +201,10 @@ def _split_list(text):
 # factory init
 # ---------------------------------------------------------------------------
 
+INIT_NEXT = "Next: open factory.json and set tests.fast.cmd, then run factory preflight."
+NEW_NEXT = "Next: run factory drive, or ask Claude to run the build. Watch it with factory dashboard."
+
+
 def cmd_init(argv):
     p = _parser("init", "Write factory.json in the current folder from the kit's template.")
     p.add_argument("--project", help="project name (default: the folder name)")
@@ -236,7 +240,7 @@ def cmd_init(argv):
         print("factory.json ok")
         return lib.EXIT.OK
     print("factory.json written for project %s" % name)
-    print("Next: factory new <build-id> --title \"...\"")
+    print(INIT_NEXT)
     return lib.EXIT.OK
 
 
@@ -255,12 +259,18 @@ def _parse_stop(text):
     return {"label": label.strip(), "at": lib.from_epoch(epoch)}
 
 
+def _normalize_graph(text):
+    """Dash-per-line lists rewritten on one line, the same way `factory graph check` reads them."""
+    return importlib.import_module("sched").normalize_lists(text)
+
+
 def _graph_pieces(path, skip):
     """Piece ids of a GRAPH.yaml by plain line matching (no YAML library). See SPEC 4.2."""
     try:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         _fail(lib.EXIT.MISSING, "graph file not found: %s" % path, "graph file not found")
+    text = _normalize_graph(text)
     pieces = []
     in_nodes = False
     current = None
@@ -311,7 +321,7 @@ def _graph_plan(path, skip, allowed):
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         _fail(lib.EXIT.MISSING, "graph file not found: %s" % path, "graph file not found")
-    plan, problems = lib.graph_plan(text, skip, allowed)
+    plan, problems = lib.graph_plan(_normalize_graph(text), skip, allowed)
     if problems:
         _fail(lib.EXIT.USAGE, "the graph file has problems:\n  - " + "\n  - ".join(problems),
               "graph file has problems")
@@ -438,6 +448,7 @@ def cmd_new(argv):
         _seed_expected(build_dir, pieces)
     _store_plan(build_dir, plan)
     print(build_dir)
+    print(NEW_NEXT, file=sys.stderr)  # stdout stays the build folder alone, for scripts that read it
     return lib.EXIT.OK
 
 

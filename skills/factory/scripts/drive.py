@@ -537,7 +537,10 @@ class _Driver(object):
                 elif reason == "launch_failed":
                     parts.append("%s stopped because its launch failed" % pid)
                 else:
-                    parts.append("%s stopped on a loop rule%s" % (pid, " (%s)" % reason if reason else ""))
+                    detail = (why[-1].get("why") if why else None) or ""
+                    parts.append("%s stopped on a loop rule%s%s" % (
+                        pid, " (%s)" % reason if reason else "",
+                        ". What went wrong in the last try: %s" % str(detail).rstrip(".") if detail else ""))
             elif self.is_approved(pid):
                 blockers = self.red_pieces(pid)
                 parts.append("%s is approved but not merged%s" % (

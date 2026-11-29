@@ -19,6 +19,9 @@ import factorylib as lib  # noqa: E402
 STATES = ("done", "running", "ready", "waiting", "changed_after_approval")
 REQUIRED = ("check_cmd", "max_rounds", "max_minutes", "no_progress_rounds")
 LIST_FIELDS = ("depends_on", "owns_files", "test_files", "criteria")
+BLOCK_LIST_KEYS = LIST_FIELDS + ("members",)
+_BLOCK_KEY = re.compile(r"^(\s+)(%s)\s*:\s*(#.*)?$" % "|".join(BLOCK_LIST_KEYS))
+_BLOCK_ITEM = re.compile(r"^(\s*)-\s+(.*?)\s*$")
 ID_ROW = re.compile(r"^\|\s*([A-Za-z]+\d+\.\d+)\b[^|]*\|(.*?)\|")
 
 
@@ -40,10 +43,54 @@ def _value(raw):
     return lib._graph_value(raw)
 
 
+def _block_item(text):
+    """One `- item` value as it would be written inside [a, b]: an unquoted ` #` comment is cut."""
+    if text[:1] in ("'", '"'):
+        return text
+    return re.sub(r"\s+#.*$", "", text).strip()
+
+
+def normalize_lists(text):
+    """GRAPH.yaml text with every dash-per-line list of a list field rewritten on one line.
+
+    `owns_files:` followed by `  - a.py` and `  - b.py` becomes `owns_files: [a.py, b.py]`, so the
+    one-line form [a, b] and the dash-per-line form read the same everywhere a plan is read."""
+    lines = text.splitlines()
+    out, index = [], 0
+    while index < len(lines):
+        raw = lines[index]
+        key = _BLOCK_KEY.match(raw)
+        if key:
+            indent = len(key.group(1))
+            items, probe, last = [], index + 1, index
+            while probe < len(lines):
+                nxt = lines[probe]
+                if not nxt.strip() or nxt.lstrip().startswith("#"):
+                    probe += 1
+                    continue
+                item = _BLOCK_ITEM.match(nxt)
+                if (item and len(item.group(1)) >= indent and item.group(2)
+                        and not re.match(r"^[A-Za-z_][\w-]*\s*:(\s|$)", item.group(2))):
+                    value = _block_item(item.group(2))
+                    if value:
+                        items.append(value)
+                    last = probe
+                    probe += 1
+                    continue
+                break
+            if items:
+                out.append("%s%s: [%s]" % (key.group(1), key.group(2), ", ".join(items)))
+                index = last + 1
+                continue
+        out.append(raw)
+        index += 1
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
+
 def parse_pieces(text):
     """Every piece of GRAPH.yaml with the fields the scheduler needs."""
     pieces, current, in_nodes = [], None, False
-    for raw in text.splitlines():
+    for raw in normalize_lists(text).splitlines():
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
         if not raw[0].isspace() and not raw.startswith("-"):
@@ -92,17 +139,36 @@ def _plan_dir(cwd, cfg):
     return cwd / plan_dir if isinstance(plan_dir, str) and plan_dir else cwd
 
 
-def load_plan(cwd):
+def _read_plan_texts(cwd, where=None):
+    """(settings, GRAPH.yaml text, GOALS.md text). `where` is a plan folder or a GRAPH.yaml path;
+    without it the plan folder comes from plan_dir in factory.json."""
     cfg = lib.load_config_full(cwd)[0]
-    base = _plan_dir(cwd, cfg)
+    if where:
+        target = Path(where)
+        if not target.is_absolute():
+            target = cwd / target
+        if target.is_dir():
+            base, graph = target, target / "GRAPH.yaml"
+        elif target.is_file():
+            base, graph = target.parent, target
+        else:
+            raise Refusal("the plan folder or file %s was not found" % where)
+    else:
+        base = _plan_dir(cwd, cfg)
+        graph = base / "GRAPH.yaml"
     try:
-        graph_text = (base / "GRAPH.yaml").read_text(encoding="utf-8")
+        graph_text = graph.read_text(encoding="utf-8")
     except OSError:
-        raise Refusal("the plan file GRAPH.yaml was not found in %s" % base.name or ".")
+        raise Refusal("the plan file %s was not found in %s" % (graph.name, base.name or "."))
     try:
         goals_text = (base / "GOALS.md").read_text(encoding="utf-8")
     except OSError:
-        raise Refusal("the goals file GOALS.md was not found in %s" % base.name or ".")
+        raise Refusal("the goals file GOALS.md was not found in %s" % (base.name or "."))
+    return cfg, graph_text, goals_text
+
+
+def load_plan(cwd, where=None):
+    cfg, graph_text, goals_text = _read_plan_texts(cwd, where)
     return parse_pieces(graph_text), read_goals(goals_text), lib.plain_words_of(cfg)
 
 
@@ -163,6 +229,9 @@ def check_plan(pieces, goals, allowed=()):
         pid = piece["id"]
         if not piece["lists"]["criteria"]:
             problems.append("piece %s has no criteria" % pid)
+        if not piece["lists"]["owns_files"]:
+            problems.append("piece %s owns no files: list the files its builder may change, "
+                            "for example owns_files: [src/export.py]" % pid)
         for field in REQUIRED:
             if piece["fields"].get(field) in (None, ""):
                 problems.append("piece %s has no %s" % (pid, field))
@@ -384,14 +453,19 @@ def _checker_only(pieces, goals, root):
 
 def _graph_check(argv):
     as_json = "--json" in argv
-    unknown = [a for a in argv if a not in ("--json",)]
+    rest = [a for a in argv if a not in ("--json",)]
+    unknown = [a for a in rest if a.startswith("-")] or rest[1:]
     if unknown:
-        raise Refusal("graph check does not know %s" % unknown[0])
+        raise Refusal("graph check does not know %s (it takes an optional plan folder or GRAPH.yaml path)"
+                      % unknown[0])
     cwd = Path(os.getcwd())
-    pieces, goals, allowed = load_plan(cwd)
+    cfg, graph_text, goals_text = _read_plan_texts(cwd, rest[0] if rest else None)
+    pieces, goals, allowed = parse_pieces(graph_text), read_goals(goals_text), lib.plain_words_of(cfg)
     if not pieces:
         raise Refusal("the plan has no pieces")
     problems = check_plan(pieces, goals, allowed)
+    # the same checks `factory new --from-graph` runs, so a plan that passes here is not refused there
+    problems += [p for p in lib.graph_plan(normalize_lists(graph_text), (), allowed)[1] if p not in problems]
     if problems:
         raise Refusal("the plan has problems: " + " | ".join(problems))
     if as_json:

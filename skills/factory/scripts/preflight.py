@@ -193,8 +193,23 @@ def _classify_failure(runner, result, limit):
     if _NETWORK_RE.search(text):
         return ("no network",
                 "check the network connection, then run preflight again")
-    return ("unexpected answer",
+    said = _first_line_said(result)
+    return ("unexpected answer" + (' (%s said: "%s")' % (runner, said) if said else ""),
             "run %s by hand and read what it says, then run preflight again" % runner)
+
+
+ERROR_LINE_LIMIT = 200
+
+
+def _first_line_said(result):
+    """The tool's own first line of text, error output first, redacted and cut to about 200 characters."""
+    for source in (result.get("err"), result.get("out")):
+        for line in _ANSI_RE.sub("", source or "").splitlines():
+            line = " ".join(line.split())
+            if line:
+                line = lib.redact(line)
+                return line if len(line) <= ERROR_LINE_LIMIT else line[:ERROR_LINE_LIMIT - 3].rstrip() + "..."
+    return ""
 
 
 def _probe_cloud(cfg, runner, model):

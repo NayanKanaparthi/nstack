@@ -93,14 +93,14 @@ Every agent call has a unique call id before it is sent: `<piece>.<role>.<try>`,
 3. For a program you launch (`codex exec`, `claude -p`, `opencode run`, `cursor-agent -p`), wrap it:
 
 ```
-factory run --actor maker --call N1.maker.2 --node N1 --iteration 2 --runner claude --model opus-5-5 --label "Login form" --input prompt.md -- <program> [args]
+factory run --actor maker --call N1.maker.2 --node N1 --iteration 2 --runner claude --model claude-opus-5-5 --label "Login form" --input prompt.md -- <program> [args]
 ```
 
 `--runner` names the program family (for example `claude`, `codex`, `opencode`) and decides the data rule. `--label` is the plain piece name the owner sees on the board; without it the board says `Piece name not recorded`. A side job started without a label shows as `Side task`.
 
 Use `--input-as-arg` when the program wants the prompt as its last argument. A prompt typed only on the command line is refused: it must be in a file. [enforced by code]
 
-4. For an in-session sub-agent (not a process you launch), log it with two short commands: `factory log start --kind agent_call --actor checker --call N1.checker.2 --node N1 --iteration 2 --runner claude --model fable-5-2 --label "Login form" --input prompt.md`, then `factory log end <span_id> --output reply.md`. Name every sub-agent `<piece> <role> try <n>` so the board and the check line up.
+4. For an in-session sub-agent (not a process you launch), log it with two short commands: `factory log start --kind agent_call --actor checker --call N1.checker.2 --node N1 --iteration 2 --runner claude --model claude-fable-5-2 --label "Login form" --input prompt.md`, then `factory log end <span_id> --output reply.md`. Name every sub-agent `<piece> <role> try <n>` so the board and the check line up.
 
 Project commands run through `factory step tests.fast`, `factory step evals.<metric id>`, `factory eval run <set id>` and `factory step release.steps.<name>`, never typed from memory. [on trust] Check status any time with `factory status` (`--all` lists every build).
 

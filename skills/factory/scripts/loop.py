@@ -51,6 +51,18 @@ REASON_WORDS = {
     "tests_unnamed": "the tests do not name their criteria",
 }
 
+# stops whose reason alone does not say what went wrong in the last try
+VAGUE_REASONS = ("round_limit", "no_progress", "time_limit", "no_outside_help")
+NO_CHANGE_TEXT = ("The builder made no changes to the piece's files. It may not be allowed to edit files; "
+                  "check runners.%s.cmd in factory.json.")
+NO_CHANGE_PLAIN = ("The builder made no changes to its files, so it may not be allowed to edit them; "
+                   "check the command for the builder in the settings.")
+NO_TESTS_TEXT = ("The check command ran no tests, so the tests may not be written in a form "
+                 "that command can find.")
+WHY_LIMIT = 200
+_ERROR_LINE_RE = re.compile(r"^\s*(?:[\w.]+\.)?(\w+(?:Error|Exception)): (.+)$")
+_REASON_RE = re.compile(r"^Reason(?: [A-Za-z]+\d+\.\d+)?: (.+)$")
+
 _BLOCKED = set()
 
 
@@ -304,6 +316,8 @@ class _Loop(object):
         self.builder_session = None
         self.prompt_no = 0
         self.stop = None
+        self.last_no_change = False
+        self.changed_any = False
         self.history = list(spec.get("existing_records") or [])
         self._restore(self.history)
         self.locks, self.lock_violation = lockpolicy.preflight(
@@ -585,9 +599,12 @@ class _Loop(object):
         self.round += 1
         self.ran += 1
         self.window += 1
+        before = self._hash()
         answer = self.call("builder", "builder", self.builder_prompt(failed_ids),
                            rejected_rounds=self.rejected)
         self.builder_session = answer.get("session")
+        self.last_no_change = before is not None and self._hash() == before
+        self.changed_any = self.changed_any or not self.last_no_change
         changed = self._lock_mismatch()
         if changed:
             self.lock_violation = lockpolicy.violation_record(
@@ -771,27 +788,75 @@ class _Loop(object):
         self.note = note if note.startswith("Outside diagnosis") else "Outside diagnosis: " + note
         return True
 
+    @staticmethod
+    def _sentence(text, limit=WHY_LIMIT):
+        """One short sentence: spaces joined, cut to `limit` characters, ending with one period."""
+        text = " ".join(str(text or "").split()).strip()
+        if len(text) > limit:
+            text = text[:limit - 3].rstrip() + "..."
+        text = text.rstrip(" .")
+        return text + "." if text else ""
+
+    def last_try_problem(self, reason):
+        """(technical sentence, plain sentence) about what went wrong in the last try, or (None, None)."""
+        if reason not in VAGUE_REASONS:
+            return None, None
+        if self.last_no_change and not self.changed_any:
+            runner = self.spec.get("builder_runner") or "<runner of the maker role>"
+            return NO_CHANGE_TEXT % runner, NO_CHANGE_PLAIN
+        verdicts = [r for r in self.history if isinstance(r, dict) and r.get("kind") == "verdict"
+                    and r.get("node") == self.node and r.get("round")]
+        if not verdicts:
+            return None, None
+        sent = verdicts[-1].get("sent_back") or []
+        sent = [sent] if isinstance(sent, str) else [str(x) for x in sent if x]
+        for item in sent:
+            match = _REASON_RE.match(item.strip())
+            if match:
+                text = "The checker said: %s" % match.group(1)
+                return text, text
+        if any(item.strip() in ("NO TESTS RAN", "Ran 0 tests in 0.000s") or item.strip().startswith("Ran 0 tests")
+               for item in sent):
+            return NO_TESTS_TEXT, NO_TESTS_TEXT
+        for item in reversed(sent):
+            match = _ERROR_LINE_RE.match(item)
+            if match:
+                return ("The tests failed with %s: %s" % (match.group(1), match.group(2)),
+                        "The tests failed with this message: %s" % match.group(2))
+        for item in sent:
+            text = item.strip()
+            if (text[:1].isupper() and text.endswith(".") and not text.startswith(("Checker rejected", "FAIL", "ERROR"))
+                    and "Traceback" not in text):
+                return text, text
+        return None, None
+
+    def why_text(self, reason):
+        """The technical sentence for the stop record and the driver's message (redacted, short)."""
+        tech, _plain = self.last_try_problem(reason)
+        if not tech:
+            return None
+        return self._sentence(_redact(tech))
+
     def question(self, reason, failed_ids):
         why = REASON_WORDS.get(reason, "it hit a stop rule")
-        lib = None
-        try:
-            if SCRIPT_DIR not in sys.path:
-                sys.path.insert(0, SCRIPT_DIR)
-            import factorylib as lib
-        except Exception:
-            pass
+        lib = _factorylib()
 
         def plain(text):
-            return lib is None or not lib.plain_check(text)
+            return len(text) <= 300 and (lib is None or not lib.plain_check(text))
+
+        def rules(texts):
+            return "; ".join(t for t in (" ".join(str(x).split()).rstrip(" .") for x in texts) if t)
 
         plain_names = self.spec.get("plain_criteria") or {}
         shown = failed_ids[:3]
         options = []
+        _tech, wrong = self.last_try_problem(reason)
+        if wrong:
+            options.append("What went wrong in the last try: %s" % self._sentence(_redact(wrong), 160))
         if shown:
-            options.append("These rules still fail: %s." % "; ".join(self._criterion_text(c) for c in shown))
+            options.append("These rules still fail: %s." % rules(self._criterion_text(c) for c in shown))
             if plain_names:
-                options.append("These rules still fail: %s." % "; ".join(
-                    str(plain_names.get(c) or c) for c in shown))
+                options.append("These rules still fail: %s." % rules(plain_names.get(c) or c for c in shown))
             options.append("%d of its rules still fail." % len(failed_ids) if len(failed_ids) > 1
                            else "One of its rules still fails.")
         options.append("")
@@ -806,7 +871,8 @@ class _Loop(object):
 
     def decide(self, reason, failed_ids):
         group = [self.node] + list(self.spec.get("dependents") or [])
-        self.add("loop_stop", reason=reason, round=self.round, group=group)
+        why = self.why_text(reason)
+        self.add("loop_stop", reason=reason, round=self.round, group=group, **({"why": why} if why else {}))
         _BLOCKED.update(group)
         decision = self.hooks.open_decision(self.question(reason, failed_ids))
         if isinstance(decision, dict):
@@ -866,6 +932,15 @@ class _Loop(object):
         if self.test_files:
             lines.append("Write the tests in exactly these files, and no others:")
             lines += ["- %s" % path for path in self.test_files]
+        if self.owned:
+            lines.append("The builder will write the code for this piece in these files, and only these:")
+            lines += ["- %s" % path for path in self.owned]
+            lines.append("Import the code under test from these files, using the names the Proof text gives. "
+                         "Do not invent another module or file name, because the builder may change only "
+                         "the files listed here.")
+        if self.spec.get("check_cmd"):
+            lines.append("Factory runs the tests with this command, so write them so that it finds and runs "
+                         "every one of them: %s" % self.spec["check_cmd"])
         lines.append("Each test's name or first docstring line must contain its criterion id "
                      "(%s), so results can be matched to criteria." % ", ".join(self.criteria))
         lines.append("Do not write the build.")
@@ -952,6 +1027,21 @@ class _Loop(object):
             for piece in [self.node] + list(self.spec.get("dependents") or []):
                 _BLOCKED.discard(piece)
         return result
+
+
+def _factorylib():
+    try:
+        if SCRIPT_DIR not in sys.path:
+            sys.path.insert(0, SCRIPT_DIR)
+        import factorylib
+        return factorylib
+    except Exception:
+        return None
+
+
+def _redact(text):
+    lib = _factorylib()
+    return lib.redact(text) if lib is not None else text
 
 
 def run_piece(spec, hooks):

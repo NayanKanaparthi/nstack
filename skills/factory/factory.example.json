@@ -8,7 +8,7 @@
   "evals": {"metrics": [], "sets": []},
   "release": {"preflight": [], "steps": [], "smoke": []},
   "roles": {
-    "planner": {"runner": "claude", "model": "fable-5-2", "effort": "medium"},
+    "planner": {"runner": "claude", "model": "claude-fable-5-2", "effort": "medium"},
     "plan-reviewer": {"runner": "codex", "model": "gpt-5.6-sol", "effort": "xhigh",
                       "fallback": [{"runner": "opencode", "model": "opencode/deepseek-v4.1-flash-free"},
                                    {"runner": "ollama", "model": "qwen3:14b"}]},
@@ -18,14 +18,14 @@
     "stuck-diagnosis": {"runner": "codex", "model": "gpt-5.6-sol",
                         "fallback": [{"runner": "opencode", "model": "opencode/deepseek-v4.1-flash-free"},
                                      {"runner": "ollama", "model": "qwen3:14b"}]},
-    "maker": {"runner": "claude", "model": "opus-5-5",
-              "fallback": [{"runner": "claude", "model": "fable-5-2"}]},
-    "checker": {"runner": "claude", "model": "fable-5-2"},
+    "maker": {"runner": "claude", "model": "claude-opus-5-5",
+              "fallback": [{"runner": "claude", "model": "claude-fable-5-2"}]},
+    "checker": {"runner": "claude", "model": "claude-fable-5-2"},
     "final-reviewer": {"runner": "codex", "model": "gpt-5.6-sol",
                        "fallback": [{"runner": "opencode", "model": "opencode/deepseek-v4.1-flash-free"},
                                     {"runner": "ollama", "model": "qwen3:14b"}]},
     "summaries": {"runner": "ollama", "model": "qwen3:14b",
-                  "fallback": [{"runner": "claude", "model": "haiku-5-5"}]}
+                  "fallback": [{"runner": "claude", "model": "claude-haiku-5-5"}]}
   },
   "vendors": {"required": ["claude", "codex", "opencode"], "optional": ["ollama", "cursor"]},
   "runners": {
@@ -36,9 +36,9 @@
     "ollama": {"text_only_verified": true, "retains_data": false, "probe_model": "qwen3:4b",
                "cmd": ["ollama", "run", "{model}"],
                "text_only_cmd": ["ollama", "run", "{model}"]},
-    "claude": {"text_only_verified": true, "cmd": ["claude", "-p", "--model", "{model}", "--effort", "{effort}"],
+    "claude": {"text_only_verified": true, "cmd": ["claude", "-p", "--model", "{model}", "--effort", "{effort}", "--permission-mode", "acceptEdits"],
                "text_only_cmd": ["claude", "-p", "--model", "{model}", "--effort", "{effort}", "--tools", ""]},
-    "codex": {"text_only_verified": true, "cmd": ["codex", "exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}", "-"],
+    "codex": {"text_only_verified": true, "cmd": ["codex", "exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}", "-s", "workspace-write", "-"],
               "text_only_cmd": ["codex", "exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}", "--sandbox", "read-only", "-"]}
   },
   "plain_words_ok": [],
@@ -47,9 +47,10 @@
              "default_cmd_timeout_s": 1800, "kill_grace_s": 5, "notify_desktop_s": 10,
              "notify_command_s": 20, "poll_s": 1, "restart_wait_s": 20},
   "models": [
-    {"name": "fable-5-2", "runner": "claude", "company": "Anthropic", "level": 5, "free": false, "keeps_data": false},
-    {"name": "opus-5-5", "runner": "claude", "company": "Anthropic", "level": 4, "free": false, "keeps_data": false},
-    {"name": "haiku-5-5", "runner": "claude", "company": "Anthropic", "level": 2, "free": false, "keeps_data": false},
+    {"name": "claude-fable-5-2", "runner": "claude", "company": "Anthropic", "level": 5, "free": false, "keeps_data": false},
+    {"name": "claude-opus-5-5", "runner": "claude", "company": "Anthropic", "level": 4, "free": false, "keeps_data": false},
+    {"name": "claude-sonnet-5-5", "runner": "claude", "company": "Anthropic", "level": 3, "free": false, "keeps_data": false},
+    {"name": "claude-haiku-5-5", "runner": "claude", "company": "Anthropic", "level": 2, "free": false, "keeps_data": false},
     {"name": "gpt-5.6-sol", "runner": "codex", "company": "OpenAI", "level": 5, "free": false, "keeps_data": false},
     {"name": "opencode/deepseek-v4.1-flash-free", "runner": "opencode", "company": "DeepSeek", "level": 2, "free": true, "keeps_data": true},
     {"name": "qwen3:14b", "runner": "ollama", "company": "Alibaba", "level": 1, "free": false, "keeps_data": false}

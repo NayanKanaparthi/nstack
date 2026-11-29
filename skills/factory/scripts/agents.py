@@ -1630,7 +1630,10 @@ def cmd_check(argv):
     if not args.orphans_only:
         expected = _load_expected(build.dir)
         labels = _labels(spans)
-        agent_spans = [span for span in spans if span.get("kind") == "agent_call" and span.get("v", 1) == 1]
+        # the kit's own summary-writer calls (actor summaries, call plain.*) are housekeeping, not plan work
+        agent_spans = [span for span in spans if span.get("kind") == "agent_call" and span.get("v", 1) == 1
+                       and not (span.get("actor") == "summaries"
+                                and str(span.get("call") or "").startswith("plain."))]
         _norm = lambda value: re.sub(r"\.builder\.(\d+)$", r".maker.\1", value)
         planned = set(_norm(entry["call"]) for entry in expected)
         by_call = {}

@@ -636,6 +636,14 @@ def role_company(cfg, role):
     return None
 
 
+def role_runner(cfg, role):
+    """The runner name a role uses first, read from the roles block of the settings (None if unknown)."""
+    roles = cfg.get("roles") if isinstance(cfg, dict) and isinstance(cfg.get("roles"), dict) else {}
+    entry = roles.get(ROLE_ARG.get(role, role))
+    runner = entry.get("runner") if isinstance(entry, dict) else None
+    return runner if isinstance(runner, str) and runner else None
+
+
 def build_driver_spec(build_arg, cwd):
     lib = importlib.import_module("factorylib")
     sched = importlib.import_module("sched")
@@ -669,6 +677,7 @@ def build_driver_spec(build_arg, cwd):
             "owns_files": lists["owns_files"], "test_files": lists["test_files"],
             "tests_by": fields.get("tests_by"), "purpose": fields.get("purpose"),
             "builder_company": role_company(cfg, "maker"),
+            "builder_runner": role_runner(cfg, "maker"),
             "checker_company": role_company(cfg, "stuck-diagnosis"),
             "dependents": [p["id"] for p in pieces if piece["id"] in p["lists"]["depends_on"]]}
     head = _git(repo, "rev-parse", "HEAD").stdout.strip()
