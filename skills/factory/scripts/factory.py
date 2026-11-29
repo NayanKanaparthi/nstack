@@ -44,7 +44,30 @@ COMMAND_HELP = (
     ("report-card", "write the run's report card"),
     ("eval", "run and improve deterministic evals: run, show, diagnose, improve"),
     ("plain", "write plain summaries for steps that have none"),
+    ("graph", "read and check the plan graph"),
+    ("next", "list the pieces that are ready"),
+    ("loop", "show the goal loop"),
+    ("reopen", "open a piece again"),
+    ("start", "start the driver"),
+    ("drive", "run the driver"),
+    ("stop", "stop the driver"),
+    ("tests", "run the project's tests"),
+    ("roles", "show which model each role uses"),
+    ("lock", "lock the test files"),
+    ("conform", "check the build against the rules"),
+    ("notice", "send a notice to the owner"),
+    ("rules", "list the rules the kit enforces"),
+    ("guard", "block edits outside a piece's files"),
+    ("bootstrap", "check the pieces built by hand: run-check, audit"),
 )
+# One fixed table from command to file. A part that is not built yet says so, and a file added
+# later is found without changing this file (G0.2).
+SEAMS = {
+    "graph": "sched", "next": "sched", "loop": "loopview", "reopen": "loop",
+    "start": "drive", "drive": "drive", "stop": "drive", "tests": "workspace",
+    "roles": "roles", "lock": "lock", "conform": "conform", "notice": "notices",
+    "rules": "rules", "guard": "guard", "bootstrap": "bootstrap",
+}
 MODULES = {
     "run": ("agents", "agents.py"), "step": ("agents", "agents.py"), "wait": ("agents", "agents.py"),
     "gate": ("agents", "agents.py"), "check": ("agents", "agents.py"),
@@ -447,6 +470,7 @@ def _add_span_flags(p):
     p.add_argument("--notes")
     p.add_argument("--last")
     p.add_argument("--group")
+    p.add_argument("--session")
 
 
 def _plain_flags(p):
@@ -510,6 +534,8 @@ def _check_closing(status, failure_class, verdict=None):
 def _log_start(args):
     _check_kind(args.kind)
     fields = _span_fields(args)
+    if args.session:
+        fields["session"] = args.session
     if args.kind == "agent_call" and (not args.call or args.input is None):
         _fail(lib.EXIT.USAGE, "an agent call needs --call <id> and --input <prompt file>, so what it was "
               "told is on record.", "agent call without call id or input")
@@ -586,8 +612,74 @@ def _log_end(args):
     return lib.EXIT.OK
 
 
+RECORD_KINDS = lib.RECORD_KINDS
+DEPARTURE_KINDS = ("incident", "deviation")
+DEPARTURE_FIELDS = (("rule", "rule"), ("expected", "expected"), ("actual", "actual"),
+                    ("decided_by", "decided-by"), ("reason", "reason"))
+BUILDER_ACTORS = ("maker", "test-writer", "builder")
+
+
+def _is_builder(name):
+    """True for maker, test-writer, builder, with or without a suffix, in any case."""
+    text = str(name or "").strip().lower()
+    return text.startswith(BUILDER_ACTORS)
+
+
+def _call_actor(build_dir, call):
+    actor = None
+    for line in lib.raw_lines(build_dir):
+        if line.get("call") == call and line.get("kind") == "agent_call" and line.get("actor"):
+            actor = line.get("actor")
+    return actor
+VERDICT_FIELDS = (("node", "node"), ("round", "round"), ("verdict", "verdict"),
+                  ("judged_by", "judged-by"), ("started_by", "started-by"), ("pid", "pid"),
+                  ("content_hash", "content-hash"))
+
+
+def _record_fields(args):
+    """Fields of the record kinds (G0.1, G0.3). Raises a plain refusal when a field is missing."""
+    fields = {}
+    if args.kind in DEPARTURE_KINDS:
+        for name, flag in DEPARTURE_FIELDS:
+            value = getattr(args, name)
+            if value is None or not str(value).strip():
+                _fail(lib.EXIT.USAGE, "a %s needs --%s (the %s field is missing). Nothing was written."
+                      % (args.kind, flag, name), "%s without %s" % (args.kind, name))
+        for name in ("rule", "expected", "actual", "decided_by", "reason", "owner_told", "approved_by"):
+            fields[name] = getattr(args, name)
+    elif args.kind == "verdict":
+        if _is_builder(args.actor):
+            _fail(lib.EXIT.USAGE, "a builder (%s) cannot write a verdict. Nothing was written." % args.actor,
+                  "verdict written by a builder")
+        for name, flag in VERDICT_FIELDS:
+            if getattr(args, name) is None:
+                _fail(lib.EXIT.USAGE, "a verdict needs --%s (the %s field is missing). Nothing was written."
+                      % (flag, name), "verdict without %s" % name)
+        if _is_builder(args.judged_by):
+            _fail(lib.EXIT.USAGE, "a builder (%s) cannot judge a verdict. Nothing was written." % args.judged_by,
+                  "verdict judged by a builder")
+    if args.kind == "notice_sent":
+        if args.receipt is None or not str(args.receipt).strip():
+            _fail(lib.EXIT.USAGE, "a notice_sent needs --receipt (the receipt field is missing). "
+                  "Nothing was written.", "notice_sent without receipt")
+        if args.via is not None and args.via not in ("connector", "command"):
+            _fail(lib.EXIT.USAGE, "--via must be connector or command, not %s (via). Nothing was written."
+                  % args.via, "invalid --via")
+    if args.round is not None:
+        fields["round"] = args.round
+    for name in ("receipt", "via", "judged_by", "started_by", "content_hash", "reviewed_tree", "loop_stop", "result", "before"):
+        if getattr(args, name) is not None:
+            fields[name] = getattr(args, name)
+    if args.pid is not None:
+        fields["pid"] = args.pid
+    if args.sent_back is not None:
+        fields["sent_back"] = _split_list(args.sent_back)
+    return fields
+
+
 def _log_event(args):
     _check_kind(args.kind)
+    record = _record_fields(args) if args.kind in RECORD_KINDS else {}
     if args.kind == "agent_call" and not args.call:
         _fail(lib.EXIT.USAGE, "an agent call needs --call <id>, so it can be matched to its record.",
               "agent call without call id")
@@ -595,6 +687,8 @@ def _log_event(args):
     _check_closing(status, args.failure_class, args.verdict)
     _check_stop_reason(status, args.stop_reason)
     fields = _span_fields(args)
+    if args.session:
+        fields["session"] = args.session
     fields.update(_closing_fields(args))
     extra, notices = _plain_fields(args, status, args.kind)
     fields.update(extra)
@@ -607,11 +701,15 @@ def _log_event(args):
     if args.output is not None:
         messages["out"] = _read_text_input(args.output, "--output")
     build = lib.select_build(args)
+    if args.kind == "verdict" and args.call and _is_builder(_call_actor(build.dir, args.call)):
+        _fail(lib.EXIT.USAGE, "call %s was made by a builder, so a verdict cannot be written on it. "
+              "Nothing was written." % args.call, "verdict on a builder call")
     stamp = lib.now()
     end = lib.to_epoch(stamp)
     seconds = 0 if duration is None else (int(duration) if float(duration).is_integer() else duration)
     fields.update({"kind": args.kind, "actor": args.actor, "status": status, "end": stamp,
                    "start": lib.from_epoch(end - seconds), "duration_s": seconds})
+    fields.update(record)
     if args.why:
         fields["why_not_done"] = args.why
     span_id = lib.append(build.dir, fields, messages or None)
@@ -675,6 +773,12 @@ def cmd_log(argv):
     event.add_argument("--tokens-out", dest="tokens_out", type=int)
     event.add_argument("--input")
     event.add_argument("--output")
+    for flag in ("rule", "expected", "actual", "decided-by", "reason", "owner-told", "approved-by",
+                 "judged-by", "started-by", "content-hash", "reviewed-tree", "loop-stop", "sent-back",
+                 "result", "before", "receipt", "via"):
+        event.add_argument("--" + flag, dest=flag.replace("-", "_"))
+    event.add_argument("--round", type=int)
+    event.add_argument("--pid", type=int)
     _plain_flags(event)
     event.add_argument("--build")
 
@@ -754,6 +858,7 @@ def cmd_status(argv):
     p.add_argument("--build")
     p.add_argument("--json", action="store_true")
     p.add_argument("--all", action="store_true")
+    p.add_argument("--raw-lines", dest="raw_lines", action="store_true")
     args = p.parse_args(argv)
     cfg = lib.load_config(Path(os.getcwd()))[0]
     if args.all:
@@ -769,6 +874,8 @@ def cmd_status(argv):
     build = lib.select_build(args)
     data = lib.board(build.dir, None, cfg)
     if args.json:
+        if args.raw_lines:
+            data["raw_lines"] = lib.raw_lines(build.dir)
         print(json.dumps(data, indent=2))
         return lib.EXIT.OK
     if not lib.read_build(build.dir)["spans"]:
@@ -949,6 +1056,19 @@ def print_help(stream):
     stream.write("\nRun 'factory <command> --help' for the flags of one command.\n")
 
 
+def _dispatch_seam(command, module_name, argv):
+    filename = module_name + ".py"
+    if not (SCRIPT_DIR / filename).is_file():
+        _fail(lib.EXIT.USAGE, "'%s' is not installed (missing scripts/%s)" % (command, filename),
+              "command is not installed")
+    try:
+        module = importlib.import_module(module_name)
+    except ImportError as exc:
+        _fail(lib.EXIT.USAGE, "'%s' could not be loaded (%s)" % (command, exc), "module could not be loaded")
+    code = module.main(list(argv))
+    return lib.EXIT.OK if code is None else int(code)
+
+
 def _dispatch_module(command, argv):
     module_name, filename = MODULES[command]
     if not (SCRIPT_DIR / filename).is_file():
@@ -962,9 +1082,24 @@ def _dispatch_module(command, argv):
     return lib.EXIT.OK if code is None else int(code)
 
 
+def _hand_gate(argv):
+    """A launch for a plan piece needs the driver, or --by-hand with a reason (G2.6)."""
+    if not (SCRIPT_DIR / "drive.py").is_file():
+        return None, argv
+    return importlib.import_module("drive").hand_gate(argv)
+
+
 def _run(command, argv):
+    if command == "run":
+        code, argv = _hand_gate(argv)
+        if code is not None:
+            return code
     if command in READS_CONFIG:
         lib.load_config_full(Path(os.getcwd()))
+    if command in SEAMS:
+        return _dispatch_seam(command, SEAMS[command], argv)
+    if command == "run" and "--role" in (argv[:argv.index("--")] if "--" in argv else argv):
+        return _dispatch_seam("run --role", "roles", list(argv))
     if command in LOCAL:
         return LOCAL[command](argv)
     return _dispatch_module(command, argv)

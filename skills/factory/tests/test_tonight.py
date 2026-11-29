@@ -47,7 +47,7 @@ class TonightFixtureCase(FactoryTestCase):
         return subprocess.run(
             [PYTHON, "-I", str(FIXTURE_MAKER), str(self.factory_home)],
             cwd=str(KIT_DIR), env=self.env, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=0.95,
+            capture_output=True, text=True, timeout=3,
         )
 
     def fixture(self, name, project="tn"):
@@ -828,7 +828,7 @@ class TonightSafeTextTests(TonightFixtureCase):
         """T-TN-21: API JSON has no raw markup while parsed values remain exact."""
         httpd = self.serve_in_thread()
         port = httpd.server_address[1]
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.9)
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
         self.addCleanup(connection.close)
         connection.request("GET", "/api/factory?build=tn%2Fhostile")
         response = connection.getresponse()

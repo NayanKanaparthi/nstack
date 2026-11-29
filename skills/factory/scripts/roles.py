@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""factory run --role and factory roles check: the kit builds every agent launch from the role.
+
+    run --role <role> --input <file>   build the whole command from settings (G3.1)
+    --override-model <name> --reason   another model, with a deviation on the record (G3.2)
+    roles check                        refuse settings that hide a free model (G3.4)
+
+factory.py imports this file lazily and calls main(argv). For `run --role` argv is the
+arguments after `run`; for `roles check` it is the arguments after `roles`.
+`roles resolve` belongs to another piece and is refused here as not installed.
+
+Python 3.9, standard library only. Nothing here deletes a file.
+"""
+
+import argparse
+import os
+import re
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import factorylib as lib  # noqa: E402
+
+# The fixed text every prompt starts with (G3.3). Do not reword it: tests compare byte for byte.
+MACHINE_BOUNDARY_TEXT = (
+    "Machine rules for every agent. They come before everything else.\n"
+    "1. Do not search or list anything outside your work folder (your worktree) and the "
+    "temporary folders you made. No disk-wide searches.\n"
+    "2. Stop only processes you started yourself, by the process id you saved. "
+    "Never stop processes by name or pattern.\n"
+    "3. Do not open a browser window, and do not send notifications.\n"
+)
+BOUNDARY_SEPARATOR = "\n"
+NOTIFY_ENV = ("FACTORY_NOTIFY", "off")
+TOOLS_FLAG = "--allowedTools"
+
+
+def _fail(code, message, reason=None):
+    raise lib.FactoryError(code, "factory: " + message, reason)
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise lib.FactoryError(lib.EXIT.USAGE, "factory: %s (try: factory run --role <role> --input <file>)"
+                               % message, "invalid arguments")
+
+
+def _models(cfg):
+    models = cfg.get("models")
+    return [m for m in models if isinstance(m, dict) and m.get("name")] if isinstance(models, list) else []
+
+
+def _model_entry(cfg, name):
+    for entry in _models(cfg):
+        if entry.get("name") == name:
+            return entry
+    return None
+
+
+OUTSIDE_ROLES = lib.OUTSIDE_ROLES
+BUILDER_ROLE = "maker"
+PROMOTE_AFTER = 2
+
+
+def _role_candidates(cfg, entry):
+    """The role's own model first, then its fallbacks, each joined to its models-list entry."""
+    raw = [{"runner": entry.get("runner"), "model": entry.get("model")}]
+    fallback = entry.get("fallback")
+    if isinstance(fallback, list):
+        raw += [c for c in fallback if isinstance(c, dict)]
+    out, seen = [], set()
+    for c in raw:
+        info = _model_entry(cfg, c.get("model"))
+        if info is None:
+            continue
+        runner = c.get("runner") or info.get("runner")
+        if (runner, info["name"]) in seen:
+            continue
+        seen.add((runner, info["name"]))
+        level = info.get("level")
+        out.append({"runner": runner, "model": info["name"], "company": info.get("company"),
+                    "level": level if isinstance(level, (int, float)) and not isinstance(level, bool) else 0})
+    return out
+
+
+def _family(c):
+    """Canonical company of a candidate: known vendors by runner/model words, else the company text."""
+    fam = lib.model_family(c.get("runner"), c.get("model"))
+    if fam in ("anthropic", "openai"):
+        return fam
+    company = c.get("company")
+    if isinstance(company, str) and company.strip():
+        text = company.strip().lower()
+        if any(w in text for w in lib._ANTHROPIC_WORDS):
+            return "anthropic"
+        if any(w in text for w in lib._OPENAI_WORDS):
+            return "openai"
+        return " ".join(text.split())
+    return fam
+
+
+def _next_level(cands, base):
+    """The candidates on the next distinct level above the base, whatever the gap."""
+    higher = sorted({c["level"] for c in cands if c["level"] > base["level"]})
+    return [c for c in cands if higher and c["level"] == higher[0]]
+
+
+def _active_builder(config, builder_failures):
+    """The builder model that is in use now (no probe): the configured one, or one level up after two failures."""
+    roles = config.get("roles") if isinstance(config.get("roles"), dict) else {}
+    maker = roles.get(BUILDER_ROLE)
+    if not isinstance(maker, dict):
+        return None
+    cands = _role_candidates(config, maker)
+    if not cands:
+        return None
+    if int(builder_failures or 0) >= PROMOTE_AFTER:
+        up = _next_level(cands, cands[0])
+        if up:
+            return up[0]
+    return cands[0]
+
+
+def resolve_role(config, role, probe, builder_failures=0):
+    """Pick the most capable model of the role that answers (G3.5).
+
+    Outside roles never use the active builder's company (G3.6). A builder that failed twice
+    starts one level above its configured model (G3.8). probe(runner, model) -> bool.
+    """
+    roles = config.get("roles") if isinstance(config.get("roles"), dict) else {}
+    entry = roles.get(role)
+    if not isinstance(entry, dict):
+        raise ValueError("unknown role %s" % role)
+    cands = _role_candidates(config, entry)
+    if role in OUTSIDE_ROLES:
+        active = None
+        if isinstance(roles.get(BUILDER_ROLE), dict):
+            try:
+                active = resolve_role(config, BUILDER_ROLE, probe, builder_failures)
+            except lib.FactoryError:
+                active = _active_builder(config, builder_failures)
+        if active is not None:
+            banned = _family(active)
+            cands = [c for c in cands if _family(c) != banned]
+    order = sorted(cands, key=lambda c: -c["level"])
+    if role == BUILDER_ROLE and cands:
+        # The builder keeps its configured model until it fails twice.
+        order = [cands[0]] + [c for c in order if c is not cands[0]]
+    if role == BUILDER_ROLE and cands and int(builder_failures or 0) >= PROMOTE_AFTER:
+        base = cands[0]
+        up = _next_level(cands, base)
+        if up:
+            for c in up:
+                if probe(c["runner"], c["model"]):
+                    return dict(c)
+            raise lib.FactoryError(lib.EXIT.USAGE, "factory: no promoted builder available for role %s "
+                                   "(no model above %s answered)" % (role, base["model"]),
+                                   "no promoted builder available")
+        # Nothing sits above the configured model: the builder cannot move up, so it keeps its model.
+    if len(order) == 1:
+        # Nothing to choose between: the one model is launched and a real failure shows in the launch itself.
+        return dict(order[0])
+    for c in order:
+        if probe(c["runner"], c["model"]):
+            return dict(c)
+    raise lib.FactoryError(lib.EXIT.USAGE, "factory: no model of role %s answered" % role,
+                           "no model answered")
+
+
+def _make_probe(cfg):
+    """A model answers only when the real one-line request of preflight gets the right answer."""
+    import preflight
+
+    def probe(runner_name, model_name):
+        try:
+            return bool(preflight._probe(cfg, runner_name, model_name).get("ok"))
+        except Exception:
+            return False
+    return probe
+
+
+def _builder_failures(build, node):
+    """Consecutive rejected verdicts of the piece, counted back from the newest line."""
+    if not node:
+        return 0
+    count = 0
+    for line in reversed(lib.read_jsonl_tail(Path(build.dir) / "trace.jsonl")):
+        if line.get("kind") == "verdict" and line.get("node") == node:
+            if line.get("verdict") == "approved":
+                break
+            count += 1
+    return count
+
+
+def cmd_resolve(argv):
+    p = _Parser(prog="factory roles resolve")
+    p.add_argument("--role", required=True)
+    p.add_argument("--builder-failures", dest="builder_failures", type=int, default=0)
+    args = p.parse_args(list(argv))
+    cfg = lib.load_config(Path(os.getcwd()))[0]
+    try:
+        picked = resolve_role(cfg, args.role, _make_probe(cfg), args.builder_failures)
+    except ValueError as exc:
+        _fail(lib.EXIT.USAGE, str(exc), "unknown role")
+    print("%s %s" % (picked["runner"], picked["model"]))
+    return lib.EXIT.OK
+
+
+def _settings_problem(cfg):
+    """Plain reason when the models list is not safe to launch from, else None."""
+    import difflib
+    if "models" in cfg and not isinstance(cfg.get("models"), list):
+        return "the models setting must be a list of model entries (found %s). Not launched." % type(cfg["models"]).__name__
+    seen = set()
+    for m in _models(cfg):
+        name = m["name"]
+        if name in seen:
+            return "the model %s is listed twice in the settings (duplicate name). Keep one entry." % name
+        seen.add(name)
+        for field in ("free", "keeps_data"):
+            if not isinstance(m.get(field), bool):
+                return ("the model %s needs %s set to true or false in the settings (found %r). Not launched."
+                        % (name, field, m.get(field)))
+        for key in m:
+            if key in ("free", "keeps_data"):
+                continue
+            norm = re.sub(r"[^a-z0-9]", "", str(key).lower())
+            for target in ("free", "keepsdata"):
+                if norm == target or (len(norm) >= 3 and (target in norm or
+                                      difflib.SequenceMatcher(None, norm, target).ratio() >= 0.7)):
+                    return ("the model %s has a key %r that looks like a misspelling of free or keeps_data. "
+                            "Fix the spelling." % (name, key))
+    return None
+
+
+def _restricted(model, cfg, runner):
+    """True when the model is free, may keep what it is sent, or its runner retains data."""
+    if model.get("free") is True or model.get("keeps_data") is True:
+        return True
+    try:
+        import agents
+        return bool(agents._may_keep_data(cfg, runner, model.get("name")))
+    except Exception:
+        return False
+
+
+def _free_named_without_mark(cfg):
+    return [m["name"] for m in _models(cfg)
+            if "free" in str(m["name"]).lower() and m.get("free") is not True]
+
+
+def _is_claude(runner_name, cmd):
+    """Claude by runner name, or by the program it runs, also behind wrappers such as env."""
+    if runner_name == "claude":
+        return True
+    for part in cmd:
+        text = str(part)
+        if text.startswith("-"):
+            break
+        if "=" in text:
+            continue
+        if os.path.basename(text) == "claude":
+            return True
+    return False
+
+
+_TOOLS_NAMES = ("--allowedtools", "--allowed-tools", "--allowed_tools")
+
+
+def _with_empty_tools(cmd):
+    """Keep the runner's command as given; make sure the allowed-tools setting is empty."""
+    out = list(cmd)
+    found = False
+    i = 0
+    while i < len(out):
+        text = str(out[i])
+        low = text.lower()
+        if low in _TOOLS_NAMES:
+            found = True
+            if i + 1 < len(out):
+                out[i + 1] = ""
+            else:
+                out.append("")
+            i += 2
+            continue
+        if "=" in text and low.split("=", 1)[0] in _TOOLS_NAMES:
+            found = True
+            out[i] = text.split("=", 1)[0] + "="
+        i += 1
+    if found:
+        return out
+    # An empty tools setting the runner already carries (for example --tools "") is enough.
+    for i, part in enumerate(out):
+        text = str(part)
+        if text.startswith("--") and text.split("=", 1)[0].lower().lstrip("-") == "tools":
+            if text.endswith("=") or (i + 1 < len(out) and str(out[i + 1]) == "" and "=" not in text):
+                return out
+    return out + [TOOLS_FLAG, ""]
+
+
+def _fill(cmd, model, effort):
+    return [str(part).replace("{model}", str(model)).replace("{effort}", str(effort)) for part in cmd]
+
+
+def _write_deviation(build, role, planned, actual, reason):
+    lib.append(build.dir, {
+        "kind": "deviation", "actor": "roles", "status": "done", "start": lib.now(), "end": lib.now(),
+        "duration_s": 0, "rule": "role-model",
+        "expected": "model %s from the settings for role %s" % (planned, role),
+        "actual": "model %s" % actual, "decided_by": "caller", "reason": reason,
+        "owner_told": "no", "approved_by": "none", "failure_class": "rule-override"})
+
+
+def cmd_check(argv):
+    cfg = lib.load_config(Path(os.getcwd()))[0]
+    bad = _free_named_without_mark(cfg)
+    if bad:
+        _fail(lib.EXIT.USAGE, "the model %s has the word free in its name but is not marked free: true. "
+              "Mark it, or rename it." % ", ".join(bad), "free-named model without the free mark")
+    problem = _settings_problem(cfg)
+    if problem:
+        _fail(lib.EXIT.USAGE, problem, "model flags not true or false")
+    names = [m["name"] for m in _models(cfg)]
+    for role, entry in sorted((cfg.get("roles") or {}).items()):
+        if isinstance(entry, dict) and entry.get("model") and names and entry["model"] not in names:
+            _fail(lib.EXIT.USAGE, "role %s names the model %s, which is not in the models list"
+                  % (role, entry["model"]), "role model not in models list")
+    print("roles check: ok")
+    return lib.EXIT.OK
+
+
+def cmd_run_role(argv):
+    p = _Parser(prog="factory run --role")
+    p.add_argument("--role", required=True)
+    p.add_argument("--model")
+    p.add_argument("--override-model", dest="override_model")
+    p.add_argument("--reason")
+    p.add_argument("--input")
+    p.add_argument("--call")
+    p.add_argument("--node")
+    p.add_argument("--label")
+    p.add_argument("--iteration", type=int)
+    p.add_argument("--timeout", type=float)
+    p.add_argument("--cwd")
+    p.add_argument("--group")
+    p.add_argument("--build")
+    p.add_argument("--builder-failures", dest="builder_failures", type=int, default=None)
+    args = p.parse_args(list(argv))
+
+    if args.model is not None:
+        _fail(lib.EXIT.USAGE, "--model is not allowed with --role: the role picks the model from the "
+              "settings. Use --override-model with --reason to change it.", "--model typed with a role")
+    if args.override_model is not None and not (args.reason and args.reason.strip()):
+        _fail(lib.EXIT.USAGE, "--override-model needs --reason, so the change is on the record.",
+              "override without reason")
+    if args.input is None:
+        _fail(lib.EXIT.USAGE, "a role launch needs --input <prompt file>", "role launch without input")
+
+    cfg = lib.load_config(Path(os.getcwd()))[0]
+    unmarked = _free_named_without_mark(cfg)
+    if unmarked:
+        _fail(lib.EXIT.USAGE, "the model %s has the word free in its name but is not marked free: true. "
+              "Mark it, or rename it." % ", ".join(unmarked), "free-named model without the free mark")
+    roles = cfg.get("roles") if isinstance(cfg.get("roles"), dict) else {}
+    entry = roles.get(args.role)
+    if not isinstance(entry, dict):
+        _fail(lib.EXIT.USAGE, "unknown role %s. Roles in the settings: %s" % (args.role, ", ".join(sorted(roles)) or "none"),
+              "unknown role")
+    effort = entry.get("effort")
+    if isinstance(effort, str) and effort and not effort.strip():
+        _fail(lib.EXIT.USAGE, "role %s has a blank effort in the settings. Set roles.%s.effort." % (args.role, args.role),
+              "role with blank effort")
+    if not effort:
+        _fail(lib.EXIT.USAGE, "role %s has no effort in the settings. Set roles.%s.effort." % (args.role, args.role),
+              "role without effort")
+    planned = entry.get("model")
+    if _model_entry(cfg, planned) is None:
+        _fail(lib.EXIT.USAGE, "role %s uses the model %s, which is not in the models list of the settings"
+              % (args.role, planned), "role model not in models list")
+    chosen = args.override_model or planned
+    pick_runner = None
+    # An explicit --builder-failures is authoritative. Without it the piece's recorded rejections
+    # are read from the trace, for every role, so outside roles see the same promoted builder.
+    failures = args.builder_failures
+    if failures is None:
+        failures = 0
+        if args.node:
+            try:
+                failures = _builder_failures(lib.select_build(args), args.node)
+            except Exception:
+                failures = 0
+    if not args.override_model:
+        picked = resolve_role(cfg, args.role, _make_probe(cfg), failures)
+        chosen, pick_runner = picked["model"], picked["runner"]
+    model = _model_entry(cfg, chosen)
+    if model is None:
+        _fail(lib.EXIT.USAGE, "the model %s is not in the models list of the settings" % chosen,
+              "override model not in models list")
+    runner_name = pick_runner or model.get("runner") or entry.get("runner")
+    runner = (cfg.get("runners") or {}).get(runner_name)
+    if not isinstance(runner, dict):
+        _fail(lib.EXIT.USAGE, "the runner %s of model %s is not in the settings" % (runner_name, chosen),
+              "runner not in settings")
+
+    problem = _settings_problem(cfg)
+    if problem:
+        _fail(lib.EXIT.USAGE, problem, "model flag is not true or false")
+    restricted = _restricted(model, cfg, runner_name)
+    key = "text_only_cmd" if restricted else "cmd"
+    cmd = runner.get(key)
+    if not isinstance(cmd, list) or not cmd:
+        if restricted:
+            _fail(lib.EXIT.USAGE, "the model %s is free or may keep what it is sent, so it needs "
+                  "runners.%s.text_only_cmd in the settings. Not launched." % (chosen, runner_name),
+                  "restricted model without text_only_cmd")
+        _fail(lib.EXIT.USAGE, "runners.%s.cmd is missing in the settings" % runner_name, "runner without cmd")
+
+    if restricted and runner.get("text_only_verified") is not True:
+        _fail(lib.EXIT.USAGE, "the model %s is free or may keep what it is sent, and the text-only command of "
+              "runner %s is not verified (runners.%s.text_only_verified is not true). Not launched."
+              % (chosen, runner_name, runner_name), "text-only command not verified")
+    import agents
+    user_text = agents._read_prompt(args.input)
+    if restricted:
+        found = list(lib.scan_text(user_text, cfg.get("private_patterns_file")))
+        if re.search(r"(^|[\s\"'(=:,])~[A-Za-z0-9_.-]*/", user_text):
+            found.append("home path")
+        if found:
+            _fail(lib.EXIT.USAGE, "the privacy scan found %d private-looking things in the input (%s), and %s "
+                  "is free or may keep what it is sent. Not launched."
+                  % (len(found), ", ".join(sorted(set(found))), chosen), "privacy scan found private text")
+    argv_out = _fill(cmd, chosen, effort)
+    if _is_claude(runner_name, argv_out):
+        argv_out = _with_empty_tools(argv_out)
+    prompt = MACHINE_BOUNDARY_TEXT + BOUNDARY_SEPARATOR + user_text
+
+    build = lib.select_build(args)
+    if args.cwd and not Path(args.cwd).is_dir():
+        _fail(lib.EXIT.MISSING, "--cwd folder not found: %s" % args.cwd, "--cwd folder not found")
+    timeout = args.timeout if args.timeout else lib.timers_of(cfg)["default_cmd_timeout_s"]
+    call = args.call or "%s.%s" % (args.role, uuid.uuid4().hex[:8])
+    spec = {
+        "kind": "agent_call", "actor": args.role, "call": call, "node": args.node, "label": args.label,
+        "iteration": args.iteration, "model": chosen, "effort": effort, "runner": runner_name,
+        "argv": argv_out, "input_text": prompt, "input_as_arg": False, "timeout": timeout,
+        "group": args.group, "no_expected": not args.call,
+        "extra": {"text_only": True} if restricted else {},
+    }
+    if args.override_model:
+        _write_deviation(build, args.role, planned, chosen, args.reason.strip())
+
+    def finalize(exit_code, _tail, fields):
+        # The closing line repeats what was planned, so the last line of the call shows it too.
+        fields.update({"model": chosen, "effort": effort, "runner": runner_name})
+        return exit_code
+
+    agents._check_agent_limit(cfg)
+    saved = os.environ.get(NOTIFY_ENV[0])
+    os.environ[NOTIFY_ENV[0]] = NOTIFY_ENV[1]
+    try:
+        if restricted:
+            with tempfile.TemporaryDirectory(prefix="factory-text-only-") as empty:
+                spec["cwd"] = empty
+                return agents._execute(build, spec, finalize)
+        spec["cwd"] = args.cwd
+        return agents._execute(build, spec, finalize)
+    finally:
+        if saved is None:
+            os.environ.pop(NOTIFY_ENV[0], None)
+        else:
+            os.environ[NOTIFY_ENV[0]] = saved
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "check":
+        return cmd_check(argv[1:])
+    if argv and argv[0] == "resolve":
+        return cmd_resolve(argv[1:])
+    if any(a == "--role" or a.startswith("--role=") for a in argv):
+        return cmd_run_role(argv)
+    print("usage: factory run --role <role> --input <file> | factory roles check")
+    return lib.EXIT.USAGE
+
+
+if __name__ == "__main__":
+    sys.exit(main())

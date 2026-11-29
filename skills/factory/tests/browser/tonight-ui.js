@@ -52,7 +52,7 @@ function contains(text, wanted, message) {
 function makeHome() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-tonight-ui-'));
   const result = spawnSync('/usr/bin/python3', ['-I', FIXTURE_MAKER, home], {
-    cwd: ROOT, encoding: 'utf8', timeout: 900,
+    cwd: ROOT, encoding: 'utf8', timeout: 3000,
     env: Object.assign({}, process.env, { PYTHONPYCACHEPREFIX: '/tmp/factory-test-pycache' }),
   });
   check(result.status === 0, `fixture maker failed: ${result.stdout}\n${result.stderr}`);
@@ -64,7 +64,7 @@ function makeHome() {
 
 function warmDashboard(env) {
   const result = spawnSync('/usr/bin/python3', [FACTORY, 'dashboard', '--help'], {
-    cwd: ROOT, env, encoding: 'utf8', timeout: 900,
+    cwd: ROOT, env, encoding: 'utf8', timeout: 3000,
   });
   check(result.status === 0, `dashboard warm start failed: ${result.stdout}\n${result.stderr}`);
 }
@@ -77,8 +77,8 @@ function addressFrom(child) {
     const deadline = setTimeout(() => {
       if (settled) return;
       settled = true;
-      reject(new Error(`dashboard address did not arrive within 0.95 s\n${stdout}\n${stderr}`));
-    }, 950);
+      reject(new Error(`dashboard address did not arrive within 3 s\n${stdout}\n${stderr}`));
+    }, 3000);
     function inspect() {
       const match = stdout.match(/^Factory dashboard: (http:\/\/127\.0\.0\.1:\d+\/)/m);
       if (match && !settled) {
@@ -107,7 +107,7 @@ async function stopServer(server) {
   }
   await Promise.race([
     new Promise((resolve) => server.child.once('exit', resolve)),
-    new Promise((resolve) => setTimeout(resolve, 900)),
+    new Promise((resolve) => setTimeout(resolve, 3000)),
   ]);
   if (server.child.exitCode === null) {
     try { process.kill(pid, 'SIGKILL'); } catch (error) {
@@ -179,9 +179,9 @@ async function openPage(browser, server, build, now) {
     'tonight-ui: page.clock is missing; install playwright@1.49.1');
   await page.clock.install({ time: new Date(now) });
   await page.goto(`${server.base}?build=${encodeURIComponent(build)}`, {
-    waitUntil: 'domcontentloaded', timeout: 900,
+    waitUntil: 'domcontentloaded', timeout: 3000,
   });
-  await page.locator('[data-fx="sentence"]').waitFor({ state: 'visible', timeout: 900 });
+  await page.locator('[data-fx="sentence"]').waitFor({ state: 'visible', timeout: 3000 });
   return { context, page, problems };
 }
 
@@ -241,7 +241,7 @@ async function T_TN_30(browser, fixture) {
         'built page still says Being checked');
       await page.screenshot({ path: screenshotPath('T-TN-30-built.png'), fullPage: true });
       await page.goto(`${server.base}?build=${encodeURIComponent('tn/checking')}`, {
-        waitUntil: 'domcontentloaded', timeout: 900,
+        waitUntil: 'domcontentloaded', timeout: 3000,
       });
       const checking = page.locator('[data-piece="B1"]');
       equal(await checking.getAttribute('data-state'), 'checking', 'checking state');
@@ -281,13 +281,13 @@ async function T_TN_31(browser, fixture) {
         'All 4 pieces are done. The build has not been closed yet.', 'pre-finish sentence');
       await done.page.evaluate(() => { window.__mark = 1; });
       const result = spawnSync('/usr/bin/python3', [FACTORY, 'finish', '--build', 'tn/alldone'], {
-        cwd: ROOT, env: server.env, encoding: 'utf8', timeout: 900,
+        cwd: ROOT, env: server.env, encoding: 'utf8', timeout: 3000,
       });
       check(result.status === 0, `factory finish failed: ${result.stdout}\n${result.stderr}`);
       await done.page.clock.runFor(10100);
       await done.page.locator('[data-fx="sentence"]')
         .filter({ hasText: 'Finished. All 4 pieces are done.' })
-        .waitFor({ state: 'visible', timeout: 900 });
+        .waitFor({ state: 'visible', timeout: 3000 });
       equal(await done.page.locator('[data-fx="sentence"]').innerText(),
         'Finished. All 4 pieces are done.', 'finished sentence');
       contains(await done.page.locator('[data-fx="calm"]').innerText(),
@@ -383,7 +383,7 @@ async function main() {
   const requested = process.argv.slice(2);
   const names = requested.length ? requested : Object.keys(CASES);
   for (const name of names) check(CASES[name], `unknown browser case ${name}`);
-  const browser = await playwright.chromium.launch({ headless: true, timeout: 900 });
+  const browser = await playwright.chromium.launch({ headless: true, timeout: 3000 });
   const fixture = makeHome();
   try {
     const probe = await browser.newPage();

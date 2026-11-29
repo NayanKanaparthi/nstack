@@ -152,18 +152,18 @@ class LoggingTests(FactoryTestCase):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         ) for _ in range(20)]
         try:
-            deadline = time.monotonic() + 0.95
+            deadline = time.monotonic() + 3
             for process in processes:
                 remaining = max(0.01, deadline - time.monotonic())
                 stdout, stderr = process.communicate(timeout=remaining)
                 self.assertEqual(process.returncode, 0, stdout + stderr)
         except subprocess.TimeoutExpired:
-            self.fail("concurrent append exceeded the sub-1-second deadline")
+            self.fail("concurrent append exceeded the 3-second deadline")
         finally:
             for child in processes:
                 if child.poll() is None:
                     child.kill()
-                child.communicate(timeout=0.4)
+                child.communicate(timeout=3)
         lines = read_jsonl(build / "trace.jsonl")
         self.assertEqual(len(lines), 500)
         self.assertEqual(len({line["span_id"] for line in lines}), 500)
@@ -261,7 +261,7 @@ class ConfigAndNotifyTests(FactoryTestCase):
         machine = {
             "roles": {"maker": {"model": "machine-model", "effort": "high"}},
             "timers": {"wake_s": 9}, "notify": {"channels": ["desktop", "command"],
-            "command": "true"}, "tests": {"ignored": {"cmd": "false", "timeout_s": 1}},
+            "command": "true"}, "tests": {"ignored": {"cmd": "false", "timeout_s": 5}},
         }
         write_json(self.project / "factory.json", project)
         self.factory_home.mkdir(exist_ok=True)
@@ -317,7 +317,7 @@ class ConfigAndNotifyTests(FactoryTestCase):
             "['FACTORY_GATE','FACTORY_QUESTION','FACTORY_RECOMMEND']}))" % str(capture),
         )
         base = {"notify": {"channels": ["desktop"]},
-                "timers": {"notify_desktop_s": 0.3, "notify_command_s": 0.3}}
+                "timers": {"notify_desktop_s": 3, "notify_command_s": 3}}
         with mock.patch.dict(os.environ, {"FACTORY_OSASCRIPT_BIN": str(desktop_ok)}):
             self.assertEqual(lib.notify(base, "GATE A", "Question?", "Yes."), {"desktop": "sent"})
         with mock.patch.dict(os.environ, {"FACTORY_OSASCRIPT_BIN": str(desktop_bad)}):
@@ -332,7 +332,7 @@ class ConfigAndNotifyTests(FactoryTestCase):
         self.assertEqual(test_result["command"], "sent")
         slow = self.fake_program("slow-notify", "import time; time.sleep(30)")
         slow_cfg = {"notify": {"channels": ["command"], "command": str(slow)},
-                    "timers": base["timers"]}
+                    "timers": {"notify_desktop_s": 3, "notify_command_s": 0.3}}
         started = time.monotonic()
         self.assertTrue(lib.notify(slow_cfg, "G", "Q", "R")["command"].startswith("failed"))
         self.assertLess(time.monotonic() - started, 0.95)

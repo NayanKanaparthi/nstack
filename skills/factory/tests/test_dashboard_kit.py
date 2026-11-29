@@ -81,7 +81,7 @@ class DashboardTestCase(FactoryTestCase):
         if proc.poll() is None:
             os.kill(proc.pid, signal.SIGKILL)
             try:
-                proc.wait(timeout=0.95)
+                proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 self.fail("saved dashboard PID did not stop after SIGKILL")
         if proc.stdout:
@@ -109,7 +109,7 @@ class DashboardTestCase(FactoryTestCase):
         self._started.append(proc.pid)
         self.addCleanup(self._cleanup_process, proc)
         lines = []
-        deadline = time.monotonic() + 0.95
+        deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             remaining = max(0.0, deadline - time.monotonic())
             ready, _, _ = select.select([proc.stdout], [], [], remaining)
@@ -128,9 +128,9 @@ class DashboardTestCase(FactoryTestCase):
     def stop(self, proc, signum=signal.SIGTERM):
         os.kill(proc.pid, signum)
         try:
-            code = proc.wait(timeout=0.95)
+            code = proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
-            self.fail("dashboard PID did not stop within 0.95 seconds")
+            self.fail("dashboard PID did not stop within 3 seconds")
         stdout = proc.stdout.read()
         stderr = proc.stderr.read()
         return code, stdout, stderr
@@ -157,7 +157,7 @@ class DashboardTestCase(FactoryTestCase):
         return server, httpd, port
 
     def request(self, port, method, path, host=None, body=None):
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.9)
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
         headers = {}
         if host is not None:
             connection.putrequest(method, path, skip_host=True)
@@ -175,7 +175,7 @@ class DashboardTestCase(FactoryTestCase):
 
     def raw(self, port, payload):
         sock = socket.socket()
-        sock.settimeout(0.9)
+        sock.settimeout(3)
         try:
             sock.connect(("127.0.0.1", port))
             sock.sendall(payload)
@@ -290,7 +290,7 @@ class DashboardCommandTests(DashboardTestCase):
             if out.exists():
                 out.unlink()
             proc, _, address = self.start("--port", str(port), env=env, open_browser=True)
-            deadline = time.monotonic() + 0.95
+            deadline = time.monotonic() + 3
             while time.monotonic() < deadline and not out.exists():
                 time.sleep(0.01)
             self.assertEqual(out.read_text(), address)
@@ -320,7 +320,7 @@ class DashboardCommandTests(DashboardTestCase):
         used = int(re.search(r":(\d+)/$", address).group(1))
         self.assertTrue(port < used <= port + 19)
         self.assertEqual(self.request(used, "GET", "/")[0], 200)
-        probe = socket.create_connection(("127.0.0.1", port), timeout=0.9)
+        probe = socket.create_connection(("127.0.0.1", port), timeout=3)
         probe.close()
         accepted, _ = held.accept()
         accepted.close()

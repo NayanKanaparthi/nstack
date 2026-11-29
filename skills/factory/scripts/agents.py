@@ -16,7 +16,9 @@ Python 3.9, standard library only. Nothing here deletes or rewrites a file.
 
 import argparse
 import codecs
+import contextlib
 import fcntl
+import io
 import json
 import os
 import re
@@ -25,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -509,14 +512,43 @@ def _execute(build, spec, finalize=None):
         "step": spec.get("step"),
         "group": lib.plain_clean(spec["group"], 80) if spec.get("group") else None,
     }
+    if kind == "agent_call":
+        start_fields["pid"] = os.getpid()
+        start_fields["session"] = uuid.uuid4().hex
+    if kind == "agent_call" and os.environ.get("FACTORY_STARTED_BY"):
+        start_fields["started_by"] = os.environ["FACTORY_STARTED_BY"]
+    if kind == "agent_call" and str(os.environ.get("FACTORY_ROUND") or "").isdigit():
+        start_fields["round"] = int(os.environ["FACTORY_ROUND"])  # set by the driver: the round of this launch
     start_fields.update(spec.get("extra") or {})
     input_text = spec.get("input_text")
 
     with lib.transaction(build.dir) as tx:
+        gate = spec.get("release_gate")
+        if gate:
+            # Same lock as the start line: no record can slip in between the check and the launch.
+            # In a real repository the identity is recomputed here from git, under the lock.
+            # Neither the config nor the log can name the work: it must be the clean current HEAD.
+            real = lib.candidate_identity(spec.get("cwd") or os.getcwd())
+            if real is not None:
+                if real["dirty"] or not real["commit"]:
+                    work_id, reason = real["commit"], "the work has changes that are not committed, so it is not the tested work"
+                elif gate.get("work_id") and gate["work_id"] != real["commit"]:
+                    work_id, reason = real["commit"], "the step names work %s but the folder now holds %s" % (
+                        gate["work_id"], real["commit"])
+                else:
+                    work_id = real["commit"]
+                    reason = lib.release_blocker(build.dir, work_id, commit_only=True)
+            else:
+                work_id = gate.get("work_id") or lib.latest_tests_work_id(build.dir)
+                reason = lib.release_blocker(build.dir, work_id) if work_id else None
+            if reason:
+                _fail(lib.EXIT.NO, "the release step \"%s\" waits: %s" % (gate["name"], reason),
+                      "release is waiting for tests and a yes")
         if kind == "agent_call" and spec.get("call") and not spec.get("no_expected"):
             _add_expected(build.dir, _expected_entry(
                 spec["call"], spec.get("node"), spec["actor"], spec.get("iteration"), "run"))
         span_id = tx.add(start_fields, {"in": input_text} if input_text is not None else None)
+    _release_agent_limit()
 
     out_path, out_ref = _out_file(build.dir, span_id)
     started = time.monotonic()
@@ -631,6 +663,15 @@ def _execute(build, spec, finalize=None):
         notes.append("factory: the plain summary could not be prepared (%s)" % type(exc).__name__)
     try:
         fields["span_id"] = span_id
+        if kind == "agent_call":
+            fields["pid"] = os.getpid()  # every call line carries the process to stop
+            for name, value in (("node", spec.get("node")), ("started_by", start_fields.get("started_by"))):
+                if value is not None:
+                    fields[name] = value
+            if start_fields.get("round") is not None:
+                fields["round"] = start_fields["round"]
+            if spec.get("call"):
+                fields["call"] = spec["call"]
         lib.append(build.dir, fields)
     except (OSError, lib.FactoryError) as exc:
         _stderr("factory: the program finished but its closing line could not be written (%s)" % exc)
@@ -716,6 +757,96 @@ def _positive_timeout(value):
     return value
 
 
+def _pid_alive(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def live_calls(runs_root=None):
+    """Ids of agent calls that are open with a live process, across every build in the state folder (G2.7)."""
+    root = Path(runs_root) if runs_root else lib.runs_root()
+    live = []
+    for trace in sorted(root.glob("*/*/trace.jsonl")):
+        groups = {}
+        for line in lib.raw_lines(trace.parent):
+            key = line.get("span_id") or ("call", line.get("call"))
+            groups.setdefault(key, {}).update({k: v for k, v in line.items() if v is not None})
+        for item in groups.values():
+            if item.get("kind") == "agent_call" and item.get("status") == "running" \
+                    and _pid_alive(item.get("pid")):
+                live.append(str(item.get("call") or item.get("span_id")))
+    return live
+
+
+
+class _SkipNoticeLine(Exception):
+    """Raised to leave out the notice line when nothing was sent and the driver wants one line."""
+
+
+_LIMIT_LOCK = []
+
+
+def _release_agent_limit():
+    while _LIMIT_LOCK:
+        handle = _LIMIT_LOCK.pop()
+        try:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+
+def _take_agent_limit_lock():
+    """Exclusive lock that holds from the count of live calls until the start line is written (G2.7)."""
+    root = lib.runs_root()
+    root.mkdir(parents=True, exist_ok=True)
+    handle = open(str(root / ".agent-limit.lock"), "a")
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    _LIMIT_LOCK.append(handle)
+
+
+def _check_agent_limit(cfg):
+    limits = cfg.get("limits") if isinstance(cfg.get("limits"), dict) else {}
+    limit = limits.get("max_agents", 3)
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        limit = 3
+    _take_agent_limit_lock()
+    live = live_calls()
+    if len(live) >= limit:
+        _release_agent_limit()
+        _fail(lib.EXIT.NO, "%d agents are already running on this machine (limit %d): %s. Nothing was started."
+              % (len(live), limit, ", ".join(live)), "agent limit reached")
+
+
+def _refuse_restricted_legacy_model(cfg, model):
+    """The older run --actor --model path cannot prove a text-only command, so a settings model that
+    is free, keeps data, or lacks those marks is sent to factory run --role."""
+    if "models" in cfg and not isinstance(cfg.get("models"), list):
+        _fail(lib.EXIT.USAGE, "the models setting must be a list of model entries (found %s). Not started."
+              % type(cfg["models"]).__name__, "models is not a list")
+    if model is None or "models" not in cfg:
+        return
+    matches = [e for e in (cfg.get("models") or []) if isinstance(e, dict) and e.get("name") == model]
+    if len(matches) != 1:
+        _fail(lib.EXIT.USAGE, "model %s must appear exactly once in the settings models list (found %d). "
+              "Not started. Use: factory run --role <role>" % (model, len(matches)),
+              "model not listed exactly once")
+    if "free" in str(model).lower():
+        _fail(lib.EXIT.USAGE, "model %s has free in its name, so it cannot be launched this way. Not started. "
+              "Use: factory run --role <role>" % model, "free-named model on the legacy run path")
+    entry = matches[0]
+    if entry.get("free") is not False or entry.get("keeps_data") is not False:
+        _fail(lib.EXIT.USAGE, "model %s is free, keeps data, or lacks those marks in settings, so it "
+              "cannot be launched this way. Not started. Use: factory run --role <role>" % model,
+              "restricted model on the legacy run path")
+
+
 def cmd_run(argv):
     argv = list(argv)
     if "--" in argv:
@@ -758,6 +889,9 @@ def cmd_run(argv):
     timeout = _positive_timeout(args.timeout)
     build = lib.select_build(args)
     cfg = _config()
+    _refuse_restricted_legacy_model(cfg, args.model)
+    if args.kind == "agent_call":
+        _check_agent_limit(cfg)
     input_text = _read_prompt(args.input) if args.input is not None else None
     extra = _data_rule(cfg, args, input_text)
     if args.cwd and not Path(args.cwd).is_dir():
@@ -869,7 +1003,13 @@ def cmd_step(argv):
               "step has no time limit")
     finalize = _eval_finalizer(entry) if args.name.startswith("evals.") else None
     build = lib.select_build(args)
+    release_gate = None
+    if args.name.startswith("release.steps."):
+        work_id = entry.get("work_id")
+        release_gate = {"name": args.name,
+                        "work_id": work_id if isinstance(work_id, str) and work_id else None}
     return _execute(build, {
+        "release_gate": release_gate,
         "kind": "command", "actor": "orchestrator", "step": args.name, "shell": command,
         "timeout": float(timeout), "cwd": str(cwd), "next_step": args.next_step,
         "plain": args.plain if args.plain is not None else (
@@ -1080,6 +1220,25 @@ def _gate_open(args):
     fields = {"kind": "wait", "actor": "orchestrator", "waiting_on": "human", "status": "running",
               "start": lib.now(), "gate": name, "question": question, "recommend": recommend,
               "plain": lib.redact_plain(question), "plain_source": "agent", "node": args.node or None}
+    real = lib.candidate_identity(os.getcwd())
+    if real is not None and (getattr(args, "work_id", None) or name.upper().startswith("GATE B")):
+        # Real repository: the identity comes from git. A supplied id is refused unless it is the clean HEAD.
+        if real["dirty"] or not real["commit"]:
+            _fail(lib.EXIT.NO, "the work has changes that are not committed, so a release question "
+                  "cannot name it. Commit and test first.", "release question on dirty work")
+        if getattr(args, "work_id", None) and args.work_id != real["commit"]:
+            _fail(lib.EXIT.NO, "that work id is not the work in this folder (it is %s)" % real["commit"],
+                  "supplied work id does not match the repository")
+        fields["release_work_id"] = real["commit"]
+        fields["purpose"] = "release"
+    elif getattr(args, "work_id", None):
+        fields["release_work_id"] = args.work_id
+        fields["purpose"] = "release"
+    elif name.upper().startswith("GATE B"):
+        tested = lib.latest_tests_work_id(build.dir)
+        if tested:
+            fields["release_work_id"] = tested
+            fields["purpose"] = "release"
     span_id = lib.append(build.dir, fields, {"in": file_text} if file_text is not None else None)
     print(span_id)
     sys.stdout.flush()
@@ -1094,7 +1253,11 @@ def _gate_open(args):
         results = {}
     results = {str(key): str(value) for key, value in results.items()}
     try:
+        if not results and os.environ.get("FACTORY_ONE_WAIT_LINE"):  # the driver asks for one line when nothing was sent
+            raise _SkipNoticeLine()
         lib.append(build.dir, dict(fields, span_id=span_id, notified=results))
+    except _SkipNoticeLine:
+        pass
     except (OSError, lib.FactoryError) as exc:
         _stderr("factory: warning: the notice result could not be written to the log (%s)" % exc)
     for channel, result in results.items():
@@ -1167,6 +1330,7 @@ def cmd_gate(argv):
     opened.add_argument("--recommend", default="")
     opened.add_argument("--file")
     opened.add_argument("--no-notify", dest="no_notify", action="store_true")
+    opened.add_argument("--work-id", dest="work_id")
     opened.add_argument("--node")
     opened.add_argument("--build")
     closed = sub.add_parser("close", allow_abbrev=False)
@@ -1440,6 +1604,7 @@ def cmd_check(argv):
     spans = read["spans"]
     unfinished = [item["text"] for item in lib.unfinished(read, lib.now(), cfg)]
     unfinished += _connector_findings(spans)
+    unfinished += lib.record_findings(build.dir)
 
     missing, unplanned, duplicate = [], [], []
     counts = {"expected": 0, "logged": 0, "matched": 0, "missing": 0, "unplanned": 0,
@@ -1492,12 +1657,51 @@ def cmd_check(argv):
     return lib.EXIT.NO if findings else lib.EXIT.OK
 
 
+def cmd_check_with_departures(argv):
+    """check, plus the rule departures of the build (G0.1). The plain check above is left as it was."""
+    argv = list(argv)
+    if "--add" in argv or "-h" in argv or "--help" in argv:
+        return cmd_check(argv)
+    probe = argparse.ArgumentParser(add_help=False)
+    probe.add_argument("--build")
+    probe.add_argument("--json", action="store_true")
+    known = probe.parse_known_args(argv)[0]
+    build = lib.select_build(known)
+    found = lib.departures(build.dir)
+    texts = [lib.departure_text(line) for line in found["items"]]
+    unexplained = [lib.departure_text(line) for line in found["unexplained_items"]]
+    summary = {"total": found["total"], "unexplained": found["unexplained"], "items": texts}
+    buffer = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buffer):
+            code = cmd_check(argv)
+    except lib.FactoryError:
+        if known.json:
+            print(json.dumps({"deviations": summary}, indent=2))
+        else:
+            for text in texts:
+                print(text)
+        raise
+    out = buffer.getvalue()
+    if known.json:
+        data = json.loads(out)
+        data["deviations"] = summary
+        data["ok"] = bool(data.get("ok")) and not unexplained
+        print(json.dumps(data, indent=2))
+    else:
+        lines = out.rstrip("\n").split("\n")
+        for text in lines[:-1] + texts + lines[-1:]:
+            print(text)
+    return lib.EXIT.NO if code or unexplained else lib.EXIT.OK
+
+
 # ---------------------------------------------------------------------------
 # entry point
 # ---------------------------------------------------------------------------
 
 HANDLERS = {"run": cmd_run, "step": cmd_step, "wait": cmd_wait, "gate": cmd_gate, "check": cmd_check,
             "plain": cmd_plain}
+HANDLERS["check"] = cmd_check_with_departures
 
 
 def main(argv=None):

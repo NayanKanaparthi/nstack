@@ -68,6 +68,22 @@ One review of the full diff comes from a different vendor than the maker, before
 
 **Retro.** `factory trace-report` and `factory report-card`. Read the computed report, not the raw log. Propose at most 3 process changes (our pick, so effects can be told apart). The owner switches them on. Last step: run `factory finish`. [on trust]
 
+## 3a. Let the engine run the plan (this release)
+
+When the plan has a `GRAPH.yaml` with criteria, limits and roles for every piece, do not drive the rounds from memory. Let the kit do it:
+
+1. Settings: `factory.json` has `tests.fast.cmd`, a `models` list (`name`, `runner`, `company`, `level`, `free`, `keeps_data`, the last two exactly true or false), a `roles` block with a `model` from that list and an `effort` for each role, and a verified `text_only_cmd` on any runner that will carry a free or data-keeping model. Check with `factory.py roles check` and `factory preflight`.
+2. Plan: `GOALS.md` (one table row per criterion, in plain words) and `GRAPH.yaml` (per piece: `depends_on`, `owns_files`, `test_files`, `criteria`, `check_cmd`, `max_rounds`, `max_minutes`, `no_progress_rounds`, `tests_by`, `maker`, `checker`). Check with `factory.py graph check` and `factory.py next --json`.
+3. After GATE A: `factory new <build-id> --title "..." --from-graph <plan folder>/GRAPH.yaml`, then `factory.py drive` (or `factory.py start` for the background). The driver starts ready pieces side by side, three at most [enforced by code], runs build, check, fix rounds in each piece's own copy and merges approved work only after the fast tests pass again.
+4. Do not start agents for plan pieces by hand. The driver does it. A hand launch needs `--by-hand --reason "why"` and writes a departure.
+5. When a piece stops (round limit, time limit, no progress, no readable verdict, no outside help), the driver opens one plain question and ends with exit 3. Tell the owner. To go on: `factory.py reopen <piece> --reason "why"`, then `factory.py drive` again. To stop it for good, leave it stopped. `factory.py stop --driver` ends the driver on purpose (exit 4).
+6. Tests are written first by the test writer role and locked by the engine. A changed locked test stops the piece before any agent runs. Never edit a locked test to make a piece pass.
+7. Models come from roles. `factory.py run --role <role>` picks the most capable model that answers, keeps outside roles with another company than the builder, and refuses a typed model; `--override-model X --reason "..."` is the only way around, and it is counted. [enforced by code] A free or data-keeping model runs text only or is refused. [enforced by code] Never type a model by hand on the role path.
+8. Before a gate run `factory.py conform` (plan against record) and `factory check` (also verifies the record's fingerprints). Do not open a gate or finish while either names something you cannot explain to the owner. After a release decision, release steps run only for a yes on the exact commit with green tests.
+9. `factory.py loop` shows each round, which criteria passed or failed and what was sent back. `factory bootstrap audit` checks pieces that were built by hand.
+
+Not yet (next release): the command guard, notices sent by command (`factory.py notice`), the dashboard's loop view and joining the guard into the engine. `factory.py guard`, `factory.py notice` and `factory.py rules` print `is not installed`. Do not tell the owner a guard is running. The older `factory run --actor ... --model ...` path (settings with no `models` list) and anything that needs a guard inside the owner's own session stay on trust. [on trust]
+
 ## 4. Logging
 
 Every agent call has a unique call id before it is sent: `<piece>.<role>.<try>`, for example `N1.maker.2`.
@@ -165,4 +181,12 @@ factory trace-report     bottlenecks, computed
 factory report-card      one-page summary
 factory eval run <id>    run an eval set (also: show, diagnose, improve)
 factory plain            write plain summaries for steps that have none
+factory.py graph check      check the plan: criteria, limits, file ownership
+factory.py next --json      which pieces are ready, running, waiting
+factory.py drive            run the plan (start = background, stop --driver)
+factory.py loop             rounds, criteria and stop reasons per piece
+factory.py reopen <p> --reason "why"   answer a stopped piece
+factory.py conform          compare the plan with the record
+factory.py roles check      check the roles and the models list
+factory bootstrap audit  check pieces built by hand
 ```

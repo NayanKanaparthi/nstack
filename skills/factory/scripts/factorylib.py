@@ -13,6 +13,8 @@ import copy
 import datetime
 import fcntl
 import functools
+import hashlib
+import hmac
 import glob
 import json
 import os
@@ -38,10 +40,14 @@ class EXIT(object):
 
 
 KINDS = ("feature", "phase", "node", "iteration", "agent_call", "command", "wait", "checkpoint")
+RECORD_KINDS = ("incident", "deviation", "verdict", "check", "tests_run", "test_lock", "drive_start",
+                "bootstrap_check", "roles_resolved", "notice", "notice_sent", "guard_block", "guard_proof")
+KINDS += RECORD_KINDS
 STATUSES = ("running", "done", "failed", "stopped")
 CLOSED_STATUSES = ("done", "failed", "stopped")
 FAILURE_CLASSES = ("spec-ambiguity", "test-wrong", "impl-bug", "env-tooling", "flaky",
                    "scope-creep", "context-overflow", "model-stall")
+FAILURE_CLASSES += ("rule-override",)
 VERDICTS = ("approved", "rejected")
 RUNNERS = ("claude", "codex", "opencode", "cursor", "ollama")
 CHANNELS = ("desktop", "command", "connector")
@@ -871,6 +877,46 @@ def _check_line(obj):
     return True, cleaned, dropped
 
 
+def raw_lines(build_dir):
+    """Every readable JSON object line of a build's log, exactly as written (no merging)."""
+    try:
+        text = (Path(build_dir) / "trace.jsonl").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    found = []
+    for raw in text.split("\n"):
+        if not raw.strip():
+            continue
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            found.append(value)
+    return found
+
+
+DEPARTURE_KINDS = ("incident", "deviation")
+_NO_APPROVAL = ("", "none", "nobody", "no one", "n/a")
+
+
+def departures(build_dir):
+    """Rule departures (incident and deviation lines) of a build, and how many have no approval."""
+    items = [line for line in raw_lines(build_dir) if line.get("kind") in DEPARTURE_KINDS]
+    unexplained = [line for line in items
+                   if str(line.get("approved_by") or "").strip().lower() in _NO_APPROVAL
+                   or not str(line.get("reason") or "").strip()
+                   or str(line.get("owner_told") or "").strip().lower() in ("", "no")]
+    return {"total": len(items), "unexplained": len(unexplained), "items": items,
+            "unexplained_items": unexplained}
+
+
+def departure_text(line):
+    return "Rule not kept: %s (expected %s, actual %s; decided by %s; approved by %s)" % (
+        line.get("rule"), line.get("expected"), line.get("actual"), line.get("decided_by"),
+        line.get("approved_by") or "nobody")
+
+
 def valid_line(obj):
     """True when a parsed log line passes the core type checks of SPEC 3.3."""
     return _check_line(obj)[0]
@@ -1051,6 +1097,8 @@ class Tx(object):
         self._files = []
         self._msg_redactions = 0
         self._phase_value = False
+        self._seal = ""
+        self._key = None
 
     def _open(self):
         path = str(self.build_dir / "trace.jsonl")
@@ -1066,6 +1114,8 @@ class Tx(object):
         for match in re.finditer(r'"span_id"\s*:\s*"s(\d+)"', self.text):
             highest = max(highest, int(match.group(1)))
         self._next = highest + 1
+        self._seal = _last_seal(self.text)
+        self._key = _record_key(self.build_dir)
 
     def _close(self):
         if self.fd is not None:
@@ -1158,6 +1208,16 @@ class Tx(object):
         for line in self._lines:
             clean, count = _redact_obj(line)
             redactions += count
+            if self._key:
+                try:
+                    marker = _sealed_marker(self.build_dir)
+                    if not marker.exists():
+                        marker.write_text("sealed\n")
+                except OSError:
+                    pass
+                clean.pop("seal", None)
+                self._seal = _seal_of(self._key, self._seal, clean)
+                clean["seal"] = self._seal
             parts.append(json.dumps(clean, ensure_ascii=True) + "\n")
         if self._files:
             folder = self.build_dir / "messages"
@@ -1173,6 +1233,197 @@ class Tx(object):
         if redactions:
             sys.stderr.write("factory: redacted %d secret-looking value%s\n"
                              % (redactions, "" if redactions == 1 else "s"))
+
+
+# ---------------------------------------------------------------------------
+# record integrity (G4.15): every line carries a seal chained to the line before
+# ---------------------------------------------------------------------------
+
+def _record_key(build_dir):
+    """The secret that seals record lines. Made once per build, kept in its folder. None if it cannot be kept."""
+    path = Path(build_dir) / "record.key"
+    try:
+        return path.read_bytes()
+    except OSError:
+        pass
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, os.urandom(32).hex().encode("ascii"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _seal_of(key, previous, line):
+    body = json.dumps(line, sort_keys=True, ensure_ascii=True)
+    return hmac.new(key, (previous + "\n" + body).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _last_seal(text):
+    for raw in reversed(text.splitlines()):
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and isinstance(value.get("seal"), str):
+            return value["seal"]
+    return ""
+
+
+def _sealed_marker(build_dir):
+    return Path(build_dir) / "record.sealed"
+
+
+def _walk_record(build_dir):
+    """List of (number, line, seal_holds, finding). None when it cannot be judged."""
+    try:
+        raw = (Path(build_dir) / "trace.jsonl").read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return None
+    key = _record_key(build_dir)
+    if not key:
+        return None
+    marked = _sealed_marker(build_dir).exists()
+    any_sealed = False
+    previous = ""
+    out = []
+    for number, text in enumerate(raw.splitlines(), 1):
+        if not text.strip():
+            continue
+        try:
+            line = json.loads(text)
+        except ValueError:
+            continue
+        if not isinstance(line, dict):
+            continue
+        seal = line.pop("seal", None)
+        if not isinstance(seal, str):
+            # before sealing began old lines have no seal; once it began, none may be missing
+            legacy = not marked and not any_sealed
+            out.append((number, line, False, None if legacy else
+                        "Record integrity: line %d has no seal, so it was typed by hand "
+                        "or added outside the factory" % number))
+            continue
+        any_sealed = True
+        ok = hmac.compare_digest(seal, _seal_of(key, previous, line))
+        out.append((number, line, ok, None if ok else
+                    "Record integrity: line %d was changed, or a line before it was "
+                    "removed or typed by hand" % number))
+        previous = seal
+    return out
+
+
+def record_findings(build_dir):
+    """Plain-words findings about record lines that were changed, removed or typed by hand."""
+    walked = _walk_record(build_dir)
+    if not walked:
+        return []
+    return [why for _n, _l, _ok, why in walked if why]
+
+
+def _trusted_lines(build_dir):
+    """Only lines whose seal holds; all lines when sealing is not possible here."""
+    walked = _walk_record(build_dir)
+    if walked is None:
+        return _trace_lines(build_dir)
+    return [line for _n, line, ok, _why in walked if ok]
+
+
+def _trace_lines(build_dir):
+    try:
+        raw = (Path(build_dir) / "trace.jsonl").read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return []
+    found = []
+    for text in raw.splitlines():
+        try:
+            line = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(line, dict):
+            found.append(line)
+    return found
+
+
+def candidate_identity(project_dir):
+    """The real identity of the work in a project folder, derived from git, never from a label.
+
+    Returns None when the folder is not its own git repository (labels are all there is then).
+    Otherwise {"commit": HEAD, "dirty": bool}; unreadable git state counts as dirty.
+    """
+    def run(*args):
+        return subprocess.run(["git", "-C", str(project_dir)] + list(args), capture_output=True,
+                              text=True, timeout=20)
+    try:
+        top = run("rev-parse", "--show-toplevel")
+        if top.returncode != 0 or os.path.realpath(top.stdout.strip()) != os.path.realpath(str(project_dir)):
+            return None
+        head = run("rev-parse", "HEAD")
+        status = run("status", "--porcelain", "--untracked-files=normal")
+    except (OSError, subprocess.SubprocessError):
+        return {"commit": None, "dirty": True}
+    if head.returncode != 0 or status.returncode != 0 or not head.stdout.strip():
+        return {"commit": None, "dirty": True}
+    return {"commit": head.stdout.strip(), "dirty": bool(status.stdout.strip())}
+
+
+def latest_tests_work_id(build_dir, commit_only=False):
+    for line in reversed(_trusted_lines(build_dir)):
+        if line.get("kind") == "tests_run":
+            value = line.get("commit") if commit_only else (line.get("work_id") or line.get("commit"))
+            if isinstance(value, str) and value:
+                return value
+    return None
+
+
+def release_blocker(build_dir, work_id, commit_only=False):
+    """None when the tests passed for this exact work and the owner said yes after, else why not.
+
+    The yes must close a question that was opened as a release question (purpose "release")
+    for this exact work, and it must be closed after the latest tests run.
+    """
+    green = False
+    approved = False
+    spans = {}
+    for index, line in enumerate(_trusted_lines(build_dir)):
+        if line.get("kind") == "tests_run":
+            ids = (line.get("commit"),) if commit_only else (line.get("work_id"), line.get("commit"))
+            if work_id in ids:
+                green = line.get("exit_code") == 0
+            else:
+                green = False  # newer tests for other work: this work is no longer the tested one
+            approved = False
+            continue
+        sid = line.get("span_id")
+        if not sid:
+            continue
+        if line.get("kind") == "wait":
+            if sid in spans:
+                continue  # the opening line fixes the purpose and the work; nothing later changes it
+            spans[sid] = {"purpose": line.get("purpose"), "work": line.get("release_work_id"),
+                          "human": line.get("waiting_on") == "human", "open": line.get("status") == "running"}
+            continue
+        opened = spans.get(sid)
+        if (opened is None or line.get("kind") is not None or line.get("status") != "done"
+                or not opened["open"]):
+            continue
+        opened["open"] = False
+        answer = str(line.get("answer") or "").strip().lower()
+        if (green and opened["human"] and opened["purpose"] == "release" and opened["work"] == work_id
+                and re.match(r"yes\b", answer)):
+            approved = True
+    if not green:
+        return "the tests have not passed for work %s" % work_id
+    if not approved:
+        return "the owner has not said yes to releasing work %s since its tests passed" % work_id
+    return None
 
 
 @contextlib.contextmanager
@@ -1205,6 +1456,7 @@ PROJECT_ONLY_KEYS = ("project", "constitution", "plan_dir", "tier_default", "tes
 KNOWN_KEYS = PROJECT_ONLY_KEYS + ("roles", "vendors", "runners", "public_roots", "notify", "timers",
                                   "private_safe_prefixes", "probe_model", "private_patterns_file",
                                   "preflight", "plain_words_ok")
+KNOWN_KEYS += ("limits",)
 
 DEFAULT_TIMERS = {
     "wake_s": 480, "quiet_s": 600, "stale_s": 1800, "node_timebox_s": 2400,
@@ -1290,6 +1542,15 @@ def _is_positive_number(value):
 def _check_runner_name(bad, value, key):
     if not isinstance(value, str) or value not in RUNNERS:
         bad('"%s" is %s; a runner must be one of %s' % (key, json.dumps(value), ", ".join(RUNNERS)))
+
+
+def _check_runner_name_in(defined):
+    """A runner-name checker that also accepts runner names the settings define."""
+    def check(bad, value, key):
+        if isinstance(value, str) and value in defined:
+            return
+        _check_runner_name(bad, value, key)
+    return check
 
 
 EVAL_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
@@ -1407,6 +1668,10 @@ def _check_layer(raw, label, is_project, base_dir, effective_notify):
         for key in _machine_only_keys(raw):
             bad('"%s" belongs in the machine settings file, not in the project' % key)
 
+    defined_runners = tuple(
+        name for name, entry in (raw.get("runners") if isinstance(raw.get("runners"), dict) else {}).items()
+        if isinstance(entry, dict) and entry.get("cmd"))
+    _check_runner_name = _check_runner_name_in(defined_runners)
     roles = raw.get("roles")
     if roles is not None:
         if not isinstance(roles, dict):
@@ -1580,6 +1845,15 @@ def validate_project_settings(raw, base_dir, label="factory.json"):
     _check_layer(raw, label, True, base_dir, notify)
 
 
+def _no_repeated_keys(pairs):
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError('the key "%s" appears more than once (repeated key)' % key)
+        seen[key] = value
+    return dict(seen)
+
+
 def load_config_full(cwd=None):
     """(effective settings, settings_from, warnings) for the project in `cwd`.
 
@@ -1596,6 +1870,7 @@ def load_config_full(cwd=None):
     if machine_path.is_file():
         try:
             machine = json.loads(machine_path.read_text(encoding="utf-8"))
+            json.loads(machine_path.read_text(encoding="utf-8"), object_pairs_hook=_no_repeated_keys)
         except ValueError as exc:
             raise ConfigError('factory: %s is not valid JSON (%s)' % (machine_path, exc))
         except OSError as exc:
@@ -1611,6 +1886,7 @@ def load_config_full(cwd=None):
     if project_path.is_file():
         try:
             project = json.loads(project_path.read_text(encoding="utf-8"))
+            json.loads(project_path.read_text(encoding="utf-8"), object_pairs_hook=_no_repeated_keys)
         except ValueError as exc:
             raise ConfigError('factory: factory.json is not valid JSON (%s). The file must be an object '
                               'with a "project" name.' % exc)
@@ -2940,6 +3216,11 @@ def _finish_marker(spans):
     return {"end": end_text, "end_e": end_e, "leftovers": leftovers}
 
 
+def _deviation_counts(build_dir):
+    found = departures(build_dir) if build_dir else {"total": 0, "unexplained": 0}
+    return {"total": found["total"], "unexplained": found["unexplained"]}
+
+
 def board(build_dir, now_value=None, cfg=None):
     """Everything the status command, the dashboard and the browser tests show (SPEC 5.1)."""
     build_dir = Path(build_dir)
@@ -3240,6 +3521,7 @@ def board(build_dir, now_value=None, cfg=None):
         "evals": eval_rows,
         "owner": owner,
         "plan": plan_out,
+        "deviations": _deviation_counts(build_dir),
         "generated": now_text,
     }
 
@@ -3365,6 +3647,7 @@ def notify(cfg, gate, question, recommend, test=False):
     question = str(question)
     recommend = str(recommend)
     if test:
+        channels = [c for c in channels if c != "desktop"]  # a popup always means a decision
         question = "This is a test of the notification path. No action is needed."
         recommend = "None."
     results = {}

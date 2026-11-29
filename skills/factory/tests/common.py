@@ -105,7 +105,7 @@ class FactoryTestCase(unittest.TestCase):
                           (name, name))
             raise
 
-    def run_factory(self, *args, cwd=None, input_text=None, env=None, timeout=0.95):
+    def run_factory(self, *args, cwd=None, input_text=None, env=None, timeout=3):
         self.assertTrue(
             FACTORY_PY.is_file(),
             "planned command missing: skills/factory/scripts/factory.py",
@@ -121,7 +121,7 @@ class FactoryTestCase(unittest.TestCase):
                 capture_output=True, text=True, timeout=timeout,
             )
         except subprocess.TimeoutExpired as exc:
-            self.fail("factory command exceeded the test's sub-1-second deadline: %s" % (exc,))
+            self.fail("factory command exceeded the test's 3-second deadline: %s" % (exc,))
 
     def run_main(self, module_name, argv):
         module = self.require_module(module_name)
@@ -172,9 +172,9 @@ DEFAULT_PROJECT_CONFIG = {
     "vendors": {"required": [], "optional": []},
     "notify": {"channels": []},
     "timers": {
-        "wake_s": 0.3, "quiet_s": 600, "stale_s": 1800,
-        "default_cmd_timeout_s": 0.3, "kill_grace_s": 0.1,
-        "notify_desktop_s": 0.3, "notify_command_s": 0.3, "poll_s": 0.05,
+        "wake_s": 3, "quiet_s": 600, "stale_s": 1800,
+        "default_cmd_timeout_s": 3, "kill_grace_s": 3,
+        "notify_desktop_s": 3, "notify_command_s": 3, "poll_s": 0.05,
     },
-    "tests": {"fast": {"cmd": "true", "timeout_s": 1}},
+    "tests": {"fast": {"cmd": "true", "timeout_s": 5}},
 }

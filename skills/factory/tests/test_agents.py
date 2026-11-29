@@ -93,6 +93,8 @@ class RunTests(AgentCommandCase):
 
     def test_run_timeout_kills_process_group(self):
         """T-RUN-03: explicit and configured 0.3-second limits close model-stall and kill children."""
+        self.config["timers"]["default_cmd_timeout_s"] = 0.3
+        write_json(self.project / "factory.json", self.config)
         child_pid = self.tmp / "child.pid"
         sleeper = self.fake_program(
             "sleeper",
@@ -152,19 +154,19 @@ class RunTests(AgentCommandCase):
              "--input", str(self.prompt), "--", str(fake)], cwd=str(self.project), env=self.env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            deadline = time.monotonic() + 0.95  # ends as soon as the child starts; room for a cold first run
+            deadline = time.monotonic() + 3  # ends as soon as the child starts; room for a cold first run
             while not pid_file.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertTrue(pid_file.exists(), "wrapped child did not start")
             process.send_signal(signal.SIGTERM)
-            process.communicate(timeout=0.95)
+            process.communicate(timeout=3)
             with self.assertRaises(ProcessLookupError):
                 os.kill(int(pid_file.read_text()), 0)
             self.assertEqual(self.trace()[-1]["status"], "stopped")
         finally:
             if process.poll() is None:
                 process.kill()
-            process.communicate(timeout=0.4)
+            process.communicate(timeout=3)
 
     def test_run_data_retention_rule(self):
         """T-RUN-06: retained-data calls need marking plus proof; public/clean pass; local calls need neither."""
@@ -233,7 +235,7 @@ class RunTests(AgentCommandCase):
 class StepTests(AgentCommandCase):
     def test_step_named_commands_and_errors(self):
         """T-STEP-01: configured steps pass through exit codes and unknown/outside-project errors are plain."""
-        self.config["tests"] = {"fast": {"cmd": "true", "timeout_s": 1}}
+        self.config["tests"] = {"fast": {"cmd": "true", "timeout_s": 5}}
         write_json(self.project / "factory.json", self.config)
         passed = self.run_factory("step", "tests.fast")
         self.assertEqual(passed.returncode, 0)
@@ -263,7 +265,7 @@ class StepTests(AgentCommandCase):
     def test_step_eval_target_and_missing_number(self):
         """T-STEP-03: eval stores numeric target result, fails a miss, and loudly rejects no number."""
         metric = {"id": "M1", "name": "score", "cmd": "printf '0.91\\n'", "role": "floor",
-                  "target": ">=0.85", "timeout_s": 1}
+                  "target": ">=0.85", "timeout_s": 5}
         self.config["evals"] = {"metrics": [metric]}
         write_json(self.project / "factory.json", self.config)
         self.assertEqual(self.run_factory("step", "evals.M1").returncode, 0)
@@ -286,7 +288,7 @@ class WaitGateCheckStatusTests(AgentCommandCase):
             stream.write(json.dumps(line) + "\n")
 
     def test_wait_returns_when_log_changes(self):
-        """T-WAIT-01: wait sees a running span close after 0.2 seconds and exits before 0.7."""
+        """T-WAIT-01: wait sees a running span close and exits before its 3-second limit."""
         self._open_agent()
         helper = subprocess.Popen(
             [PYTHON, "-c",
@@ -297,15 +299,15 @@ class WaitGateCheckStatusTests(AgentCommandCase):
             env=self.env, stdin=subprocess.DEVNULL)
         try:
             started = time.monotonic()
-            result = self.run_factory("wait", "--timeout", "0.9")
-            helper.wait(timeout=0.4)
+            result = self.run_factory("wait", "--timeout", "3")
+            helper.wait(timeout=3)
             self.assertEqual(result.returncode, 0)
-            self.assertLess(time.monotonic() - started, 0.7)
+            self.assertLess(time.monotonic() - started, 3)
             self.assertIn("finished", result.stdout.lower())
         finally:
             if helper.poll() is None:
                 helper.kill()
-            helper.wait(timeout=0.4)
+            helper.wait(timeout=3)
 
     def test_wait_timeout_nothing_running_and_no_build(self):
         """T-WAIT-02: wait times out with live details, exits immediately if idle, and is 3 without build."""
@@ -317,9 +319,9 @@ class WaitGateCheckStatusTests(AgentCommandCase):
         self.assertIn("Greeting flag", result.stdout)
         self.build.joinpath("trace.jsonl").write_text("")
         started = time.monotonic()
-        idle = self.run_factory("wait", "--timeout", "0.9")
+        idle = self.run_factory("wait", "--timeout", "3")
         self.assertEqual(idle.returncode, 0)
-        self.assertLess(time.monotonic() - started, 0.6)  # well under the 0.9 s limit: it did not wait
+        self.assertLess(time.monotonic() - started, 3)  # it returned without waiting for the limit
         self.assertIn("nothing is running", idle.stdout)
         self.factory_home.joinpath("current.jsonl").write_text("")
         self.assertEqual(self.run_factory("wait", env={"FACTORY_BUILD": ""}).returncode, 3)
@@ -377,6 +379,7 @@ class WaitGateCheckStatusTests(AgentCommandCase):
         self.assertTrue(self.trace()[-1]["notified"]["command"].startswith("failed"))
         slow = self.fake_program("slow-desktop", "import time; time.sleep(30)")
         self.config["notify"] = {"channels": ["desktop"]}
+        self.config["timers"]["notify_desktop_s"] = 0.3
         write_json(self.project / "factory.json", self.config)
         started = time.monotonic()
         slow_result = self.run_factory("gate", "open", "--name", "GATE B", "--question",

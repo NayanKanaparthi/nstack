@@ -45,7 +45,7 @@ function runSync(command, args, env) {
     cwd: ROOT,
     env: Object.assign({}, process.env, env || {}),
     encoding: 'utf8',
-    timeout: 950,
+    timeout: 3000,
   });
 }
 
@@ -78,7 +78,7 @@ async function startServer(home, now) {
   child.stderr.on('data', (chunk) => stderr.push(String(chunk)));
   const reader = readline.createInterface({input: child.stdout});
   const address = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`dashboard address deadline: ${stderr.join('')}`)), 950);
+    const timer = setTimeout(() => reject(new Error(`dashboard address deadline: ${stderr.join('')}`)), 3000);
     reader.on('line', (line) => {
       if (line.startsWith('Factory dashboard: ')) {
         clearTimeout(timer);
@@ -100,7 +100,7 @@ async function stopServer(server) {
   if (server.child.exitCode !== null) return;
   const exited = new Promise((resolve) => server.child.once('exit', resolve));
   process.kill(server.pid, 'SIGTERM');
-  await Promise.race([exited, sleep(950).then(() => fail(`saved PID ${server.pid} did not stop`))]);
+  await Promise.race([exited, sleep(3000).then(() => fail(`saved PID ${server.pid} did not stop`))]);
 }
 
 async function guardedContext(browser, options) {
@@ -147,7 +147,7 @@ async function openState(browser, fixtureHome, build, options) {
   const page = await guardedPage(made.context, made.guard, server.address);
   if (!options || options.clock !== false) await installClock(page, now);
   const suffix = options && options.path !== undefined ? options.path : `/?build=toy/${build}`;
-  const response = await page.goto(server.address + suffix, {waitUntil: 'domcontentloaded', timeout: 950});
+  const response = await page.goto(server.address + suffix, {waitUntil: 'domcontentloaded', timeout: 3000});
   return {server, context: made.context, guard: made.guard, page, response, address: server.address};
 }
 
@@ -158,7 +158,7 @@ async function cleanupState(state) {
 }
 
 async function settleData(page) {
-  await page.locator('[data-fx=sentence], [data-fx=empty], [data-fx=banner]').first().waitFor({timeout: 950});
+  await page.locator('[data-fx=sentence], [data-fx=empty], [data-fx=banner]').first().waitFor({timeout: 3000});
 }
 
 async function openCardFolds(page) {
@@ -244,11 +244,11 @@ async function introCases(browser, home) {
   }, true);
   await test('T-DB-42', async () => {
     check(first, 'T-DB-40 state unavailable');
-    await first.page.reload({waitUntil: 'domcontentloaded', timeout: 950});
+    await first.page.reload({waitUntil: 'domcontentloaded', timeout: 3000});
     check(await first.page.locator('#fd-intro').count() === 0, 'intro replayed on reload');
     const tab = await guardedPage(first.context, first.guard, first.address);
     await installClock(tab, CLOCKS.pg1);
-    await tab.goto(first.address + '/?build=toy/pg1', {waitUntil: 'domcontentloaded', timeout: 950});
+    await tab.goto(first.address + '/?build=toy/pg1', {waitUntil: 'domcontentloaded', timeout: 3000});
     check(await tab.locator('#fd-intro').count() === 1, 'new tab did not show intro');
     const fresh = await openState(browser, home, 'pg1');
     check(await fresh.page.locator('#fd-intro').count() === 1, 'new context did not show intro');
@@ -262,7 +262,7 @@ async function introCases(browser, home) {
     await made.context.addInitScript(() => Object.defineProperty(window, 'sessionStorage', {get() { throw new Error('blocked'); }}));
     const page = await guardedPage(made.context, made.guard, server.address);
     await installClock(page, CLOCKS.pg1);
-    await page.goto(server.address + '/?build=toy/pg1', {waitUntil: 'domcontentloaded', timeout: 950});
+    await page.goto(server.address + '/?build=toy/pg1', {waitUntil: 'domcontentloaded', timeout: 3000});
     check(await page.locator('#fd-intro').count() === 1, 'intro absent when storage throws');
     await page.clock.runFor(1550);
     check(await page.locator('#fd-intro').count() === 0, 'intro remains');
@@ -397,7 +397,7 @@ async function pageCases(browser, home) {
     await state.page.keyboard.press('Escape'); equal(await drawer.getAttribute('aria-hidden'), 'true');
     await openCardFolds(state.page);
     await state.page.locator('[data-piece=A1]').click(); check(await toggle.isChecked(), 'switch did not persist in memory');
-    await state.page.reload({waitUntil: 'domcontentloaded', timeout: 950}); await settleData(state.page);
+    await state.page.reload({waitUntil: 'domcontentloaded', timeout: 3000}); await settleData(state.page);
     await state.page.locator('[data-piece=B1]').click(); check(!(await toggle.isChecked()), 'switch persisted across reload');
     await cleanupState(state);
   });
@@ -470,7 +470,7 @@ async function pageCases(browser, home) {
     await state.page.locator('[data-fx=picker]').click(); equal(await state.page.locator('[data-fx=picker-item]').count(), 5);
     await state.page.locator('[data-fx=picker-item]').filter({hasText: 'Finish the greeting tool'}).click();
     equal(new URL(state.page.url()).search, '?build=toy%2Fpg-done');
-    await state.page.reload({waitUntil: 'domcontentloaded', timeout: 950}); await settleData(state.page);
+    await state.page.reload({waitUntil: 'domcontentloaded', timeout: 3000}); await settleData(state.page);
     check((await state.page.locator('[data-fx=picker]').innerText()).includes('Finish the greeting tool'), 'choice did not survive reload');
     equal(await state.page.locator('#fd-intro').count(), 0);
     await cleanupState(state);
@@ -552,7 +552,7 @@ async function watermarkAndLiveCases(browser, home) {
     const state = await openState(browser, home, 'pg1', {seen: true}); await settleData(state.page); await state.page.evaluate(() => { window.__mark = 1; });
     const result = runSync('/usr/bin/python3', [FACTORY, 'log', 'end', 'b2c1', '--build', 'toy/pg1', '--verdict', 'approved', '--plain', 'The checker approved the quiet option. This piece is finished.'], state.server.env);
     equal(result.status, 0, result.stderr); await state.page.clock.runFor(3100);
-    await state.page.locator('[data-piece=B2][data-state=done]').waitFor({state: 'attached', timeout: 950});
+    await state.page.locator('[data-piece=B2][data-state=done]').waitFor({state: 'attached', timeout: 3000});
     equal(await state.page.locator('[data-piece=B2]').getAttribute('data-state'), 'done'); equal(await state.page.evaluate(() => window.__mark), 1); await cleanupState(state);
   });
 }

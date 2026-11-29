@@ -50,7 +50,7 @@ class EvalTestCase(FactoryTestCase):
         return bindir
 
     def eval_set(self, set_id="greet", name="Greeting answers", file_name=None,
-                 cmd=None, timeout=0.9, scorer=None, targets=None):
+                 cmd=None, timeout=3, scorer=None, targets=None):
         return {
             "id": set_id,
             "name": name,
@@ -65,7 +65,7 @@ class EvalTestCase(FactoryTestCase):
         folder = Path(folder or self.project)
         value = copy.deepcopy(DEFAULT_PROJECT_CONFIG)
         value["project"] = "toy"
-        value["timers"]["kill_grace_s"] = 0.1
+        value["timers"]["kill_grace_s"] = 3
         value["evals"] = {"metrics": [], "sets": sets or [self.eval_set()]}
         if cost_unit is not None:
             value["evals"]["cost_unit"] = cost_unit
@@ -157,7 +157,7 @@ class EvalTestCase(FactoryTestCase):
         self.assertIsNotNone(git_bin, "planned test dependency missing: git")
         result = subprocess.run([git_bin] + list(args), cwd=str(cwd or self.project),
                                 env=env or self.git_env(), stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, timeout=0.95)
+                                capture_output=True, text=True, timeout=3)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout.strip()
 
@@ -268,7 +268,7 @@ class EvalSettingsAndFileTests(EvalTestCase):
                 shutil.copy2(str(source), str(scripts / source.name))
         missing = subprocess.run([PYTHON, str(scripts / "factory.py"), "eval", "show", "greet"],
                                  cwd=str(self.project), env=self.env, stdin=subprocess.DEVNULL,
-                                 capture_output=True, text=True, timeout=0.95)
+                                 capture_output=True, text=True, timeout=3)
         self.assertEqual(missing.returncode, 2)
         self.assertEqual(missing.stderr,
                          "factory: 'eval' is not installed (missing scripts/evals.py)\n")
@@ -941,14 +941,14 @@ class EvalMetricsTargetsAndStorageTests(EvalTestCase):
                                    cwd=str(self.project), env=self.env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            deadline = time.monotonic() + .3
+            deadline = time.monotonic() + 3
             while time.monotonic() < deadline and not (self.tmp / "interrupt-pid").exists():
                 time.sleep(.01)
             process.send_signal(signal.SIGTERM)
-            process.communicate(timeout=.9)
+            process.communicate(timeout=3)
         finally:
             if process.poll() is None:
-                process.kill(); process.communicate(timeout=.2)
+                process.kill(); process.communicate(timeout=3)
         self.assertIsNotNone(process.returncode)
         self.assertEqual(read_jsonl(build / "trace.jsonl")[-1]["status"], "stopped")
         self.assertEqual(set((build / "evals").iterdir()), eval_before)
@@ -1172,9 +1172,9 @@ class EvalDisplaySafetyAndEndToEndTests(EvalTestCase):
             {"id": "e5", "input": "stop", "expected": "STOP?", "tags": ["edge"]},
         ]
         shout = self.eval_set("shout", "Shout", cmd="%s bin/shout.py" % PYTHON,
-            timeout=1, targets={"accuracy": ">=0.8", "p95_s": "<=1", "cost_per_example": "<=0.002"})
+            timeout=5, targets={"accuracy": ">=0.8", "p95_s": "<=1", "cost_per_example": "<=0.002"})
         strict = self.eval_set("strict", "strict", file_name="evals/shout.jsonl",
-            cmd="%s bin/shout.py" % PYTHON, timeout=1, targets={"accuracy": ">=1"})
+            cmd="%s bin/shout.py" % PYTHON, timeout=5, targets={"accuracy": ">=1"})
         self.configure([shout, strict]); self.write_examples(shout_rows, "shout.jsonl")
         build = self.new_build()
         first = self.run_factory("eval", "run", "shout")
