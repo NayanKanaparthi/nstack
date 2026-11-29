@@ -374,6 +374,7 @@ class _Driver(object):
                        if not (r.get("kind") == "verdict" and r.get("verdict") == "approved")]
         for record in records:
             self.ingest(record, done=done)
+        self.summaries()
         verdict_here = [r for r in records if r.get("kind") == "verdict"]
         number = self.top_round(piece)
         if failed_launch:  # a launch that never ran is not a round: no verdict, the stop is on record
@@ -546,7 +547,17 @@ class _Driver(object):
                 parts.append("%s waits on %s" % (pid, ", ".join(waits) or "an owner decision"))
         return "waiting for the owner: " + "; ".join(parts)
 
+    def summaries(self, final=False):
+        """Plain summaries for the tries so far (the hook runs them in the background)."""
+        writer = getattr(self.hooks, "write_summaries", None)
+        if callable(writer):
+            try:
+                writer(final=final)
+            except Exception:  # summaries are for reading; they never stop a build
+                pass
+
     def result(self, code, message):
+        self.summaries(final=True)
         return {"exit_code": code, "message": message.replace("\n", " ").strip(), "records": self.lines,
                 "piece_states": {p["id"]: self.state_of(p["id"]) for p in self.pieces}}
 

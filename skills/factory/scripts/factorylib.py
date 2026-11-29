@@ -3216,6 +3216,46 @@ def _finish_marker(spans):
     return {"end": end_text, "end_e": end_e, "leftovers": leftovers}
 
 
+SETTLING_DEVIATIONS = ("reopened", "more_rounds", "rule_changed")
+
+
+def settled_waits(build_dir, spans):
+    """Span ids of open questions about one piece that later events already settled.
+
+    A stop question asks the owner what to do with a stopped piece. Once that piece was opened
+    again, given more rounds, had a rule changed, or was approved after the question was asked,
+    the question is answered even if no line closed it. Questions without a piece never settle here.
+    """
+    later = {}
+    try:
+        with open(str(Path(build_dir) / "trace.jsonl"), encoding="utf-8", errors="replace") as stream:
+            for raw in stream:
+                try:
+                    line = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(line, dict) or not isinstance(line.get("node"), str):
+                    continue
+                kind = line.get("kind")
+                if not ((kind == "verdict" and line.get("verdict") == "approved")
+                        or (kind == "deviation" and line.get("failure_class") in SETTLING_DEVIATIONS)):
+                    continue
+                when = to_epoch(line.get("ts"))
+                if when is not None and when > later.get(line["node"], float("-inf")):
+                    later[line["node"]] = when
+    except OSError:
+        return set()
+    out = set()
+    for span in spans:
+        if span.get("kind") != "wait" or span.get("status") != "running":
+            continue
+        node = span.get("node")
+        since = to_epoch(span.get("start") or span.get("event"))
+        if isinstance(node, str) and node in later and since is not None and since < later[node]:
+            out.add(span.get("span_id"))
+    return out
+
+
 def _deviation_counts(build_dir):
     found = departures(build_dir) if build_dir else {"total": 0, "unexplained": 0}
     return {"total": found["total"], "unexplained": found["unexplained"]}
@@ -3240,6 +3280,7 @@ def board(build_dir, now_value=None, cfg=None):
     states = {}
     for span in spans:
         states[span["span_id"]] = _state_of(span, stale)
+    settled = settled_waits(build_dir, spans)
 
     # project and id
     project = meta.get("project") if isinstance(meta.get("project"), str) and meta.get("project") else None
@@ -3322,6 +3363,8 @@ def board(build_dir, now_value=None, cfg=None):
     for span in spans:
         if span.get("kind") != "wait" or span.get("status") != "running" or span.get("waiting_on") != "human":
             continue
+        if span.get("span_id") in settled:
+            continue
         since = span.get("start") or span.get("event")
         since_e = to_epoch(since)
         if since_e is not None and now_e - since_e > HUMAN_WAIT_LIMIT_S:
@@ -3383,7 +3426,7 @@ def board(build_dir, now_value=None, cfg=None):
             state = "failed"
         plabel, pid = _piece(node, labels)
         waits_here = [s for s in spans if s.get("kind") == "wait" and s.get("status") == "running"
-                      and s.get("node") == node and s.get("waiting_on")]
+                      and s.get("node") == node and s.get("waiting_on") and s.get("span_id") not in settled]
         entry = {
             "piece": node, "piece_label": plabel, "state": state,
             "state_label": STATE_LABELS[state], "loops": int(max(iterations)) if iterations else None,

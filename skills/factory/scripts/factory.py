@@ -68,6 +68,37 @@ SEAMS = {
     "roles": "roles", "lock": "lock", "conform": "conform", "notice": "notices",
     "rules": "rules", "guard": "guard", "bootstrap": "bootstrap",
 }
+# Help for the engine commands, printed by factory itself: asking for help never runs a command.
+SEAM_HELP = {
+    "graph": ("factory graph check",
+              "Read the plan (GOALS.md and GRAPH.yaml) and report every problem in plain words."),
+    "next": ("factory next [--json] [--build project/id]",
+             "List which pieces are ready to start, running, or waiting. Needs a build (factory new)."),
+    "loop": ("factory loop [--json] [--build project/id]",
+             "Show each piece's tries: what was built, which goals passed or failed, what was sent back."),
+    "reopen": ("factory reopen <piece> --reason \"why\" [--build project/id]",
+               "Give a stopped or finished piece another go. Then run factory drive again."),
+    "start": ("factory start [--build project/id]",
+              "Run the driver in the background. It starts ready pieces, three at most, until all are done "
+              "or something needs you."),
+    "drive": ("factory drive [--build project/id]",
+              "Run the driver here until every piece is done (exit 0), something needs you (exit 3), "
+              "or you stop it (exit 4)."),
+    "stop": ("factory stop --driver [--build project/id]",
+             "Stop the running driver on purpose. Pieces in progress stop too."),
+    "tests": ("factory tests [--times N] [--build project/id]",
+              "Run the project's fast tests and record the result."),
+    "conform": ("factory conform [--json] [--build project/id]",
+                "Compare the plan with what really happened: what was skipped, what was added, "
+                "and every departure from the rules."),
+    "lock": ("factory lock [--build project/id]",
+             "List the locked test files and whether each one is still unchanged."),
+    "roles": ("factory roles check",
+              "Check which model each role uses and that the settings are valid."),
+    "bootstrap": ("factory bootstrap run-check <piece> --round N | audit [--before <piece>] | tests-first",
+                  "Checks for pieces that were built by hand."),
+}
+
 MODULES = {
     "run": ("agents", "agents.py"), "step": ("agents", "agents.py"), "wait": ("agents", "agents.py"),
     "gate": ("agents", "agents.py"), "check": ("agents", "agents.py"),
@@ -941,12 +972,13 @@ def _parse_leftovers(values):
     return list(found.items())
 
 
-def _open_work(spans, board_data):
-    """What is still open, read from the log as written: (questions, calls, pieces)."""
+def _open_work(spans, board_data, settled=()):
+    """What is still open, read from the log as written: (questions, calls, pieces).
+    Questions in settled were answered by later events (see factorylib.settled_waits)."""
     names = {piece["id"]: piece["name"] for piece in board_data["plan"]["pieces"]}
     questions = [span.get("gate") or "Decision" for span in spans
                  if span.get("kind") == "wait" and span.get("status") == "running"
-                 and span.get("waiting_on") == "human"]
+                 and span.get("waiting_on") == "human" and span.get("span_id") not in settled]
     calls = []
     for span in spans:
         if span.get("kind") in ("agent_call", "command") and span.get("status") == "running":
@@ -980,7 +1012,7 @@ def cmd_finish(argv):
             return lib.EXIT.OK
         stamp = lib.now()
         board_data = lib.board(build.dir, stamp)
-        questions, calls, pieces = _open_work(spans, board_data)
+        questions, calls, pieces = _open_work(spans, board_data, lib.settled_waits(build.dir, spans))
         known = {item["id"]: "call" for item in calls}
         known.update({item["id"]: "piece" for item in pieces if item["id"] not in known})
         for ident, _reason in leftovers:
@@ -1097,6 +1129,11 @@ def _run(command, argv):
     if command in READS_CONFIG:
         lib.load_config_full(Path(os.getcwd()))
     if command in SEAMS:
+        head = argv[:argv.index("--")] if "--" in argv else argv
+        if any(part in ("-h", "--help") for part in head):
+            usage, text = SEAM_HELP.get(command, ("factory %s" % command, dict(COMMAND_HELP).get(command, "")))
+            print("usage: %s\n\n%s" % (usage, text))
+            return lib.EXIT.OK
         return _dispatch_seam(command, SEAMS[command], argv)
     if command == "run" and "--role" in (argv[:argv.index("--")] if "--" in argv else argv):
         return _dispatch_seam("run --role", "roles", list(argv))

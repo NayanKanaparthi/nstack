@@ -662,8 +662,8 @@ class DashboardFileTests(DashboardTestCase):
                      "http://", "https://", "nav a")
         for item in forbidden:
             self.assertNotIn(item, text)
-        required = ("'factory-intro'", "INTRO_OUT_MS = 1150", "INTRO_END_MS = 1500",
-                    "INTRO_MAX_MS = 2000", "INTRO_SKIP_MS = 150", "prefers-reduced-motion",
+        required = ("'factory-intro'", "INTRO_OUT_MS = 3000", "INTRO_END_MS = 3400",
+                    "INTRO_MAX_MS = 4000", "Play the intro again", "INTRO_SKIP_MS = 150", "prefers-reduced-motion",
                     "by Nayan Kanaparthi", "'/api/factory'", "history.replaceState", "document.title",
                     "Reply in your Claude Code session", "Built, waiting for a check")
         for item in required:

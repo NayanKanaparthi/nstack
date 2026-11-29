@@ -225,15 +225,15 @@ async function introCases(browser, home) {
     const expected = [0.08, 0.125, 0.17, 0.215, 0.26, 0.305, 0.35];
     styles.forEach((style, index) => check(Math.abs(parseFloat(style[1]) - expected[index]) <= 0.005, 'letter delay mismatch'));
     equal(await page.locator('[data-fx=intro-word]').evaluate((el) => getComputedStyle(el).fontWeight), '600');
-    await page.clock.runFor(1100);
-    check(await intro.count() === 1, 'intro ended before 1100ms');
+    await page.clock.runFor(2900);
+    check(await intro.count() === 1, 'intro ended before 2900ms');
     check(!(await intro.evaluate((el) => el.classList.contains('fd-out'))), 'intro faded early');
-    await page.clock.runFor(100);
-    check(await intro.evaluate((el) => el.classList.contains('fd-out')), 'fd-out missing at 1200ms');
+    await page.clock.runFor(150);
+    check(await intro.evaluate((el) => el.classList.contains('fd-out')), 'fd-out missing at 3050ms');
     check(!(await page.locator('#view-factory').evaluate((el) => el.classList.contains('fd-pre'))), 'page remained fd-pre');
-    await page.clock.runFor(300);
+    await page.clock.runFor(350);
     const introElapsed = await introEnded;
-    check(introElapsed <= 1500, `intro exceeded its 1.5 second budget: ${introElapsed}ms`);
+    check(introElapsed <= 3400, `intro exceeded its 3.4 second budget: ${introElapsed}ms`);
     check(await intro.count() === 0, 'intro end signal fired before removal');
     equal(await page.locator('[data-fx=sentence]').innerText(), 'Building: 1 of 4 pieces done, 1 being checked, 1 being built.');
   }, true);
@@ -256,6 +256,32 @@ async function introCases(browser, home) {
   });
   if (first) { await finishGuards(first); await cleanupState(first); }
 
+  await test('T-DB-74', async () => {
+    // The word "factory" at the top plays the intro again, even after it was seen in this tab.
+    const state = await openState(browser, home, 'pg1', {seen: true});
+    await settleData(state.page);
+    check(await state.page.locator('#fd-intro').count() === 0, 'intro played although seen');
+    const word = state.page.locator('[data-fx=replay]');
+    equal(await word.innerText(), 'factory');
+    equal(await word.getAttribute('title'), 'Play the intro again');
+    await word.evaluate((el) => el.click());
+    check(await state.page.locator('#fd-intro').count() === 1, 'replay did not show the intro');
+    equal(await state.page.locator('[data-fx=intro-by]').innerText(), 'by Nayan Kanaparthi');
+    await state.page.clock.runFor(2900);
+    check(await state.page.locator('#fd-intro').count() === 1, 'replayed intro ended before 2900ms');
+    await state.page.clock.runFor(600);
+    check(await state.page.locator('#fd-intro').count() === 0, 'replayed intro remains');
+    check(await state.page.locator('#view-factory').getAttribute('inert') === null, 'page remains inert after replay');
+    check(await word.evaluate((el) => document.activeElement === el), 'focus did not return to the word');
+    await word.evaluate((el) => el.click());
+    await state.page.clock.runFor(300);
+    await state.page.keyboard.press('Escape');
+    await state.page.clock.runFor(160);
+    check(await state.page.locator('#fd-intro').count() === 0, 'replayed intro did not skip');
+    equal(state.guard.page, []);
+    await cleanupState(state);
+  });
+
   await test('T-DB-41', async () => {
     const server = await startServer(home, CLOCKS.pg1);
     const made = await guardedContext(browser);
@@ -264,7 +290,7 @@ async function introCases(browser, home) {
     await installClock(page, CLOCKS.pg1);
     await page.goto(server.address + '/?build=toy/pg1', {waitUntil: 'domcontentloaded', timeout: 3000});
     check(await page.locator('#fd-intro').count() === 1, 'intro absent when storage throws');
-    await page.clock.runFor(1550);
+    await page.clock.runFor(3450);
     check(await page.locator('#fd-intro').count() === 0, 'intro remains');
     check(await page.locator('#view-factory').getAttribute('inert') === null, 'page remains inert');
     equal(made.guard.page, []);
@@ -318,7 +344,7 @@ async function introCases(browser, home) {
 
   await test('T-DB-48', async () => {
     const state = await openState(browser, home, 'pg1', {clock: false});
-    const marks = [150, 300, 450, 400, 500];
+    const marks = [300, 700, 1000, 900, 800];
     for (let index = 0; index < marks.length; index += 1) {
       await sleep(marks[index]);
       await state.page.screenshot({path: shot(`T-DB-48-intro-${index + 1}${index === 4 ? '-page' : ''}.png`)});

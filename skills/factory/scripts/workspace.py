@@ -205,6 +205,34 @@ class RealHooks(object):
         self.lock = threading.RLock()
         self.started_at = time.time()
 
+    # -- plain summaries -----------------------------------------------------
+
+    def write_summaries(self, final=False):
+        """Start `factory plain` for this build in the background, so every try gets a plain summary
+        on the board while the build runs. One at a time; never blocks or fails the build.
+        Does nothing without a summaries role in factory.json."""
+        roles = self.cfg.get("roles") if isinstance(self.cfg.get("roles"), dict) else {}
+        role = roles.get("summaries")
+        if not isinstance(role, dict) or not role.get("runner"):
+            return None
+        with self.lock:
+            proc = getattr(self, "_plain_proc", None)
+            if proc is not None and proc.poll() is None:
+                self._plain_again = True
+                return proc
+            self._plain_again = False
+            argv = [sys.executable, str(SCRIPT_DIR / "factory.py"), "plain", "--build", self.build_name,
+                    "--limit", "200" if final else "40"]
+            try:
+                folder = self.build_dir / "messages"
+                folder.mkdir(parents=True, exist_ok=True)
+                with open(str(folder / "plain-summaries.log"), "a") as log:
+                    self._plain_proc = subprocess.Popen(argv, cwd=self.repo, stdin=subprocess.DEVNULL,
+                                                        stdout=log, stderr=subprocess.STDOUT)
+            except (OSError, ValueError):
+                self._plain_proc = None
+            return self._plain_proc
+
     # -- records -----------------------------------------------------------
 
     def record(self, item):

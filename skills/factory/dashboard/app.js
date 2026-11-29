@@ -810,13 +810,15 @@
   }
 
   /* ---------- intro (dashboard only) ---------- */
-  var INTRO_OUT_MS = 1150, INTRO_END_MS = 1500, INTRO_MAX_MS = 2000, INTRO_SKIP_MS = 150;
-  var INTRO_SHEEN_MS = 500;
+  /* Long enough to read: the word and its line hold for about 3 seconds before the page fades in. */
+  var INTRO_OUT_MS = 3000, INTRO_END_MS = 3400, INTRO_MAX_MS = 4000, INTRO_SKIP_MS = 150;
+  var INTRO_SHEEN_MS = 1200;
   var INTRO_KEY = 'factory-intro';
 
-  /* Plays once per browser tab: the word, one line under it, then the page fades in.
+  /* Plays by itself once per browser tab: the word, one line under it, then the page fades in.
+     Selecting the word "factory" at the top of the page plays it again (replay is true).
      Decoration only: any failure removes the overlay and shows the page. */
-  function intro() {
+  function intro(replay) {
     var over = null, view = null, mark = null, timers = [], ended = false, skipped = false;
 
     function later(fn, ms) { timers.push(setTimeout(fn, ms)); }
@@ -844,6 +846,7 @@
       }
       reveal();
       lock(false);
+      if (replay && replay.focus) replay.focus();
     }
 
     function skip(ev) {
@@ -866,9 +869,10 @@
 
     try {
       if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      if (document.getElementById('fd-intro')) return;
       var seen = false;
       try { seen = window.sessionStorage.getItem(INTRO_KEY) === 'seen'; } catch (e) { seen = false; }
-      if (seen) return;
+      if (seen && !replay) return;
       try { window.sessionStorage.setItem(INTRO_KEY, 'seen'); } catch (e) { /* not remembered */ }
 
       view = document.getElementById(VIEW_ID);
@@ -904,6 +908,24 @@
       finish();
     }
   }
+  /* The word "factory" at the top becomes a button that plays the intro again. */
+  function replayButton() {
+    try {
+      if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      var old = document.querySelector('.fd-wordmark');
+      if (!old || !old.parentNode) return;
+      var btn = fx(h('button', 'fd-wordmark fd-replay', 'factory'), 'replay');
+      attr(btn, 'type', 'button');
+      attr(btn, 'title', 'Play the intro again');
+      attr(btn, 'aria-label', 'factory, play the intro again');
+      btn.addEventListener('click', function (ev) {
+        if (ev && ev.stopPropagation) ev.stopPropagation();
+        intro(btn);
+      });
+      old.parentNode.replaceChild(btn, old);
+    } catch (e) { /* the plain word stays */ }
+  }
+  replayButton();
   intro();
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
   else start();

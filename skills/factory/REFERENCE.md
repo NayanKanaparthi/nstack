@@ -50,7 +50,7 @@ These are not in this release. Do not rely on them.
 
 - **The command guard (not yet).** A guard that blocked risky commands by reading the command text was bypassed by shell syntax, so it was not shipped. A sandbox approach is planned instead. `factory.py guard` is not installed and agents are not stopped from running risky commands by code.
 - **Notices sent by command (not yet).** The kit does not send you a message when a piece finishes. `factory.py notice` is not installed.
-- **The page's loop view (not yet).** The dashboard does not show rounds, sent back text or what runs side by side. Use `factory.py loop` in the terminal.
+- **The page's full loop view (not yet).** The dashboard shows every try of every piece with a plain summary and what happened next, but not which goals passed in each round or the exact text sent back. Use `factory.py loop` in the terminal for that.
 - **Joining the guard into the engine (not yet).** The guard does not ride on the helpers the driver launches.
 - `factory.py rules` (the single list of rules) is also not installed yet. The rule list in these docs is kept by hand and checked by the doc tests.
 
@@ -195,7 +195,10 @@ Edit `vendors` and `roles` in `factory.json`, then run `factory preflight`. `ven
     "test-writer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS",
                     "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
     "final-reviewer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS",
-                       "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]}
+                       "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
+    "stuck-diagnosis": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS",
+                        "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
+    "summaries": {"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST", "fallback": []}
   }
 }
 ```
@@ -215,10 +218,14 @@ Edit `vendors` and `roles` in `factory.json`, then run `factory preflight`. `ven
                     "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
     "final-reviewer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS",
                        "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
+    "stuck-diagnosis": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS",
+                        "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
     "summaries": {"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST", "fallback": []}
   }
 }
 ```
+
+These blocks set only `vendors` and `roles`. The engine also needs every model you name in the `models` list (`name`, `runner`, `company`, `level`, `free`, `keeps_data`), and a runner that carries a free or data-keeping model needs a `text_only_cmd` you have verified (`"text_only_verified": true`). Copy the shape from `factory.example.json`, then run `factory roles check`. `stuck-diagnosis` is the outside second opinion after a piece fails twice; without it, a piece that fails twice stops and asks you.
 
 A warning that matters: with a single paid company, the outside check of private code can only come from a local model, because a free model's provider may keep what it is sent. The kit refuses to send private material to the free model, so for private work move the `ollama` entry to the first place in those three roles.
 
@@ -232,9 +239,9 @@ A warning that matters: with a single paid company, the outside check of private
 | Quick decisions | A free model from the `opencode models` list, non-private questions only | default | Your checking model | On trust |
 | Routine work: summaries, formatting | A free or local model | low | The kit's built-in plain wording (`factory plain --fallback-only`) | `factory plain` reads the `summaries` role from settings (enforced by code). Everything else: on trust |
 
-Today the kit checks your settings and tests that each model answers. It does not choose the model when an agent starts: the session that starts the agent types it. So the split above is on trust until the model picker ships.
+On the hand-run path (`factory run --actor ... --model ...`) the session that starts the agent types the model, so the split above is on trust there.
 
-The model picker has now shipped for the engine path. With `factory.py run --role <role>` and with `factory.py drive`, the kit reads the role from your settings, picks the most capable model on the `models` list that answers a short test, keeps outside checks with another company than the builder, and refuses a typed model. The older `factory run --actor ... --model ...` path still takes whatever model is typed when your settings have no `models` list. [on trust]
+On the engine path the model picker chooses. With `factory.py run --role <role>` and with `factory.py drive`, the kit reads the role from your settings, picks the most capable model on the `models` list that answers a short test, keeps outside checks with another company than the builder, and refuses a typed model. The older `factory run --actor ... --model ...` path still takes whatever model is typed when your settings have no `models` list. [on trust]
 
 ## How a run goes
 
@@ -350,6 +357,6 @@ These rules are marked `[enforced by code]` in the docs. Each test is in `tests_
 
 ## Tests
 
-Python tests. Run from the kit folder: `PYTHONPYCACHEPREFIX=/tmp/factory-test-cache python3 -m unittest discover -s tests -t .` (the setting keeps Python's compiled files in one temporary folder, so the many small test programs do not each recompile the kit; without it the run takes about twice as long and one timing test can fail; with it the run took about 50 seconds on one macOS machine). This one command runs the older Python tests only. The engine has its own suite: from the kit folder run `PYTHONPYCACHEPREFIX=/tmp/factory-test-cache FACTORY_OSASCRIPT_BIN=/usr/bin/true python3 -m unittest discover -s tests_v2 -t .` (190 tests, about a minute; the `FACTORY_OSASCRIPT_BIN` setting keeps the desktop notice from firing). Run both for a full check. The tests use synthetic fixtures and fake agent programs. They never call a real model and never use the internet; the dashboard tests start a small server on this computer only (`127.0.0.1`), so they need a machine that allows that.
+Python tests. Run from the kit folder: `PYTHONPYCACHEPREFIX=/tmp/factory-test-cache python3 -m unittest discover -s tests -t .` (the setting keeps Python's compiled files in one temporary folder, so the many small test programs do not each recompile the kit; without it the run takes about twice as long and one timing test can fail; with it the run took about 50 seconds on one macOS machine). This one command runs the older Python tests only. The engine has its own suite: from the kit folder run `PYTHONPYCACHEPREFIX=/tmp/factory-test-cache FACTORY_OSASCRIPT_BIN=/usr/bin/true python3 -m unittest discover -s tests_v2 -t .` (199 tests, about a minute; the `FACTORY_OSASCRIPT_BIN` setting keeps the desktop notice from firing). Run both for a full check. The tests use synthetic fixtures and fake agent programs. They never call a real model and never use the internet; the dashboard tests start a small server on this computer only (`127.0.0.1`), so they need a machine that allows that.
 
 Browser checks. The checks that open the dashboard in a real browser are a separate, optional runner that is not part of the command above. See `tests/browser/README.md` for how to run it.

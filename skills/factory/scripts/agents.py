@@ -21,6 +21,7 @@ import fcntl
 import io
 import json
 import os
+import shutil
 import re
 import signal
 import subprocess
@@ -1435,6 +1436,23 @@ def _reply_text(raw):
 
 def _summary_argv(cfg, role):
     runner, model = role.get("runner"), role.get("model")
+    runners = cfg.get("runners") if isinstance(cfg.get("runners"), dict) else {}
+    entry = runners.get(runner) if isinstance(runners.get(runner), dict) else {}
+    # A runner the engine launches through its own command (for example a wrapper script) is used the
+    # same way here: the text-only command when there is one, the prompt on standard input, no tools.
+    cmd = entry.get("text_only_cmd") if isinstance(entry.get("text_only_cmd"), list) and entry.get("text_only_cmd") \
+        else entry.get("cmd")
+    if isinstance(cmd, list) and cmd:
+        argv = [str(part).replace("{model}", str(model or "")).replace("{effort}", str(role.get("effort") or "low"))
+                for part in cmd]
+        found = argv[0] if os.path.isabs(argv[0]) and os.access(argv[0], os.X_OK) else shutil.which(argv[0])
+        if not found:
+            _fail(lib.EXIT.MISSING, "the %s program for the summaries role was not found on this machine" % runner,
+                  "summaries runner not found")
+        if ("claude" in str(runner).lower() or "claude" in os.path.basename(argv[0]).lower()) \
+                and "--tools" not in argv:
+            argv += ["--tools", ""]
+        return argv, False
     program = lib.find_runner(cfg, runner)
     if not program:
         _fail(lib.EXIT.MISSING, "the %s program for the summaries role was not found on this machine" % runner,

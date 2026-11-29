@@ -124,9 +124,9 @@ Factory was built with Factory: this release was planned, tested, built and chec
 
 Factory lives in [nstack](https://github.com/NayanKanaparthi/nstack), next to other tools for building with AI, such as agent-memory-design for designing how an agent remembers. More are coming, and they are designed to work together.
 
-To install, follow the Quick start in the [nstack README](https://github.com/NayanKanaparthi/nstack#quick-start): two commands in a Claude Code session.
+To install, follow the Quick start in the [nstack README](https://github.com/NayanKanaparthi/nstack#quick-start): two commands in a Claude Code session. Claude Code then knows where Factory lives and runs its commands for you; you do not need to find the folder.
 
-Factory needs Python 3.9 or newer and Git, plus at least one AI command line tool you are signed in to (for example Claude Code). It works best with a second tool from another company, which writes the tests and gives second opinions. Setting up your models is covered in [REFERENCE.md](REFERENCE.md).
+Factory needs Python 3.9 or newer and Git, plus at least one AI command line tool you are signed in to (for example Claude Code). It works best with a second tool from another company, which writes the tests and gives second opinions. The example settings expect Claude Code, Codex and OpenCode; if you have fewer, use the ready-made block for your setup in [REFERENCE.md](REFERENCE.md) ("Set up your models"), or ask Claude to set it up for you.
 
 ## Planned, and open for contributions
 

@@ -590,10 +590,11 @@ class TonightModelAndDocsTests(FactoryTestCase):
         checking = " | ".join(data[2])
         self.assertIn("Never the builder's company", checking)
         self.assertIn("stop and ask the owner", checking)
-        paragraph = ("Today the kit checks your settings and tests that each model answers. "
-                     "It does not choose the model when an agent starts: the session that starts "
-                     "the agent types it. So the split above is on trust until the model picker ships.")
+        # The honest enforcement note: on trust on the hand-run path, chosen by code on the engine path.
+        paragraph = ("On the hand-run path (`factory run --actor ... --model ...`) the session that starts "
+                     "the agent types the model, so the split above is on trust there.")
         self.assertIn(paragraph, section)
+        self.assertIn("On the engine path the model picker chooses.", section)
 
     def test_T_TN_19_docs_cover_finish_fallbacks_and_medium_planning(self):
         """T-TN-19: all three docs carry finish and the outside-fallback rule."""
