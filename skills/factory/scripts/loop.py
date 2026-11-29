@@ -1,0 +1,1063 @@
+#!/usr/bin/env python3
+"""The goal loop for one piece (E2): build, check, fix, until the criteria pass or a stop rule fires.
+
+Seam: ``run_piece(spec, hooks)``. All effects (starting agents, running the piece's check,
+the clock, stopping processes, locking tests, hashing files, asking the owner) live behind
+``hooks``; the rules live here. ``hooks`` must provide:
+
+    launch(role, prompt_path, rejected_rounds=0, session=None, **fields) -> dict with
+        "text", "session", "pid" (and "company" for the diagnosis role)
+    run_check(node, round) -> {"passed": [...], "failed": [...], "output": "..."}
+        (a result without passed/failed is read from its output's result lines)
+    now() -> float seconds        stop_process(pid)      process_alive(pid) -> bool
+    files_hash(paths) -> hex      lock_test(path, sha256) open_decision(question) -> dict or None
+    record(item)                  (optional) called for every record as it is made
+
+``spec`` is a plain dict: node, plain_name, repo, build_dir, criteria {id: text}, max_rounds,
+max_minutes, no_progress_rounds, owns_files, test_files, tests_by, builder_company,
+checker_company, dependents, goals_file, existing_records.
+
+Also here: ``factory reopen <piece> --reason ...`` (``main``), ``blocked(piece)`` and the real
+``files_hash(root, paths)``. Python 3.9 standard library only.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lock as lockpolicy
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+TAIL_LINES = 40
+RESULT_RE = re.compile(r"\.\.\.\s*(ok|FAIL|ERROR|skipped)\b.*$")
+FAILED_NAME_RE = re.compile(r"^(?:FAIL|ERROR): (\S+)")
+
+REASON_WORDS = {
+    "locked_test_changed": "a locked test was changed or is missing",
+    "round_limit": "it used all its attempts",
+    "time_limit": "it ran out of time",
+    "no_progress": "its last attempts made no progress",
+    "no_verdict": "the checker's answer could not be read",
+    "no_outside_help": "no helper from another company could look at it",
+    "no_separate_checker": "the checker was not separate from the builder",
+    "no_test_file": "the tests it needs were never written",
+    "tests_unnamed": "the tests do not name their criteria",
+}
+
+_BLOCKED = set()
+
+
+def _pending_groups(records):
+    """Per stopped piece: the group its newest stop holds, until that piece's own answer or round."""
+    pending = {}
+    for item in records or []:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        node = item.get("node")
+        if kind == "loop_stop":
+            pending[node] = list(item.get("group") or [node])
+        elif node in pending and (kind in ("verdict", "check") or (
+                kind == "deviation" and item.get("failure_class") in ("reopened", "more_rounds", "rule_changed"))):
+            del pending[node]
+    return pending
+
+
+def blocked(piece, records=None):
+    """True while a piece, or a piece that waits on it, is held for an owner decision.
+
+    After a restart pass the recorded lines: a stop with no later answer still holds its pieces."""
+    if piece in _BLOCKED:
+        return True
+    return any(piece in group for group in _pending_groups(records).values())
+
+
+def unblock(piece):
+    _BLOCKED.discard(piece)
+
+
+# ---------------------------------------------------------------------------
+# files hash (Words: sha256 over sorted path, zero byte, file sha256 hex, newline)
+# ---------------------------------------------------------------------------
+
+def _expand(root, paths):
+    root = Path(root)
+    found = {}
+    for value in paths:
+        path = Path(value)
+        full = path if path.is_absolute() else root / path
+        if full.is_dir():
+            members = [item for item in sorted(full.rglob("*")) if item.is_file()]
+        else:
+            members = [full]
+        for member in members:
+            try:
+                name = member.relative_to(root).as_posix()
+            except ValueError:
+                name = str(member)
+            found[name] = member
+    return found
+
+
+def files_hash(root, paths):
+    """The files hash of `paths` under `root`. A missing file raises OSError."""
+    found = _expand(root, paths)
+    manifest = []
+    for name in sorted(found):
+        digest = hashlib.sha256(found[name].read_bytes()).hexdigest()
+        manifest.append("%s\0%s\n" % (name, digest))
+    return hashlib.sha256("".join(manifest).encode("utf-8")).hexdigest()
+
+
+def file_sha256(root, path):
+    full = Path(path) if Path(path).is_absolute() else Path(root) / path
+    return hashlib.sha256(full.read_bytes()).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# reading a check and a checker reply
+# ---------------------------------------------------------------------------
+
+def _id_pattern(cid):
+    return re.compile(r"(?<![A-Za-z0-9])%s(?!\d)" % re.escape(cid).replace(r"\.", "[._]"))
+
+
+def _result_texts(output):
+    """(text before the dots, result match) for each result line. When the result line is a
+    docstring line and the line above is a test name line, the name joins the text (as
+    _failing_lines pairs them)."""
+    lines = str(output or "").splitlines()
+    found = []
+    for i, raw in enumerate(lines):
+        line = raw.rstrip()
+        result = RESULT_RE.search(line)
+        if not result:
+            continue
+        text = line[:result.start()]
+        if (i > 0 and not line.lstrip().startswith("test_") and lines[i - 1].lstrip().startswith("test_")
+                and not RESULT_RE.search(lines[i - 1])):
+            text = lines[i - 1].rstrip() + "\n" + text
+        found.append((text, result))
+    return found
+
+
+_SETUP_PREFIXES = ("setUpClass (", "setUpModule (", "tearDownClass (", "tearDownModule (")
+
+
+def _real_results(output):
+    """Result lines of real tests: load failures and class or module setup lines are left out."""
+    keep = []
+    for text, result in _result_texts(output):
+        if "unittest.loader._FailedTest" in text or any(
+                l.strip().startswith(_SETUP_PREFIXES) for l in text.splitlines()):
+            continue
+        keep.append((text, result))
+    return keep
+
+
+def read_results(output, criteria):
+    """(passed, failed) ids from result lines, read like bootstrap.read_results.
+
+    The id may sit anywhere before the dots (a docstring line or a test name); a FAIL or ERROR
+    header line also fails every id in its test name. Passes only when every line naming it is ok."""
+    patterns = {cid: _id_pattern(cid) for cid in criteria}
+    state = {}
+    for raw in str(output or "").splitlines():
+        head = FAILED_NAME_RE.match(raw.rstrip())
+        if head:
+            for cid, pat in patterns.items():
+                if pat.search(head.group(1)):
+                    state[cid] = False
+    for text, result in _result_texts(output):
+        good = result.group(1) == "ok"
+        for cid, pat in patterns.items():
+            if pat.search(text):
+                state[cid] = state.get(cid, True) and good
+    passed = [cid for cid in criteria if state.get(cid)]
+    return passed, [cid for cid in criteria if cid not in passed]
+
+
+def parse_result_lines(output, criteria):
+    """(passed, failed) from result lines; see read_results."""
+    return read_results(output, list(criteria))
+
+
+def read_check(result, criteria):
+    """Normalise a check result into (passed, failed, output); every criterion lands in one list."""
+    result = result if isinstance(result, dict) else {}
+    output = str(result.get("output") or "")
+    ids = list(criteria)
+    if "passed" in result or "failed" in result:
+        passed = [c for c in ids if c in set(result.get("passed") or [])]
+        bad = set(result.get("failed") or [])
+        passed = [c for c in passed if c not in bad]
+    else:
+        passed, _ = parse_result_lines(output, ids)
+    failed = [c for c in ids if c not in passed]
+    return passed, failed, output
+
+
+def parse_verdicts(text):
+    """Every JSON object in `text` that carries an approved/rejected verdict, in order."""
+    text = str(text or "")
+    decoder = json.JSONDecoder()
+    found = []
+    index = text.find("{")
+    while index != -1:
+        try:
+            value, end = decoder.raw_decode(text[index:])
+        except ValueError:
+            index = text.find("{", index + 1)
+            continue
+        if isinstance(value, dict) and value.get("verdict") in ("approved", "rejected"):
+            found.append(value)
+            index = text.find("{", index + end)
+        else:
+            index = text.find("{", index + 1)
+    return found
+
+
+def parse_verdict(text):
+    """The verdict block in `text`, or None. Blocks that disagree are not readable (None)."""
+    found = parse_verdicts(text)
+    if not found:
+        return None
+    first = json.dumps(found[0], sort_keys=True)
+    if any(json.dumps(v, sort_keys=True) != first for v in found[1:]):
+        return None
+    return found[0]
+
+
+def _failing_lines(output):
+    """The lines that show a failure: failed result lines (with the test name line above a
+    docstring result line) and FAIL:/ERROR: header lines."""
+    lines = str(output or "").splitlines()
+    found = []
+    for i, raw in enumerate(lines):
+        line = raw.rstrip()
+        result = RESULT_RE.search(line)
+        if FAILED_NAME_RE.match(line) or (result and result.group(1) in ("FAIL", "ERROR")):
+            if (result and i > 0 and not line.lstrip().startswith("test_") and lines[i - 1].lstrip().startswith("test_")
+                    and not RESULT_RE.search(lines[i - 1])):
+                found.append(lines[i - 1].rstrip())
+            found.append(line)
+    return found
+
+
+def names_any_criterion(output, criteria):
+    """True when some result line (or FAIL/ERROR header) names a criterion id."""
+    patterns = [_id_pattern(cid) for cid in criteria]
+    for raw in str(output or "").splitlines():
+        head = FAILED_NAME_RE.match(raw.rstrip())
+        if head and any(p.search(head.group(1)) for p in patterns):
+            return True
+    return any(p.search(text) for text, _r in _result_texts(output) for p in patterns)
+
+
+def _unnamed(output, ids):
+    """True when real test results exist but none names a criterion."""
+    return bool(_real_results(output)) and not names_any_criterion(output, ids)
+
+
+def _tail(output):
+    return [line.rstrip() for line in str(output or "").splitlines()[-TAIL_LINES:]]
+
+
+# ---------------------------------------------------------------------------
+# the loop
+# ---------------------------------------------------------------------------
+
+class _Loop(object):
+    def __init__(self, spec, hooks):
+        self.spec = spec
+        self.hooks = hooks
+        self.node = spec["node"]
+        self.name = spec.get("plain_name") or self.node
+        self.repo = Path(spec.get("repo") or ".")
+        self.build_dir = Path(spec.get("build_dir") or ".")
+        self.criteria = dict(spec.get("criteria") or {})
+        self.owned = list(spec.get("owns_files") or [])
+        self.test_files = list(spec.get("test_files") or [])
+        self.records = []
+        self.allowed = int(spec.get("max_rounds", 5))
+        self.limit_s = float(spec.get("max_minutes", 60)) * 60.0
+        self.np_limit = int(spec.get("no_progress_rounds", 2))
+        self.spent = 0.0
+        self.rejected = 0
+        self.best = 0
+        self.no_progress = 0
+        self.fails = {}
+        self.window = 0
+        self.note = None
+        self.locks = {}
+        self.round = 0
+        self.ran = 0
+        self.last_sent_back = []
+        self.reopen_reason = None
+        self.builder_session = None
+        self.prompt_no = 0
+        self.stop = None
+        self.history = list(spec.get("existing_records") or [])
+        self._restore(self.history)
+        self.locks, self.lock_violation = lockpolicy.preflight(
+            self.history, self.node, lambda path: file_sha256(self.repo, path))
+
+    # -- records -----------------------------------------------------------
+
+    def add(self, kind, **fields):
+        item = {"kind": kind, "node": self.node}
+        item.update(fields)
+        self.records.append(item)
+        self.history.append(item)
+        sink = getattr(self.hooks, "record", None)
+        if callable(sink):
+            sink(item)
+        return item
+
+    def _restore(self, existing):
+        """Rebuild round count, round window, best, no-progress run and per-criterion failures."""
+        top = 0
+        self.pending_stop = None
+        self.last_fail = []
+        for item in existing:
+            if not isinstance(item, dict) or item.get("node") != self.node:
+                continue
+            kind = item.get("kind")
+            if kind == "verdict" and isinstance(item.get("round"), int):
+                top = max(top, item["round"])
+                self.last_fail = list(item.get("rubric_fail") or [])
+                if item["round"] == 0:
+                    continue
+                if item.get("verdict") == "rejected":
+                    self.rejected += 1
+                self.window += 1
+                done = [c for c in (item.get("rubric_pass") or []) if c in self.criteria]
+                self._progress(len(done))
+                for cid in item.get("rubric_fail") or []:
+                    if cid in self.criteria:
+                        self.fails[cid] = self.fails.get(cid, 0) + 1
+            if kind == "loop_stop":
+                self.pending_stop = item.get("reason")
+            if kind == "agent_call":
+                try:
+                    self.spent += max(0.0, float(item.get("seconds") or 0))
+                except (TypeError, ValueError):
+                    pass
+            if kind == "deviation" and item.get("failure_class") in ("reopened", "more_rounds", "rule_changed"):
+                if isinstance(item.get("next_round"), int):
+                    top = max(top, item["next_round"] - 1)
+                had_window = self.window
+                self.window = 0
+                self.no_progress = 0
+                try:
+                    extra = int(item.get("more_rounds") or 0)
+                except (TypeError, ValueError):
+                    extra = 0
+                if item.get("failure_class") == "reopened":
+                    self.allowed = int(self.spec.get("max_rounds", 5))
+                else:
+                    self.allowed = extra if had_window else int(self.spec.get("max_rounds", 5)) + extra
+                self.spent = 0.0
+                self.pending_stop = None
+                if item.get("failure_class") == "reopened":
+                    self.reopen_reason = item.get("reason")
+        self.round = top
+        self.resumed = bool(existing) and top > 0
+
+    def _progress(self, count):
+        if count > self.best:
+            self.best = count
+            self.no_progress = 0
+        else:
+            self.no_progress += 1
+
+    # -- calls -------------------------------------------------------------
+
+    def _prompt_file(self, label, text):
+        folder = self.build_dir / "prompts"
+        os.makedirs(str(folder), exist_ok=True)
+        self.prompt_no += 1
+        path = folder / ("%s-%s-%02d.md" % (self.node, label, self.prompt_no))
+        with open(str(path), "w", encoding="utf-8") as stream:
+            stream.write(text)
+        return str(path)
+
+    def call(self, role, label, text, **fields):
+        """One timed agent call. Time counts only while the call is open (G1.8).
+
+        The launch is told how much of the budget is left (`time_left_s`); a launch that reports
+        `timed_out`, or one that returns after the budget is gone, stops its process by saved pid."""
+        left = self.limit_s - self.spent
+        if left <= 0:
+            self.stop = "time_limit"
+            return {"text": ""}
+        path = self._prompt_file(label, text)
+        started = self.hooks.now()
+        launch_fields = {k: v for k, v in fields.items() if k != "paths"}
+        answer = self.hooks.launch(role, path, time_left_s=left, **launch_fields)
+        ended = self.hooks.now()
+        self.spent += max(0.0, ended - started)
+        answer = answer if isinstance(answer, dict) else {"text": str(answer)}
+        paths = fields.get("paths")
+        extra = {"paths": list(paths)} if paths else {}
+        self.add("agent_call", actor=role, round=self.round, session=answer.get("session"),
+                 pid=answer.get("pid"), prompt=path, seconds=round(max(0.0, ended - started), 3),
+                 status="done", **extra)
+        if paths and role != "builder":
+            # the loop's own agent_call is not kept in the build trace; this record is
+            self.add("test_edit", actor=role, round=self.round, paths=list(paths), status="done",
+                     prompt=path)
+        if self.spent > self.limit_s or answer.get("timed_out"):
+            pid = answer.get("pid")
+            if pid is not None and self.hooks.process_alive(pid):
+                self.hooks.stop_process(pid)
+            self.stop = "time_limit"
+        return answer
+
+    # -- prompts -----------------------------------------------------------
+
+    def _criterion_text(self, cid):
+        return self.criteria.get(cid) or cid
+
+    def builder_prompt(self, failed_ids):
+        lines = ["Piece: %s" % self.name, "Round: %d" % self.round,
+                 "Rejected rounds so far: %d" % self.rejected, ""]
+        purpose = self.spec.get("purpose")
+        if purpose:
+            lines += ["Purpose: %s" % str(purpose)[:300], ""]
+        if self.reopen_reason and self.ran == 1:
+            lines += ["This piece was opened again. Reason: %s" % self.reopen_reason, ""]
+        lines.append("Criteria to meet:" if self.ran == 1 and not self.last_sent_back
+                     else "Criteria still missed:")
+        for cid in failed_ids:
+            lines.append("- %s: %s" % (cid, self._criterion_text(cid)))
+        lines.append("Each criterion's Proof text is in GOALS.md under its id; read it before building.")
+        if self.last_sent_back:
+            lines += ["", "Sent back last round:"] + list(self.last_sent_back)
+        if self.note:
+            lines += ["", self.note]
+        lines += ["", "Change only these files: %s" % ", ".join(self.owned),
+                  "Do not edit any test file."]
+        return "\n".join(lines) + "\n"
+
+    def checker_prompt(self, passed, failed, output):
+        lines = ["Piece: %s" % self.name, "Round: %d" % self.round, "", "Criteria:"]
+        for cid in self.criteria:
+            lines.append("- %s: %s" % (cid, self._criterion_text(cid)))
+        lines += ["", "Kit check passed: %s" % (", ".join(passed) or "none"),
+                  "Kit check failed: %s" % (", ".join(failed) or "none"), "",
+                  "Last lines of the check output:"] + _tail(output)
+        lines += ["", 'Reply with one JSON object: {"verdict": "approved" or "rejected", '
+                      '"rubric_pass": [ids], "rubric_fail": [ids], "reasons": {id: short reason}}. '
+                      'Every criterion goes in exactly one list. Give one short reason for each failed criterion in "reasons".']
+        return "\n".join(lines) + "\n"
+
+    # -- one round ---------------------------------------------------------
+
+    def verdict(self, verdict, judged_by, passed, failed, sent_back, **extra):
+        extra_fail = [x for x in failed]
+        item = self.add("verdict", round=self.round, verdict=verdict, judged_by=judged_by,
+                        rubric_pass=list(passed), rubric_fail=extra_fail,
+                        sent_back=list(sent_back), **extra)
+        if verdict == "rejected" and self.round != 0:
+            self.rejected += 1
+        self.last_sent_back = list(sent_back)
+        return item
+
+    @staticmethod
+    def _exit_code(result):
+        code = result.get("exit_code") if isinstance(result, dict) else None
+        return code if isinstance(code, int) and not isinstance(code, bool) else None
+
+    def _hash_paths(self):
+        """(paths to hash, names that are missing). A glob is expanded; one with no match is missing."""
+        paths, missing = [], []
+        for entry in sorted(set(self.owned) | set(self.test_files)):
+            if any(ch in entry for ch in "*?["):
+                base = Path(entry)
+                hits = sorted(self.repo.glob(entry)) if not base.is_absolute() else []
+                if not hits:
+                    missing.append(entry)
+                for hit in hits:
+                    try:
+                        paths.append(hit.relative_to(self.repo).as_posix())
+                    except ValueError:
+                        paths.append(str(hit))
+            else:
+                full = Path(entry) if Path(entry).is_absolute() else self.repo / entry
+                if not full.exists():
+                    missing.append(entry)
+                paths.append(entry)
+        return paths, missing
+
+    def _hash(self):
+        """A hex hash of the owned and tested files, or None when it cannot be made.
+
+        A file that is not there yet is hashed as missing, so the hash still changes when it
+        appears or vanishes; a file that exists but cannot be read gives None."""
+        paths, missing = self._hash_paths()
+        if not missing:
+            try:
+                value = self.hooks.files_hash(paths)
+                return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) else None
+            except OSError:
+                pass
+        manifest = []
+        for name in sorted(set(paths) | set(missing)):
+            full = Path(name) if Path(name).is_absolute() else self.repo / name
+            try:
+                digest = hashlib.sha256(full.read_bytes()).hexdigest() if full.exists() else "missing"
+            except OSError:
+                return None
+            manifest.append("%s\0%s\n" % (name, digest))
+        return hashlib.sha256("".join(manifest).encode("utf-8")).hexdigest()
+
+    def _missing_note(self):
+        _paths, missing = self._hash_paths()
+        return ("The files could not be read to hash them, so nothing can be approved. %s"
+                % ("Missing: " + ", ".join(missing) if missing else "Check that every owned and tested file can be read."))
+
+    def _lock_mismatch(self):
+        changed = []
+        for path, sha in self.locks.items():
+            try:
+                now_sha = file_sha256(self.repo, path)
+            except OSError:
+                now_sha = None
+            if now_sha != sha:
+                changed.append(path)
+        return changed
+
+    def rule_test_wrong(self, path, reason):
+        """Record the planner's approved ruling that a locked test is wrong."""
+        if path not in self.locks:
+            return False
+        return self.add("deviation", failure_class="test-wrong", state="approved", path=path,
+                        decided_by="planner", approved_by="planner", reason=reason,
+                        rule="a locked test changes only by a planner ruling and a test-writer edit",
+                        owner_told="no")
+
+    def replace_lock(self, path):
+        """Replace one lock. Needs: the current lock, a planner test-wrong approval after it,
+        a finished test-writer edit of this exact path after that, and a changed file hash."""
+        if path not in self.locks:
+            return False
+        found = dict(lockpolicy.replacements(
+            self.history, self.node, {path: self.locks[path]},
+            lambda p: file_sha256(self.repo, p)))
+        if path not in found:
+            return False
+        self.locks[path] = found[path]
+        self.add("test_lock", path=path, sha256=found[path])
+        self.hooks.lock_test(path, found[path])
+        return True
+
+    def _lock_stop(self, violation):
+        """Terminal stop: no owner decision, no more rounds."""
+        record = dict(violation)
+        kind = record.pop("kind")
+        record.pop("node", None)
+        self.add(kind, **record)
+        self.stop = lockpolicy.STOP_REASON
+        group = [self.node] + list(self.spec.get("dependents") or [])
+        self.add("loop_stop", reason=self.stop, round=self.round, group=group)
+        _BLOCKED.update(group)
+        return self._end(self.stop, [])
+
+    def _startup_lock_check(self):
+        """Apply authorized replacements, then re-check. Returns a violation record or None."""
+        if not self.lock_violation:
+            for path, _now in lockpolicy.replacements(
+                    self.history, self.node, self.locks, lambda p: file_sha256(self.repo, p)):
+                self.replace_lock(path)
+        self.locks, violation = lockpolicy.preflight(
+            self.history, self.node, lambda p: file_sha256(self.repo, p))
+        return violation
+
+    def play_round(self, failed_ids):
+        self.round += 1
+        self.ran += 1
+        self.window += 1
+        answer = self.call("builder", "builder", self.builder_prompt(failed_ids),
+                           rejected_rounds=self.rejected)
+        self.builder_session = answer.get("session")
+        changed = self._lock_mismatch()
+        if changed:
+            self.lock_violation = lockpolicy.violation_record(
+                self.node, changed[0], "the builder changed a locked test file")
+            self.stop = lockpolicy.STOP_REASON
+            # G1.14 keeps its rejected-with-LOCK line; no check, checker or later round follows
+            raw_check = self.hooks.run_check(self.node, self.round)
+            passed, failed, output = read_check(raw_check, list(self.criteria))
+            self.add("check", round=self.round, passed=list(passed), failed=list(failed),
+                     rubric_pass=list(passed), rubric_fail=list(failed),
+                     exit_code=self._exit_code(raw_check), output_tail=_tail(output))
+            self.verdict("rejected", "kit", passed, failed + ["LOCK"], [
+                "A locked test file changed, which the builder may not do: %s" % ", ".join(changed)])
+            return None
+        if self.stop:
+            self._abort_round("the time limit was reached during the build")
+            return None
+        ids = list(self.criteria)
+        raw_check = self.hooks.run_check(self.node, self.round)
+        passed, failed, output = read_check(raw_check, ids)
+        content_hash = self._hash()
+        self.add("check", round=self.round, passed=list(passed), failed=list(failed),
+                 rubric_pass=list(passed), rubric_fail=list(failed),
+                 exit_code=self._exit_code(raw_check), output_tail=_tail(output))
+        sent = []
+        if self.note:
+            sent.append(self.note)
+        changed = self._lock_mismatch()
+        if changed:
+            sent = ["A locked test file changed, which the builder may not do: %s" % ", ".join(changed)] + sent
+            self.verdict("rejected", "kit", passed, failed + ["LOCK"], sent)
+            return self._finish_round(passed, failed)
+        code = self._exit_code(raw_check)
+        if (failed and (code == 0 or _real_results(output))
+                and isinstance(raw_check, dict)
+                and "passed" not in raw_check and "failed" not in raw_check
+                and not names_any_criterion(output, ids)):
+            lead = "The tests ran fine but" if code == 0 else "The tests ran but"
+            self.verdict("rejected", "kit", [], list(ids), sent + _failing_lines(output) + [
+                lead + " the tests do not name their criteria, so no result can be "
+                "matched to a rule. Each test's name or first docstring line must contain its criterion id."]
+                + _tail(output))
+            self.stop = "tests_unnamed"
+            self._finish_round([], list(ids))
+            return None
+        if failed:
+            bad = _failing_lines(output)
+            self.verdict("rejected", "kit", passed, failed,
+                         sent + bad + [l for l in _tail(output) if l not in bad])
+            return self._finish_round(passed, failed)
+        if content_hash is None:
+            self.verdict("rejected", "kit", [], list(ids), sent + [self._missing_note()])
+            return self._finish_round([], ids)
+        reply = self._ask_checker(passed, failed, output)
+        if self.stop:
+            self._abort_round("the time limit was reached during the check")
+            return None
+        if reply is None:
+            self.verdict("rejected", "kit", [], ids, sent + ["The checker's reply could not be read."])
+            self.stop = "no_verdict"
+            return None
+        said_pass = set(reply.get("rubric_pass") or [])
+        said_fail = set(reply.get("rubric_fail") or [])
+        v_pass = [c for c in ids if c in said_pass and c not in said_fail]
+        v_fail = [c for c in ids if c not in v_pass]
+        problems = []
+        shared = False
+        if reply.get("verdict") == "approved" and v_fail:
+            problems.append("The checker said approved but did not pass: %s" % ", ".join(v_fail))
+        checker_session = self.hooks_session(reply)
+        if (self.builder_session is None or checker_session is None
+                or checker_session == self.builder_session):
+            problems.append("The checker was not shown to be separate from the builder, so it cannot approve.")
+            self.add("deviation", round=self.round, failure_class="rule-override", state="rejected",
+                     rule="the checker is a separate session from the builder",
+                     expected="two different sessions",
+                     actual="builder session %s, checker session %s" % (self.builder_session, checker_session),
+                     decided_by="kit", reason="checker session is missing or equals the builder session",
+                     owner_told="no", approved_by="none")
+            shared = True
+        after = self._hash()
+        if after is None:
+            problems.append(self._missing_note())
+        elif after != content_hash:
+            problems.append("The files changed while they were being checked.")
+        if reply.get("verdict") == "approved" and not v_fail and not problems:
+            self.verdict("approved", "checker", v_pass, [], [], content_hash=content_hash)
+            self.stop = None
+            return "approved"
+        if not v_fail and reply.get("verdict") == "rejected":
+            v_fail = list(ids)
+            v_pass = []
+        sent_back = sent + problems + ["Checker rejected: %s" % ", ".join(
+            self._criterion_text(c) for c in v_fail)]
+        reasons = reply.get("reasons")
+        if isinstance(reasons, dict):
+            for cid in v_fail:
+                if reasons.get(cid):
+                    sent_back.append("Reason %s: %s" % (cid, " ".join(str(reasons[cid]).split())[:300]))
+        elif isinstance(reasons, list):
+            for item in reasons[:5]:
+                sent_back.append("Reason: %s" % " ".join(str(item).split())[:300])
+        elif isinstance(reasons, str) and reasons.strip():
+            sent_back.append("Reason: %s" % " ".join(reasons.split())[:300])
+        if problems and not v_fail:
+            v_fail = list(ids)
+            v_pass = []
+        self.verdict("rejected", "checker", v_pass, v_fail, sent_back)
+        if shared:
+            self.stop = "no_separate_checker"
+            return None
+        return self._finish_round(v_pass, v_fail)
+
+    def hooks_session(self, reply):
+        return self._checker_session
+
+    _checker_session = None
+
+    def _ask_checker(self, passed, failed, output):
+        prompt = self.checker_prompt(passed, failed, output)
+        for attempt in (1, 2):
+            answer = self.call("checker", "checker", prompt, rejected_rounds=self.rejected)
+            self._checker_session = answer.get("session")
+            if self.stop:
+                return None
+            reply = parse_verdict(answer.get("text"))
+            if reply is not None:
+                return reply
+            prompt += "\nYour last reply had no readable verdict block. Reply with the JSON object only.\n"
+        return None
+
+    def _abort_round(self, why):
+        self.verdict("rejected", "kit", [], list(self.criteria), [why])
+
+    def _finish_round(self, passed, failed):
+        for cid in self.criteria:
+            if cid in failed:
+                self.fails[cid] = self.fails.get(cid, 0) + 1
+        self._progress(len([c for c in passed if c in self.criteria]))
+        return "rejected"
+
+    # -- stop rules, diagnosis, decisions ---------------------------------
+
+    def stop_rule(self):
+        if self.stop:
+            return self.stop
+        if self.window >= self.allowed:
+            return "round_limit"
+        if self.np_limit and self.no_progress >= self.np_limit:
+            return "no_progress"
+        return None
+
+    def diagnose(self):
+        """Outside help before the next builder when a criterion has failed twice (G1.13)."""
+        stuck = [c for c, n in self.fails.items() if n >= 2 and c in self.criteria]
+        self.note = None
+        if not stuck:
+            return True
+        company = self.spec.get("checker_company")
+        if not company or company == self.spec.get("builder_company"):
+            self.stop = "no_outside_help"
+            return False
+        text = ("Piece: %s\nThese criteria failed in two rounds:\n%s\n\nLast sent back:\n%s\n\n"
+                "Say what is wrong and what to try. Begin with: Outside diagnosis:\n" % (
+                    self.name, "\n".join("- %s: %s" % (c, self._criterion_text(c)) for c in stuck),
+                    "\n".join(self.last_sent_back)))
+        try:
+            answer = self.call("stuck-diagnosis", "diagnosis", text, company=company)
+        except Exception:
+            self.stop = "no_outside_help"
+            return False
+        if self.stop:
+            return False
+        if answer.get("company") in (None, self.spec.get("builder_company")):
+            self.stop = "no_outside_help"
+            return False
+        note = str(answer.get("text") or "").strip()
+        if not note:
+            self.stop = "no_outside_help"
+            return False
+        self.note = note if note.startswith("Outside diagnosis") else "Outside diagnosis: " + note
+        return True
+
+    def question(self, reason, failed_ids):
+        why = REASON_WORDS.get(reason, "it hit a stop rule")
+        lib = None
+        try:
+            if SCRIPT_DIR not in sys.path:
+                sys.path.insert(0, SCRIPT_DIR)
+            import factorylib as lib
+        except Exception:
+            pass
+
+        def plain(text):
+            return lib is None or not lib.plain_check(text)
+
+        plain_names = self.spec.get("plain_criteria") or {}
+        shown = failed_ids[:3]
+        options = []
+        if shown:
+            options.append("These rules still fail: %s." % "; ".join(self._criterion_text(c) for c in shown))
+            if plain_names:
+                options.append("These rules still fail: %s." % "; ".join(
+                    str(plain_names.get(c) or c) for c in shown))
+            options.append("%d of its rules still fail." % len(failed_ids) if len(failed_ids) > 1
+                           else "One of its rules still fails.")
+        options.append("")
+        head = "%s stopped because %s." % (self.name, why)
+        for middle in options:
+            for tail in ("Do you want more attempts, to stop it, or to change a rule?",
+                         "What should happen next?"):
+                text = " ".join(part for part in (head, middle, tail) if part)
+                if plain(text):
+                    return text
+        return "This piece stopped and needs your decision."
+
+    def decide(self, reason, failed_ids):
+        group = [self.node] + list(self.spec.get("dependents") or [])
+        self.add("loop_stop", reason=reason, round=self.round, group=group)
+        _BLOCKED.update(group)
+        decision = self.hooks.open_decision(self.question(reason, failed_ids))
+        if isinstance(decision, dict):
+            if decision.get("more_rounds"):
+                try:
+                    extra = max(1, int(decision["more_rounds"]))
+                except (TypeError, ValueError):
+                    extra = 1
+                self._answered("more_rounds", "the owner asked for %d more rounds" % extra, extra)
+                return self._resume(group, extra)
+            if isinstance(decision.get("change_criterion"), dict):
+                for cid, text in decision["change_criterion"].items():
+                    self.criteria[cid] = text
+                    self.fails[cid] = 0
+                self._answered("rule_changed", "the owner changed a criterion")
+                return self._resume(group, 1)
+        return False
+
+    def _answered(self, kind, reason, extra=1):
+        self.add("deviation", failure_class=kind, state="sent_back", next_round=self.round + 1,
+                 more_rounds=extra,
+                 rule="a stopped piece waits for the owner", expected="an owner decision",
+                 actual=reason, decided_by="owner", reason=reason, owner_told="yes",
+                 approved_by="owner")
+
+    def _resume(self, group, extra):
+        base = self.window if self.window else int(self.spec.get("max_rounds", 5))
+        self.allowed = base + extra
+        self.no_progress = 0
+        self.spent = 0.0
+        self.stop = None
+        for piece in group:
+            _BLOCKED.discard(piece)
+        return True
+
+    # -- tests first -------------------------------------------------------
+
+    def tests_first(self):
+        role = self.spec.get("tests_by")
+        if not role:
+            return True
+        todo = [path for path in self.test_files if path not in self.locks]
+        if self.test_files:
+            if not todo:
+                return True
+        elif self.locks or self.resumed:
+            return True
+        proofs = self.spec.get("criteria_proof") or {}
+        lines = ["Piece: %s" % self.name]
+        if self.spec.get("purpose"):
+            lines.append("Purpose: %s" % str(self.spec["purpose"])[:300])
+        lines.append("Write the tests for these criteria first:")
+        for c, t in self.criteria.items():
+            lines.append("- %s: %s" % (c, t))
+            if proofs.get(c):
+                lines.append("  Proof: %s" % proofs[c])
+        if self.test_files:
+            lines.append("Write the tests in exactly these files, and no others:")
+            lines += ["- %s" % path for path in self.test_files]
+        lines.append("Each test's name or first docstring line must contain its criterion id "
+                     "(%s), so results can be matched to criteria." % ", ".join(self.criteria))
+        lines.append("Do not write the build.")
+        text = "\n".join(lines) + "\n"
+        self.call(role, "tests", text, paths=list(self.test_files))
+        if self.stop:
+            return False
+        raw_check = self.hooks.run_check(self.node, 0)
+        passed, failed, _out = read_check(raw_check, list(self.criteria))
+        self.add("check", round=0, baseline=True, passed=list(passed), failed=list(failed),
+                 rubric_pass=list(passed), rubric_fail=list(failed),
+                 exit_code=self._exit_code(raw_check), output_tail=_tail(_out))
+        if (isinstance(raw_check, dict) and "passed" not in raw_check and "failed" not in raw_check
+                and _unnamed(_out, list(self.criteria))):
+            self.verdict("rejected", "kit", [], list(self.criteria), [
+                "The tests ran but the tests do not name their criteria, so no result can be "
+                "matched to a rule. Each test's name or first docstring line must contain its criterion id."])
+            self.stop = "tests_unnamed"
+            self.baseline_failed = list(self.criteria)
+            return False
+        for path in todo:
+            try:
+                sha = file_sha256(self.repo, path)
+            except OSError:
+                self.add("deviation", failure_class="test-wrong", state="stopped",
+                         rule="the tests are written before the build",
+                         expected="the test file %s exists" % path,
+                         actual="the test file was not written",
+                         decided_by="kit", reason="the test file %s was not written" % path,
+                         owner_told="no", approved_by="none")
+                self.stop = "no_test_file"
+                return False
+            self.locks[path] = sha
+            self.add("test_lock", path=path, sha256=sha)
+            self.hooks.lock_test(path, sha)
+        return True
+
+    # -- main --------------------------------------------------------------
+
+    def run(self):
+        self.hooks.now()  # the piece's own start; calls are timed one by one
+        violation = self._startup_lock_check()
+        if violation:
+            return self._lock_stop(violation)
+        self.lock_violation = None
+        if self.pending_stop == lockpolicy.STOP_REASON:
+            self.pending_stop = None  # the lock was lawfully replaced; nothing to ask the owner
+        if self.pending_stop:
+            reason = self.pending_stop
+            shown = [c for c in self.last_fail if c in self.criteria]
+            self.pending_stop = None
+            if not self.decide(reason, shown):
+                return self._end(reason, shown)
+        while not self.tests_first():
+            reason = self.stop
+            shown = list(getattr(self, "baseline_failed", []))
+            if not self.decide(reason, shown):
+                return self._end(reason, shown)
+        failed_ids = list(self.criteria)
+        while True:
+            reason = self.stop_rule()
+            if reason is None and not self.diagnose():
+                reason = self.stop
+            if reason is None:
+                outcome = self.play_round(failed_ids)
+                if self.stop == lockpolicy.STOP_REASON and self.lock_violation:
+                    return self._lock_stop(self.lock_violation)
+                if outcome == "approved":
+                    return self._end(None, [])
+                latest = [r for r in self.records if r["kind"] == "verdict"]
+                failed_ids = [c for c in (latest[-1]["rubric_fail"] if latest else [])
+                              if c in self.criteria] or list(self.criteria)
+                continue
+            if not self.decide(reason, failed_ids):
+                return self._end(reason, failed_ids)
+            failed_ids = [c for c in failed_ids if c in self.criteria] or list(self.criteria)
+
+    def _end(self, reason, failed_ids):
+        result = {"records": self.records, "rounds": self.round,
+                  "piece_state": "stopped" if reason else "approved"}
+        if reason:
+            result["loop_stop"] = reason
+        else:
+            for piece in [self.node] + list(self.spec.get("dependents") or []):
+                _BLOCKED.discard(piece)
+        return result
+
+
+def run_piece(spec, hooks):
+    """Run the goal loop for one piece; returns {"records", "piece_state", "loop_stop"?}."""
+    return _Loop(spec, hooks).run()
+
+
+# ---------------------------------------------------------------------------
+# factory reopen <piece> --reason "..."  (G1.15)
+# ---------------------------------------------------------------------------
+
+def _lib():
+    if SCRIPT_DIR not in sys.path:
+        sys.path.insert(0, SCRIPT_DIR)
+    import factorylib
+    return factorylib
+
+
+class _QuietParser(argparse.ArgumentParser):
+    def error(self, message):  # no usage text; main() says it in one plain line
+        raise ValueError(message)
+
+
+def _piece_state(build_dir, piece):
+    """(state, top round, seen a verdict) from the trace: approved, rejected, stopped, reopened."""
+    state, top, seen, stop_round, later_work = None, 0, False, None, False
+    with open(str(Path(build_dir) / "trace.jsonl"), encoding="utf-8", errors="replace") as stream:
+        for raw in stream:
+            try:
+                line = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(line, dict) or line.get("node") != piece:
+                continue
+            kind = line.get("kind")
+            if kind == "verdict" and isinstance(line.get("round"), int):
+                seen = True
+                top = max(top, line["round"])
+                if line.get("verdict") == "approved":
+                    state = "approved"
+                elif state == "stopped" and not later_work:
+                    pass  # the verdict of the round that stopped: still stopped
+                else:
+                    state = "rejected"
+            elif kind in ("agent_call", "check") and state == "stopped":
+                if isinstance(line.get("round"), int) and line["round"] > (stop_round or 0):
+                    later_work = True
+            elif kind == "loop_stop":
+                later_work = False
+                state = "stopped"
+                stop_round = line.get("round") if isinstance(line.get("round"), int) else None
+            elif kind == "deviation":
+                if isinstance(line.get("next_round"), int):
+                    top = max(top, line["next_round"] - 1)
+                if line.get("failure_class") == "reopened":
+                    state = "reopened"
+                elif line.get("failure_class") in ("more_rounds", "rule_changed"):
+                    state = "rejected"
+                    stop_round = None
+    return state, top, seen
+
+
+def main(argv=None):
+    lib = _lib()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = _QuietParser(prog="factory reopen", add_help=False, allow_abbrev=False)
+    parser.add_argument("piece", nargs="?")
+    parser.add_argument("--reason")
+    parser.add_argument("--build")
+    try:
+        args, extra = parser.parse_known_args(argv)
+    except ValueError:
+        raise lib.FactoryError(lib.EXIT.USAGE, "factory: reopen: could not read the arguments "
+                               "(use: factory reopen <piece> --reason \"why\")", "invalid arguments")
+    if extra or not args.piece:
+        raise lib.FactoryError(lib.EXIT.USAGE, "factory: reopen needs a piece and a reason "
+                               "(use: factory reopen <piece> --reason \"why\")", "invalid arguments")
+    if not args.reason or not args.reason.strip():
+        raise lib.FactoryError(lib.EXIT.USAGE, "factory: reopen needs a reason; pass --reason \"why\"",
+                               "no reason given")
+    build = lib.select_build(args.build)
+    state, top, seen = _piece_state(build.dir, args.piece)
+    if not seen:
+        raise lib.FactoryError(lib.EXIT.MISSING, "factory: reopen: piece %s has no finished rounds in this build"
+                               % args.piece, "piece not found")
+    if state == "reopened":
+        raise lib.FactoryError(lib.EXIT.NO, "factory: reopen: piece %s is already open again" % args.piece,
+                               "piece already reopened")
+    if state not in ("approved", "stopped"):
+        raise lib.FactoryError(lib.EXIT.NO, "factory: reopen: piece %s is still in progress; only a finished "
+                               "or stopped piece can be opened again" % args.piece, "piece not finished")
+    reason = args.reason.strip()
+    lib.append(build.dir, {"kind": "deviation", "node": args.piece, "failure_class": "reopened",
+                           "reason": reason, "next_round": top + 1, "state": "sent_back",
+                           "rule": "a finished piece stays finished",
+                           "expected": "no more rounds on a %s piece" % state,
+                           "actual": "opened again: %s" % reason, "decided_by": "owner",
+                           "owner_told": "yes", "approved_by": "owner"})
+    print("factory: %s is open again; its next round is %d." % (args.piece, top + 1))
+    return lib.EXIT.OK
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:  # FactoryError carries its own line and code
+        line = getattr(exc, "line", None)
+        sys.stderr.write((line() if callable(line) else "factory: %s" % exc) + "\n")
+        sys.exit(getattr(exc, "code", 1))

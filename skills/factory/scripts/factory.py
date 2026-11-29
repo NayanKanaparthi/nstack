@@ -37,12 +37,37 @@ COMMAND_HELP = (
     ("gate", "ask the owner a decision: open, close, sent"),
     ("check", "find agent calls that were missed or never finished"),
     ("status", "show the live board in the terminal"),
+    ("dashboard", "open the board in your browser (this computer only, read-only)"),
+    ("finish", "mark the build finished (refuses while work is open)"),
     ("preflight", "check that the machine is ready"),
     ("trace-report", "write the run's trace report"),
     ("report-card", "write the run's report card"),
     ("eval", "run and improve deterministic evals: run, show, diagnose, improve"),
     ("plain", "write plain summaries for steps that have none"),
+    ("graph", "read and check the plan graph"),
+    ("next", "list the pieces that are ready"),
+    ("loop", "show the goal loop"),
+    ("reopen", "open a piece again"),
+    ("start", "start the driver"),
+    ("drive", "run the driver"),
+    ("stop", "stop the driver"),
+    ("tests", "run the project's tests"),
+    ("roles", "show which model each role uses"),
+    ("lock", "lock the test files"),
+    ("conform", "check the build against the rules"),
+    ("notice", "send a notice to the owner"),
+    ("rules", "list the rules the kit enforces"),
+    ("guard", "block edits outside a piece's files"),
+    ("bootstrap", "check the pieces built by hand: run-check, audit"),
 )
+# One fixed table from command to file. A part that is not built yet says so, and a file added
+# later is found without changing this file (G0.2).
+SEAMS = {
+    "graph": "sched", "next": "sched", "loop": "loopview", "reopen": "loop",
+    "start": "drive", "drive": "drive", "stop": "drive", "tests": "workspace",
+    "roles": "roles", "lock": "lock", "conform": "conform", "notice": "notices",
+    "rules": "rules", "guard": "guard", "bootstrap": "bootstrap",
+}
 MODULES = {
     "run": ("agents", "agents.py"), "step": ("agents", "agents.py"), "wait": ("agents", "agents.py"),
     "gate": ("agents", "agents.py"), "check": ("agents", "agents.py"),
@@ -445,6 +470,7 @@ def _add_span_flags(p):
     p.add_argument("--notes")
     p.add_argument("--last")
     p.add_argument("--group")
+    p.add_argument("--session")
 
 
 def _plain_flags(p):
@@ -508,6 +534,8 @@ def _check_closing(status, failure_class, verdict=None):
 def _log_start(args):
     _check_kind(args.kind)
     fields = _span_fields(args)
+    if args.session:
+        fields["session"] = args.session
     if args.kind == "agent_call" and (not args.call or args.input is None):
         _fail(lib.EXIT.USAGE, "an agent call needs --call <id> and --input <prompt file>, so what it was "
               "told is on record.", "agent call without call id or input")
@@ -584,8 +612,74 @@ def _log_end(args):
     return lib.EXIT.OK
 
 
+RECORD_KINDS = lib.RECORD_KINDS
+DEPARTURE_KINDS = ("incident", "deviation")
+DEPARTURE_FIELDS = (("rule", "rule"), ("expected", "expected"), ("actual", "actual"),
+                    ("decided_by", "decided-by"), ("reason", "reason"))
+BUILDER_ACTORS = ("maker", "test-writer", "builder")
+
+
+def _is_builder(name):
+    """True for maker, test-writer, builder, with or without a suffix, in any case."""
+    text = str(name or "").strip().lower()
+    return text.startswith(BUILDER_ACTORS)
+
+
+def _call_actor(build_dir, call):
+    actor = None
+    for line in lib.raw_lines(build_dir):
+        if line.get("call") == call and line.get("kind") == "agent_call" and line.get("actor"):
+            actor = line.get("actor")
+    return actor
+VERDICT_FIELDS = (("node", "node"), ("round", "round"), ("verdict", "verdict"),
+                  ("judged_by", "judged-by"), ("started_by", "started-by"), ("pid", "pid"),
+                  ("content_hash", "content-hash"))
+
+
+def _record_fields(args):
+    """Fields of the record kinds (G0.1, G0.3). Raises a plain refusal when a field is missing."""
+    fields = {}
+    if args.kind in DEPARTURE_KINDS:
+        for name, flag in DEPARTURE_FIELDS:
+            value = getattr(args, name)
+            if value is None or not str(value).strip():
+                _fail(lib.EXIT.USAGE, "a %s needs --%s (the %s field is missing). Nothing was written."
+                      % (args.kind, flag, name), "%s without %s" % (args.kind, name))
+        for name in ("rule", "expected", "actual", "decided_by", "reason", "owner_told", "approved_by"):
+            fields[name] = getattr(args, name)
+    elif args.kind == "verdict":
+        if _is_builder(args.actor):
+            _fail(lib.EXIT.USAGE, "a builder (%s) cannot write a verdict. Nothing was written." % args.actor,
+                  "verdict written by a builder")
+        for name, flag in VERDICT_FIELDS:
+            if getattr(args, name) is None:
+                _fail(lib.EXIT.USAGE, "a verdict needs --%s (the %s field is missing). Nothing was written."
+                      % (flag, name), "verdict without %s" % name)
+        if _is_builder(args.judged_by):
+            _fail(lib.EXIT.USAGE, "a builder (%s) cannot judge a verdict. Nothing was written." % args.judged_by,
+                  "verdict judged by a builder")
+    if args.kind == "notice_sent":
+        if args.receipt is None or not str(args.receipt).strip():
+            _fail(lib.EXIT.USAGE, "a notice_sent needs --receipt (the receipt field is missing). "
+                  "Nothing was written.", "notice_sent without receipt")
+        if args.via is not None and args.via not in ("connector", "command"):
+            _fail(lib.EXIT.USAGE, "--via must be connector or command, not %s (via). Nothing was written."
+                  % args.via, "invalid --via")
+    if args.round is not None:
+        fields["round"] = args.round
+    for name in ("receipt", "via", "judged_by", "started_by", "content_hash", "reviewed_tree", "loop_stop", "result", "before"):
+        if getattr(args, name) is not None:
+            fields[name] = getattr(args, name)
+    if args.pid is not None:
+        fields["pid"] = args.pid
+    if args.sent_back is not None:
+        fields["sent_back"] = _split_list(args.sent_back)
+    return fields
+
+
 def _log_event(args):
     _check_kind(args.kind)
+    record = _record_fields(args) if args.kind in RECORD_KINDS else {}
     if args.kind == "agent_call" and not args.call:
         _fail(lib.EXIT.USAGE, "an agent call needs --call <id>, so it can be matched to its record.",
               "agent call without call id")
@@ -593,6 +687,8 @@ def _log_event(args):
     _check_closing(status, args.failure_class, args.verdict)
     _check_stop_reason(status, args.stop_reason)
     fields = _span_fields(args)
+    if args.session:
+        fields["session"] = args.session
     fields.update(_closing_fields(args))
     extra, notices = _plain_fields(args, status, args.kind)
     fields.update(extra)
@@ -605,11 +701,15 @@ def _log_event(args):
     if args.output is not None:
         messages["out"] = _read_text_input(args.output, "--output")
     build = lib.select_build(args)
+    if args.kind == "verdict" and args.call and _is_builder(_call_actor(build.dir, args.call)):
+        _fail(lib.EXIT.USAGE, "call %s was made by a builder, so a verdict cannot be written on it. "
+              "Nothing was written." % args.call, "verdict on a builder call")
     stamp = lib.now()
     end = lib.to_epoch(stamp)
     seconds = 0 if duration is None else (int(duration) if float(duration).is_integer() else duration)
     fields.update({"kind": args.kind, "actor": args.actor, "status": status, "end": stamp,
                    "start": lib.from_epoch(end - seconds), "duration_s": seconds})
+    fields.update(record)
     if args.why:
         fields["why_not_done"] = args.why
     span_id = lib.append(build.dir, fields, messages or None)
@@ -673,6 +773,12 @@ def cmd_log(argv):
     event.add_argument("--tokens-out", dest="tokens_out", type=int)
     event.add_argument("--input")
     event.add_argument("--output")
+    for flag in ("rule", "expected", "actual", "decided-by", "reason", "owner-told", "approved-by",
+                 "judged-by", "started-by", "content-hash", "reviewed-tree", "loop-stop", "sent-back",
+                 "result", "before", "receipt", "via"):
+        event.add_argument("--" + flag, dest=flag.replace("-", "_"))
+    event.add_argument("--round", type=int)
+    event.add_argument("--pid", type=int)
     _plain_flags(event)
     event.add_argument("--build")
 
@@ -720,6 +826,8 @@ def render_status(data):
         rows = []
         for agent in agents:
             piece = agent["piece_label"]
+            if piece != lib.UNRECORDED_PIECE:
+                agent = dict(agent, piece_id=None)
             if agent.get("piece_id"):
                 piece += " [%s]" % agent["piece_id"]
             last = agent["last"]
@@ -750,6 +858,7 @@ def cmd_status(argv):
     p.add_argument("--build")
     p.add_argument("--json", action="store_true")
     p.add_argument("--all", action="store_true")
+    p.add_argument("--raw-lines", dest="raw_lines", action="store_true")
     args = p.parse_args(argv)
     cfg = lib.load_config(Path(os.getcwd()))[0]
     if args.all:
@@ -765,6 +874,8 @@ def cmd_status(argv):
     build = lib.select_build(args)
     data = lib.board(build.dir, None, cfg)
     if args.json:
+        if args.raw_lines:
+            data["raw_lines"] = lib.raw_lines(build.dir)
         print(json.dumps(data, indent=2))
         return lib.EXIT.OK
     if not lib.read_build(build.dir)["spans"]:
@@ -780,11 +891,161 @@ def cmd_status(argv):
     return lib.EXIT.OK
 
 
+_DASH_BUILD_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+def cmd_dashboard(argv):
+    p = _parser("dashboard", "Open the board in your browser, on this computer only.")
+    p.add_argument("--port", default="7878",
+                   help="first port to try (default 7878; 0 lets the system pick; 1024 to 65535)")
+    p.add_argument("--no-open", action="store_true", help="print the address without opening a browser")
+    p.add_argument("--build", help="open on one build, written project/id")
+    args = p.parse_args(argv)
+    if not re.fullmatch(r"[0-9]+", args.port) or not (int(args.port) == 0 or 1024 <= int(args.port) <= 65535):
+        _fail(lib.EXIT.USAGE, "--port must be 0 or a number from 1024 to 65535.", "bad --port")
+    if args.build is not None:
+        parts = args.build.split("/")
+        if not _DASH_BUILD_RE.fullmatch(args.build) or any(part in (".", "..") for part in parts):
+            _fail(lib.EXIT.USAGE, "--build must look like project/id, for example demo/alpha.", "bad --build")
+        if not (lib.runs_root() / parts[0] / parts[1] / "trace.jsonl").is_file():
+            _fail(lib.EXIT.MISSING, "no build called %s. See the builds with: factory status --all" % args.build,
+                  "no such build")
+    path = SCRIPT_DIR.parent / "dashboard" / "server.py"
+    if not path.is_file():
+        _fail(lib.EXIT.MISSING, "the dashboard files are missing from this copy of the kit.", "dashboard files missing")
+    sys.dont_write_bytecode = True
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("factory_dashboard_server", str(path))
+    server = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server)
+    return server.run(port=int(args.port), open_browser=not args.no_open, build=args.build)
+
+
+# ---------------------------------------------------------------------------
+# factory finish
+# ---------------------------------------------------------------------------
+
+LEFTOVER_FORMAT_ERROR = 'must look like ID=reason, for example B2="not needed after all".'
+
+
+def _parse_leftovers(values):
+    """[(id, reason)] in the order given; a repeated id keeps its last reason."""
+    found = {}
+    for value in values or []:
+        ident, equals, reason = value.partition("=")
+        ident, reason = ident.strip(), reason.strip()
+        if not equals or not ident or not 1 <= len(reason) <= 200:
+            _fail(lib.EXIT.USAGE, "--leftover " + LEFTOVER_FORMAT_ERROR, "bad --leftover")
+        found.pop(ident, None)
+        found[ident] = reason
+    return list(found.items())
+
+
+def _open_work(spans, board_data):
+    """What is still open, read from the log as written: (questions, calls, pieces)."""
+    names = {piece["id"]: piece["name"] for piece in board_data["plan"]["pieces"]}
+    questions = [span.get("gate") or "Decision" for span in spans
+                 if span.get("kind") == "wait" and span.get("status") == "running"
+                 and span.get("waiting_on") == "human"]
+    calls = []
+    for span in spans:
+        if span.get("kind") in ("agent_call", "command") and span.get("status") == "running":
+            node = span.get("node") if isinstance(span.get("node"), str) else None
+            name = names.get(node)
+            if not name or name in (lib.UNRECORDED_PIECE, lib.NO_PLAIN_NAME):
+                name = lib.role_label(span.get("actor"))
+            ident = span.get("call") if isinstance(span.get("call"), str) and span.get("call") else span["span_id"]
+            calls.append({"id": ident, "node": node, "name": name})
+    pieces = [{"id": piece["id"], "name": piece["name"], "label": piece["state_label"]}
+              for piece in board_data["plan"]["pieces"]
+              if piece.get("planned", True) and piece["state"] != "done"]
+    return questions, calls, pieces
+
+
+def cmd_finish(argv):
+    p = _parser("finish", "Mark the build finished. It refuses while a question, a call or a piece is "
+                          "still open, unless you give a reason for each one you are leaving.")
+    p.add_argument("--build", help="the build, written project/id (default: the current build)")
+    p.add_argument("--leftover", action="append", metavar="ID=REASON",
+                   help="leave one open call or piece as it is and record why (1 to 200 characters)")
+    p.add_argument("--plain", help="one plain sentence for the log (default: a fixed sentence)")
+    args = p.parse_args(argv)
+    leftovers = _parse_leftovers(args.leftover)
+    build = lib.select_build(args)
+    notices = []
+    with lib.transaction(build.dir) as tx:
+        spans = tx.read()["spans"]
+        if lib._finish_marker(spans) is not None:
+            print("%s/%s was already marked finished." % (build.project, build.id))
+            return lib.EXIT.OK
+        stamp = lib.now()
+        board_data = lib.board(build.dir, stamp)
+        questions, calls, pieces = _open_work(spans, board_data)
+        known = {item["id"]: "call" for item in calls}
+        known.update({item["id"]: "piece" for item in pieces if item["id"] not in known})
+        for ident, _reason in leftovers:
+            if ident not in known:
+                _fail(lib.EXIT.USAGE, "--leftover names %s, which is not open in this build." % ident,
+                      "--leftover names something not open")
+        given = {ident for ident, _reason in leftovers}
+        covered = {item["id"] for item in pieces if item["id"] in given}
+        still = ([("question", name, None, "answer it in the conversation first") for name in questions]
+                 + [("call", item["id"], item["name"], "still running") for item in calls
+                    if item["id"] not in given and item["node"] not in covered]
+                 + [("piece", item["id"], item["name"], item["label"]) for item in pieces
+                    if item["id"] not in given])
+        if still:
+            lines = ["factory: this build cannot be finished yet. Still open:"]
+            for kind, ident, name, tail in still:
+                lines.append("  %s %s%s: %s" % (kind, ident, "" if name is None else " (%s)" % name, tail))
+            lines.append('Close them, or give a reason for each one you are leaving: --leftover ID="why"')
+            _fail(lib.EXIT.NO, "\n".join(lines)[len("factory: "):], "build still has open work")
+        count = len(leftovers)
+        plain, source = "The build was marked finished.", "auto"
+        if count:
+            plain = "The build was marked finished with %s left open." % (
+                "1 thing" if count == 1 else "%d things" % count)
+        if args.plain is not None:
+            fields, notices = lib.closing_plain_fields(
+                "done", "feature", args.plain, None, None,
+                lib.plain_words_of(lib.lenient_config(Path(os.getcwd()))))
+            if fields.get("plain"):
+                plain, source = fields["plain"], fields["plain_source"]
+        # a marker never reads as older than the work it closes, even when this computer's clock is behind
+        latest = max([lib.to_epoch(span.get("event")) for span in spans
+                      if lib.to_epoch(span.get("event")) is not None] or [0])
+        end = lib.from_epoch(max(lib.to_epoch(stamp), latest))
+        for span in spans:
+            if span.get("kind") == "phase" and span.get("status") == "running":
+                closing = {"span_id": span["span_id"], "kind": "phase", "status": "done", "end": end}
+                start = lib.to_epoch(span.get("start"))
+                if start is not None:
+                    closing["duration_s"] = max(0, int(lib.to_epoch(end) - start))
+                tx.add(closing)
+        record = {"status": "done", "end": end, "plain": plain, "plain_source": source,
+                  "leftovers": [{"id": ident, "kind": known[ident], "reason": reason}
+                                for ident, reason in leftovers]}
+        features = [span for span in spans if span.get("kind") == "feature"]
+        if features:
+            tx.add(dict(record, span_id=features[-1]["span_id"]))
+        else:
+            started = tx.read()["meta"].get("started")
+            tx.add(dict(record, kind="feature", actor="orchestrator",
+                        start=started if lib.to_epoch(started) is not None else end))
+    for notice in notices:
+        print(notice, file=sys.stderr)
+    print("Finished %s/%s." % (build.project, build.id) if not leftovers else
+          "Finished %s/%s. Left open: %d, reasons recorded." % (build.project, build.id, len(leftovers)))
+    return lib.EXIT.OK
+
+
 # ---------------------------------------------------------------------------
 # dispatch
 # ---------------------------------------------------------------------------
 
 LOCAL = {"init": cmd_init, "new": cmd_new, "phase": cmd_phase, "log": cmd_log, "status": cmd_status}
+LOCAL["dashboard"] = cmd_dashboard
+LOCAL["finish"] = cmd_finish
 
 
 def print_help(stream):
@@ -793,6 +1054,19 @@ def print_help(stream):
     for name, text in COMMAND_HELP:
         stream.write("  %-13s %s\n" % (name, text))
     stream.write("\nRun 'factory <command> --help' for the flags of one command.\n")
+
+
+def _dispatch_seam(command, module_name, argv):
+    filename = module_name + ".py"
+    if not (SCRIPT_DIR / filename).is_file():
+        _fail(lib.EXIT.USAGE, "'%s' is not installed (missing scripts/%s)" % (command, filename),
+              "command is not installed")
+    try:
+        module = importlib.import_module(module_name)
+    except ImportError as exc:
+        _fail(lib.EXIT.USAGE, "'%s' could not be loaded (%s)" % (command, exc), "module could not be loaded")
+    code = module.main(list(argv))
+    return lib.EXIT.OK if code is None else int(code)
 
 
 def _dispatch_module(command, argv):
@@ -808,9 +1082,24 @@ def _dispatch_module(command, argv):
     return lib.EXIT.OK if code is None else int(code)
 
 
+def _hand_gate(argv):
+    """A launch for a plan piece needs the driver, or --by-hand with a reason (G2.6)."""
+    if not (SCRIPT_DIR / "drive.py").is_file():
+        return None, argv
+    return importlib.import_module("drive").hand_gate(argv)
+
+
 def _run(command, argv):
+    if command == "run":
+        code, argv = _hand_gate(argv)
+        if code is not None:
+            return code
     if command in READS_CONFIG:
         lib.load_config_full(Path(os.getcwd()))
+    if command in SEAMS:
+        return _dispatch_seam(command, SEAMS[command], argv)
+    if command == "run" and "--role" in (argv[:argv.index("--")] if "--" in argv else argv):
+        return _dispatch_seam("run --role", "roles", list(argv))
     if command in LOCAL:
         return LOCAL[command](argv)
     return _dispatch_module(command, argv)

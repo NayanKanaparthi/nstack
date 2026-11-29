@@ -1,0 +1,355 @@
+# Factory reference
+
+
+The full command, settings and rule reference. Start with README.md; you only need this page to change settings, contribute, or run commands by hand.
+
+A build process for coding agents, as a Claude Code skill plus a small set of command line tools. You hand it a goal. It plans, has the plan reviewed, writes the tests first, builds piece by piece with a maker and a separate checker, and stops at two gates where only you decide. Two words you will see often: **spec-first** means the written plan (what to build and how to tell it is done) comes before any code, so a login form starts as "a user can sign in with an email and password", not as code. **Multi-agent** means several separate AI agent sessions each do one job (plan, build, check) instead of one session doing everything. Everything it does goes into one log, and a script turns that log into a report card.
+
+Version 0.1.0.
+
+## What it does
+
+- Runs one process on any project: intake, plan, plan review, approval gate, tests first, build loop, integration, end to end checks, release approval gate, release, retro.
+- Keeps maker and checker apart, and asks a different vendor to review the plan and the final diff. [on trust]
+- Logs every agent call and command to an append-only log (new lines are only ever added at the end, old lines are never edited, like a ship's log). Logging is done by the tools, not typed by hand.
+- Catches gaps: a check compares the calls that were planned with the calls that were logged. [enforced by code]
+- Asks plain questions at the gates, and notifies you only through channels you configured. The gate command refuses ids and questions over 300 characters. [enforced by code] The one sentence why and the five question limit are asked of the agents. [on trust]
+- Computes bottlenecks and a short report card from the log, with no model call.
+- Shows the board in a terminal (`factory status`) or in your browser (`factory dashboard`), and closes a build with `factory finish`.
+
+Rule labels. Every rule the docs state is marked `[enforced by code]` (a named test in this kit fails if the rule breaks) or `[on trust]` (an instruction to the agents that no code checks). The table and the list under Known limits name each one.
+
+Project specifics (tests, eval metrics, release steps, optional rules file) live in a settings file, not in the kit.
+
+## What ships in this release: the engine
+
+Until now the kit only logged what the orchestrator did. This release adds an engine that runs the plan itself. Everything in this list was built piece by piece, checked by a separate model, merged, and the full test suite was green. The label on each line says how it is kept; the tests that prove each one are listed under "Rules the engine enforces" in Known limits.
+
+- **The driver.** `factory.py drive` reads the plan, finds the pieces that are ready, starts them side by side up to a hard limit of three helpers, and runs build, check, fix rounds on each piece until its written pass tests pass or a stop rule fires. Pieces that depend on others wait for them. A single driver never runs more than three at once, and `factory run` refuses a fourth live helper. [enforced by code] That several drivers on one machine together stay at three is [on trust].
+- **Each piece gets its own copy** of the project, and may change only the files the plan gives it. A change outside them sends the round back.
+- **The kit judges first.** The pass tests run before any checker is asked. A round that misses a test goes straight back to the builder with the failing lines. A checker's "approved" counts only when every criterion is marked passed. [enforced by code]
+- **Stop rules.** A piece stops at its round limit, its time limit, after two rounds with no progress, when the checker gives no readable answer, or when outside help is needed and cannot start. Then the driver asks you one plain question. You can allow more rounds, stop the piece, or change a criterion.
+- **Tests first, then locked.** For a piece with a test writer, the tests are written before the builder starts, and the kit records a fingerprint of each test file. If a locked test changes, the piece stops before any agent runs. [enforced by code]
+- **Merge only after the project's tests pass.** Approved work is merged by the kit, the fast tests run again, and a failure sends the piece back and holds the pieces that wait on it. [enforced by code]
+- **Survives restarts.** Start the driver again after a crash or a stop: rounds that already have a verdict do not run twice, and a call whose process is gone is closed as stopped. `factory.py stop --driver` stops it on purpose.
+- **Models picked by role.** `factory.py run --role <role>` builds the launch from your settings. The kit picks the most capable model that answers a short test, outside checks stay with another company than the builder, and a builder that failed twice moves up one level. A typed model is refused; a different one needs `--override-model` and a written reason. [enforced by code]
+- **Free or data-keeping models run text only.** A model marked `free` or `keeps_data` runs only on a runner whose text-only mode is verified, in a new empty folder, with a prompt that passes the privacy scan. Otherwise the launch is refused. A missing mark, a misspelled mark, or a mark that is not true or false is refused too. The example settings keep OpenCode unverified, so the kit refuses to run a free model there until you verify a tool-free command yourself. [enforced by code]
+- **The record shows the model that really ran** when the runner reports it, and says `not observable` when it does not. A difference from the plan is written as a departure.
+- **A tamper-evident record.** Each line carries a fingerprint of the line before it. `factory check` names the first changed or hand typed line. Edited and hand typed lines are found. [enforced by code] The count of lines written before this release, reported as not verified, is [on trust].
+- **Release steps wait** for the release decision to be answered yes for this exact commit, and for green tests on that commit. [enforced by code]
+- **Popups only for decisions.** A desktop notice fires only when a real decision is open.
+- **One privacy list.** The kit's scan and the public export check read their patterns from one list.
+- **`factory.py conform`** compares the plan with what happened and counts the facts: helpers open at once, pieces started before their dependency was approved, calls not started by the driver, files outside a piece's ownership, locked tests changed, and rule departures nobody explained.
+- **The bootstrap audit.** `factory bootstrap audit` checks the pieces that were built by hand before the engine existed.
+- **`factory.py reopen <piece> --reason "why"`** answers a stopped piece, or opens a finished one again. The round count carries on.
+- **`factory.py loop`** prints, per piece, each round, which criteria passed or failed, what was sent back and why the loop ended, plus what runs side by side.
+
+## Not yet: planned for the next release
+
+These are not in this release. Do not rely on them.
+
+- **The command guard (not yet).** A guard that blocked risky commands by reading the command text was bypassed by shell syntax, so it was not shipped. A sandbox approach is planned instead. `factory.py guard` is not installed and agents are not stopped from running risky commands by code.
+- **Notices sent by command (not yet).** The kit does not send you a message when a piece finishes. `factory.py notice` is not installed.
+- **The page's loop view (not yet).** The dashboard does not show rounds, sent back text or what runs side by side. Use `factory.py loop` in the terminal.
+- **Joining the guard into the engine (not yet).** The guard does not ride on the helpers the driver launches.
+- `factory.py rules` (the single list of rules) is also not installed yet. The rule list in these docs is kept by hand and checked by the doc tests.
+
+## Where you still have to trust the process
+
+- The older path, `factory run --actor ... --model ...`, in settings that have no `models` list, launches as it always did: no free-model guard, no role check. The engine uses only the role path, which is strict. [on trust]
+- Anything that needs a guard inside your own Claude Code session is on trust. The kit cannot stop your session or the orchestrator from running a risky command. [on trust]
+- The model checks reach only what the runner reports. A runner that does not name its model is recorded as `not observable`.
+- An owner-approved departure from the rules can still explain some later events in the bootstrap audit (a known gap, listed under Known limits).
+
+## Quick start: let the factory run a plan
+
+You need a git project, one main agent tool signed in, and ideally a second company's model for the outside checks (see "Set up your models").
+
+1. **Settings.** In the project folder run `factory init`, then open `factory.json` and set three things.
+   - `tests.fast.cmd`: the command that runs your quick tests, with its `timeout_s`. The kit runs it before and after every merge.
+   - `models`: one entry per model, each with `name`, `runner`, `company`, `level` (a number, higher is more capable), and the marks `free` and `keeps_data`, each exactly `true` or `false`. A model from a free tier that may keep what you send gets `"free": true, "keeps_data": true`.
+   - `roles`: for `planner`, `maker`, `checker`, `plan-reviewer`, `test-writer`, `stuck-diagnosis` and `final-reviewer`, give the `runner`, a `model` that is in your `models` list, and an `effort`. Outside roles must name another company than the maker.
+   - Under `runners`, each runner needs a `text_only_cmd` and `"text_only_verified": true` only if you have confirmed that command cannot edit files or run commands. A free or data-keeping model is refused on a runner without it.
+   - Check it: `factory.py roles check` and `factory preflight`. Two different files are read here. The engine takes roles and models from `factory.json`. Preflight checks the runners in the machine file (`machine.example.json` shows the shape), so it may warn that it ignores the `models` list. That warning is expected and does not mean the engine ignores it.
+2. **The plan.** Put `GOALS.md` and `GRAPH.yaml` in your plan folder (start from `templates/GRAPH.engine.yaml` and `templates/GOALS.engine.md`; the older `GRAPH.yaml` and `GOALS.md` templates are for the hand-run process and lack the engine fields). In `GOALS.md`, each criterion is a row of an `Id | In plain words | Proof` table. The id must look like `G<number>.<number>`, for example `G1.1`; other shapes such as `AC1` or `GQ.1` are rejected. In `GRAPH.yaml`, each piece lists `depends_on`, `owns_files`, `test_files`, `criteria` (ids from `GOALS.md`), `check_cmd` (the command whose result lines show which criteria pass), `max_rounds`, `max_minutes`, `no_progress_rounds`, and the roles `tests_by`, `maker` and `checker`. Every criterion belongs to exactly one piece, and two pieces that can run at the same time may not own the same file. Check it: `factory.py graph check`.
+3. **Start the build.** `factory new <build-id> --title "..." --from-graph <plan folder>/GRAPH.yaml`. Only after `factory new` can you run `factory.py next --json` to see which pieces are ready, running or waiting (before it, there is no build selected and the command exits 3).
+4. **Run it.** `factory.py drive` runs in the foreground and prints one plain line when it ends. It ends with exit 0 when every piece is done, 3 when everything left is waiting for you, and 4 when you ran `factory.py stop --driver`. `factory.py start` runs the same driver in the background. Watch with `factory status`, `factory.py loop` or `factory dashboard`.
+5. **Answer a stopped piece.** When a piece hits a stop rule, the driver opens one question on it and the piece, and every piece that waits on it, stays stopped. The driver then ends with exit 3. To give the piece another go, run `factory.py reopen <piece> --reason "why"` (it needs a reason, and it carries the round count on), then run `factory.py drive` again. To stop the piece for good, leave it stopped and close the question with `factory gate close <id> --answer "..."`.
+6. **Check what happened.** `factory.py conform` compares the plan with the record. `factory check` also verifies the record's fingerprints. When all pieces are done, run `factory finish`.
+
+The release gate stays yours: no release step runs until you have said yes for the exact commit and the tests on it are green. [enforced by code]
+
+## Commands
+
+`init`, `new`, `phase`, `log`, `run`, `step`, `wait`, `gate`, `check`, `status`, `dashboard`, `finish`, `preflight`, `trace-report`, `report-card`, `plain` and `eval` (`eval run`, `eval show`, `eval diagnose`, `eval improve`).
+
+`log end`, `log event`, `run` and `step` take `--plain` (a one to three sentence summary in plain words), `--stop-reason` (`on_purpose`, `usage_limit`, `stuck`, `error`), and `--next-step`; `run` also takes `--plain-file` and `--group`. `factory plain` writes summaries for steps that have none (`--dry-run`, `--limit`, `--timeout`, `--fallback-only`). `factory new --from-graph` writes `plan.json` from the graph's `stages:` block, and `--stop-plain "GATE B=Release decision"` names a deadline in plain words. `gate open --node <piece>` ties a question to a piece.
+
+Engine commands (this release): `graph check`, `next`, `loop`, `start`, `drive`, `stop`, `reopen`, `tests`, `roles` (`roles check`, `roles resolve`), `run --role`, `conform` and `bootstrap` (`run-check`, `audit`, `tests-first`). Run any of them with `--help` where it has one. Not installed yet: `notice`, `rules`, `guard`; each says `is not installed` and does nothing.
+
+`factory finish` closes a build: `factory finish --build demo/alpha` names the build (without it, the newest one), `--leftover B2="not needed after all"` gives a reason for each call or piece you leave open on purpose (repeat it for more than one), and `--plain "..."` sets the one plain sentence shown for the close. An open question to you can never be a leftover. When something is still open and has no reason, the command prints what is open, writes nothing and exits with 1. It does not refuse when `factory check` fails; run `factory check` first. [on trust]
+
+## Dashboard
+
+`factory dashboard` opens the board in your browser: what needs you first, one plain sentence about where the build is, the plan as stages, and a card for every piece. Select a card to see what each attempt did. It reads the same logs as `factory status`, from the Factory home (`$FACTORY_HOME`, or `~/.factory`), and it updates by itself while agents work: every 3 seconds while a build is moving, every 10 seconds when it is quiet (both numbers are the author's picks). Leave it open next to your session.
+
+It runs on this computer only (`127.0.0.1`), changes nothing, and cannot answer a question for you: decisions still happen in your Claude Code session. Ids, models and raw notes stay hidden until you turn on `Show technical details` in a panel. The first time you open it in a browser tab it plays a short intro (about 1.5 seconds, the author's pick); click or press any key to skip it. It does not play when your system asks for reduced motion.
+
+Credit line. The dashboard shows a small credit line, `factory · by Nayan Kanaparthi`, in the bottom left corner of every view. It links to the project repo. The intro also says `by Nayan Kanaparthi`. This is there by the author's choice, and it is the only personal detail the dashboard shows.
+
+Flags: `factory dashboard --port 7878` picks the first port to try (7878 is the default, the author's pick; if it is taken, the next free one is used and the command says which), `factory dashboard --no-open` prints the address without opening a browser, `factory dashboard --build demo/alpha` opens on one build. Stop it with Ctrl-C. The dashboard is read-only and local. [enforced by code]
+
+What stays out, on purpose: answering a question or approving a gate from the page, reaching it from another computer (no sign-in, no sharing link), instant push updates (it asks for changes every few seconds), charts, search, filters, history across builds, settings, running it as a background service, and any model call, network call or tracking.
+
+## Evals
+
+An eval is a small quiz for your program: a list of inputs with the answer you expect, and a score for how many it got right. Evals are optional and only matter when the build changes what a program picks, ranks or says.
+
+**1. The example file.** An eval set is a JSONL file ("JSON Lines": a plain text file with one JSON object per line, no commas between lines). Each line is one example, for instance `{"id": "e1", "input": "hello", "expected": "HELLO", "tags": ["greeting"]}`. `id` and tags use letters, digits, dot, dash and underscore. `input` and `expected` can be any JSON value.
+
+**2. The settings.** Declare the set in the project's `factory.json` under `evals.sets`:
+
+- `id`: the name you type in `factory eval run <id>`.
+- `file`: the example file, relative to the project folder.
+- `cmd`: the command that reads one input on stdin and prints one answer.
+- `example_timeout_s`: seconds each example may take (a number you choose).
+- `scorer`: how an answer is marked, always an object with a `type`: `{"type": "exact"}` (answer must equal the expected text), `number`, `contains` (expected text appears in the answer) or `json_field`.
+- `targets`: the scores you want, written like `">=0.9"`. `accuracy` is the share of examples right. `p95_s` is a percentile timing: sort all example times from fastest to slowest and take the one 95% of the way up, so `"<=2"` means 19 of 20 examples finished within 2 seconds. `cost_per_example` is the average cost.
+
+**3. A complete example that works.** Save the lines below as `evals.jsonl` in your project folder:
+
+```
+{"id": "e1", "input": "hello", "expected": "HELLO", "tags": ["greeting"]}
+{"id": "e2", "input": "world", "expected": "WORLD", "tags": ["greeting"]}
+```
+
+Then in `factory.json`, replace `"evals": {"metrics": [], "sets": []}` with:
+
+```
+"evals": {"metrics": [], "sets": [
+  {"id": "upper", "file": "evals.jsonl", "cmd": "tr a-z A-Z",
+   "example_timeout_s": 10, "scorer": {"type": "exact"},
+   "targets": {"accuracy": ">=0.9"}}
+]}
+```
+
+Start a build with `factory new demo --title Demo`, then run `factory eval run upper`. It prints `2 of 2 passed, accuracy 1.0000 (target >=0.9 met)`. (`tr a-z A-Z` is a standard Unix program that upper-cases its input, so no model is needed to try this.)
+
+**Other settings.** A program can print `factory-cost: 0.01` on stderr to report what an example cost; `evals.cost_unit` (default `USD`) only changes how it is printed. `evals.improve` (`max_rounds`, `max_minutes`, `stall_rounds`) bounds the optional improve loop, which asks an agent to try fixes when a target is missed. The limits are yours to set; the kit does not pick a number for you. `factory eval run <set id>` scores every example, writes new files under the build's `evals/` folder, and shows up on the report card and in `factory status`. A missed target is information for the owner, not a release block by itself. `templates/EVALSET.jsonl` is a one-line example file.
+
+**Held-out set.** If you tune a program against an eval set, keep a second set aside that you never look at while tuning, and score on it only at the end. That second set is the held-out set. It tells you whether the program really got better or just learned the first set (like a student who memorized last year's exam).
+
+## Install
+
+Requirements: Python 3.9 or newer, standard library only. Git. The agent CLIs the default settings require: `claude`, `codex` and `opencode` (`ollama` and `cursor` are optional). See "Set up your models" below if you have only one of them. If one is missing, preflight reports `Not ready`. Change `vendors` and `roles` in `factory.json` to fit what you have.
+
+1. Copy this folder to `~/.claude/skills/factory` (or link it there).
+2. In a project folder, run `python3 ~/.claude/skills/factory/scripts/factory.py init`. This writes `factory.json`.
+3. Optional, once per machine: copy `machine.example.json` to `~/.factory/config.json` for private settings (notification command, runner locations). Set `FACTORY_HOME` to use a different folder.
+4. Start of day: `python3 ~/.claude/skills/factory/scripts/factory.py preflight`.
+5. In Claude Code, run `/factory` and describe what you want built.
+
+The tools never change Claude Code configuration files.
+
+## Set up your models
+
+You do not need every tool. You need one main tool where the builder runs, and it works best when a second source from another company does the checking. Terms: a **model** is the AI program an agent runs on. A **runner** is the command line program that starts a model (`claude`, `codex`, `opencode`, `ollama`). A **free model** is one that its provider offers at no charge; check the provider's own terms, because it may keep what you send. This guide has not tested any model. Every model name below is either a placeholder you replace or an example you check first. A **local model** runs on your own computer through a program such as Ollama.
+
+Use outside models as text only: hand them a file to read and ask for an answer in words. Do not let them edit files or run commands in your project.
+
+### 1. Sign in to one main tool
+
+Pick one tool you already have and follow its own sign-in steps. For Codex, `codex login` is the command to try; for Claude Code, start `claude` and follow what it asks. Check with the tool's own help if a step differs on your version. One is enough to start. With both, one builds and the other checks.
+
+### 2. Add free models with OpenCode (no key)
+
+OpenCode is a program that reaches many models through one command. Install it by following its own install page; this kit does not install tools for you. Then run `opencode models` to see the list of models your install offers. Whether a model on that list is free, needs a key or needs sign-in is for you to read from your own list and the provider's terms.
+
+Try one in an empty folder, because `opencode run` starts an agent that may use tools: `opencode run -m <model from your list> "Say ok"`. Replace `<model from your list>` with a name copied from the output of `opencode models`. If it answers, use it; if it does not, pick another. Do the same for a model for quick decisions, and ask it non-private questions only.
+
+A free model's provider may keep what you send. So the kit refuses to send them private material unless the call is marked `--non-private` and the input passes the kit's scan. [enforced by code]
+
+### 3. Optional: an OpenRouter key
+
+OpenRouter is a separate service that has its own terms and pricing; read them first. If you already have a key, `opencode auth login` is the command to try. Follow what it asks and see which models then show in `opencode models`. The kit has no separate OpenRouter setting; it reaches any such model through OpenCode.
+
+### 4. Optional: local models with Ollama
+
+Ollama runs models on your computer. Install it from its own site. Run `ollama list` to see what you already have, or pick a model on Ollama's site and check its size before you pull it. As an example only, `ollama pull qwen3:14b` fetches the model the author uses; model downloads can be many gigabytes, so check the size first. Use your own pick if you prefer. A model that runs on your computer does not send your text to its maker while you run it; confirm that for your own setup before you rely on it for private material.
+
+### 5. Tell the kit what you have
+
+Edit `vendors` and `roles` in `factory.json`, then run `factory preflight`. `vendors.required` lists the programs that must be installed. `roles` says which model does which job. Each block below names only the keys it changes; paste it over the same keys in your `factory.json`. Every `model` value in the blocks is a placeholder in capitals: replace each one with a name from your own tool's model list (for example the output of `opencode models`), then run `factory preflight`, which sends a real one-line request to each model and shows whether it answered. The blocks are not ready to run until you have done that. They do load and pass the kit's settings check, which looks at the shape of the settings and the company behind each model, not at whether a model exists or answers. The check refuses an outside role that names the maker's company. [enforced by code]
+
+**Only Claude Code** (Claude does the planning, building and checking; a model from your OpenCode list and a local model are the outside checks):
+
+```json
+{
+  "vendors": {"required": ["claude", "opencode"], "optional": ["ollama", "cursor"]},
+  "roles": {
+    "planner": {"runner": "claude", "model": "PICK-A-CLAUDE-MODEL-FROM-YOUR-LIST", "effort": "medium"},
+    "maker": {"runner": "claude", "model": "PICK-A-CLAUDE-MODEL-FROM-YOUR-LIST"},
+    "checker": {"runner": "claude", "model": "PICK-A-CLAUDE-MODEL-FROM-YOUR-LIST"},
+    "plan-reviewer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS", "effort": "high",
+                      "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
+    "test-writer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS",
+                    "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
+    "final-reviewer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS",
+                       "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]}
+  }
+}
+```
+
+**Only Codex** (Codex does the planning, building and checking; a model from your OpenCode list and a local model are the outside checks):
+
+```json
+{
+  "vendors": {"required": ["codex", "opencode"], "optional": ["ollama", "cursor"]},
+  "roles": {
+    "planner": {"runner": "codex", "model": "PICK-A-CODEX-MODEL-FROM-YOUR-LIST", "effort": "medium"},
+    "maker": {"runner": "codex", "model": "PICK-A-CODEX-MODEL-FROM-YOUR-LIST"},
+    "checker": {"runner": "codex", "model": "PICK-A-CODEX-MODEL-FROM-YOUR-LIST"},
+    "plan-reviewer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS", "effort": "high",
+                      "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
+    "test-writer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS",
+                    "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
+    "final-reviewer": {"runner": "opencode", "model": "opencode/PICK-A-MODEL-FROM-OPENCODE-MODELS",
+                       "fallback": [{"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST"}]},
+    "summaries": {"runner": "ollama", "model": "PICK-A-LOCAL-MODEL-FROM-OLLAMA-LIST", "fallback": []}
+  }
+}
+```
+
+A warning that matters: with a single paid company, the outside check of private code can only come from a local model, because a free model's provider may keep what it is sent. The kit refuses to send private material to the free model, so for private work move the `ollama` entry to the first place in those three roles.
+
+### Who does what
+
+| Job | Use | Effort | If it is not available | Does the kit enforce it today? |
+|---|---|---|---|---|
+| Planning | The strongest model you have | medium | The next strongest. Ask the owner before going lower. | On trust |
+| Building | A solid coding model from your main tool | the tool's default | The same company's stronger model after two failed tries | On trust |
+| Checking by another company | A model from a different company than the builder | high | The next outside company: an OpenCode free model, then a local model. Never the builder's company. When none is left, stop and ask the owner. | The settings check refuses a same-company fallback (enforced by code). Which model really runs: on trust |
+| Quick decisions | A free model from the `opencode models` list, non-private questions only | default | Your checking model | On trust |
+| Routine work: summaries, formatting | A free or local model | low | The kit's built-in plain wording (`factory plain --fallback-only`) | `factory plain` reads the `summaries` role from settings (enforced by code). Everything else: on trust |
+
+Today the kit checks your settings and tests that each model answers. It does not choose the model when an agent starts: the session that starts the agent types it. So the split above is on trust until the model picker ships.
+
+The model picker has now shipped for the engine path. With `factory.py run --role <role>` and with `factory.py drive`, the kit reads the role from your settings, picks the most capable model on the `models` list that answers a short test, keeps outside checks with another company than the builder, and refuses a typed model. The older `factory run --actor ... --model ...` path still takes whatever model is typed when your settings have no `models` list. [on trust]
+
+## How a run goes
+
+1. `factory preflight` checks settings, the log folder, every model your roles use, the vendors, that the machine stays awake and that notifications reach you.
+2. `factory new <build-id> --title "..."` starts a build and its log.
+3. The orchestrator writes the plan from `templates/`, a reviewer from another vendor checks it, and you answer a short list of plain questions at GATE A. [on trust]
+4. A test writer writes failing tests. Their hashes are recorded in `TESTLOCK`. Makers cannot change them. [on trust]
+5. Each piece is built by a maker and judged by a checker, in a loop, with breakers (automatic stops that fire when a piece is stuck, for example the same check failing twice). [on trust]
+6. Integration, end to end checks and (for projects that need them) evals run through `factory step`.
+7. You approve the release candidate at GATE B. Nothing is pushed, published or merged before then. [on trust]
+8. `factory trace-report` and `factory report-card` show where the time went. `factory status` shows the board at any moment.
+9. `factory finish` marks the build finished. It refuses while a call or a piece is still open, unless you give a reason for each one. Until then the board never says "Finished". The command does not check the record: it still finishes when `factory check` reports problems, so the orchestrator must run `factory check` first. [on trust]
+
+Commands: `init`, `new`, `phase`, `log`, `run`, `step`, `wait`, `gate`, `check`, `status`, `dashboard`, `finish`, `preflight`, `trace-report`, `report-card`. Run any of them with `--help`.
+
+Numbers in this kit (3 plan review rounds, 5 questions per gate, a 480 second wait, summary lengths) are the author's choices, not rules of nature. Most are settings you can change in `factory.json`.
+
+## Files
+
+- `SKILL.md`: the `/factory` command text.
+- `PROCESS.md`: the process in detail.
+- `factory.example.json`: the project settings file.
+- `machine.example.json`: the private machine settings file.
+- `templates/`: plan and packet templates.
+- `dashboard/`: the local dashboard behind `factory dashboard`: a small server and one web page, no dependencies.
+- `scripts/`: the tools. `tests/`: their tests, using synthetic data only.
+
+## Known limits
+
+1. An in-session sub-agent beyond the first tries seeded from the plan is on record only if the orchestrator logs it. The check cannot know an agent existed if both the log call and the add call were forgotten.
+2. Built and proven on one machine, running macOS.
+3. The sleep check and the desktop notification are macOS only. On other systems they report `not checked` or count as not delivered.
+4. Preflight cannot read remaining credit. It sends a real one-line request and reports whether the model answered.
+5. In-session sub-agents are logged by two short commands, not by a hook. `factory check` is what catches a missed one.
+6. The dashboard is read-only and local. It cannot answer decisions, it cannot be reached from another computer, and it checks for changes every few seconds rather than instantly. `factory status` shows the same board in a terminal.
+7. Only secret-looking values (API keys, tokens, passwords) in a wrapped program's output are replaced before anything is shown or saved. Other personal data, such as an email address, is kept as the program printed it, in the saved output and in `factory status`. Do not wrap programs whose output holds personal data you would not want stored.
+   A related limit: a single line longer than 1 MB with no line break is not saved at all: it is replaced by a short note saying how big it was, because it cannot be checked safely while it streams.
+8. Evals run one example at a time and are scored by a fixed formula only; no model does the scoring. The improve loop is small: it changes project code only, one change per round, and keeps a change only if the tests and evals still pass. Improve-loop privacy limit: the kit never hands example text to the research agent, but that agent has file tools and may search the web, and keeping it out of your eval files is an instruction in its prompt that the kit cannot enforce. If your eval inputs must never leave this machine, do not run the improve loop.
+9. Known gaps in this release, accepted and written down:
+   - The older `factory run --actor maker --node <piece>` form still goes through without a departure on the record, and typing `FACTORY_STARTED_BY=drive` by hand passes the driver check. The plan comparison (`factory.py conform`) flags calls not started by the driver, but nothing blocks them.
+   - An owner-approved departure can still explain some later events in the bootstrap audit (seven cases found, three possible with ordinary records). It guards only the pieces built by hand, and approvals exist only for the first piece.
+   - `factory.py run --role=maker` (with an equals sign) does not reach the role path; write `--role maker`.
+   - When the project has no working fast-test command, the tests line shows a bare exit 127 instead of saying so plainly.
+   - Restarting the driver on a stop nobody has answered asks the question again and writes another stop line.
+   - Locking is done by the engine. `factory lock` only lists the locks recorded for a build (piece, file, short hash). It is read-only and changes nothing.
+   - The dashboard test for the default port fails when that port is busy, and a few older tests can fail under heavy machine load. Run them again on a quiet machine.
+
+### Rules the code enforces
+
+Each row is a rule marked `[enforced by code]` in these docs. The second column is the name of a test in `tests/` that passes today and would fail if the rule broke.
+
+| Rule | Test that proves it |
+|---|---|
+| An outside role (plan reviewer, test writer, stuck diagnosis, final reviewer) cannot name a model from the maker's company, in its own settings or in its fallback list. | `test_T_TN_14_outside_roles_cannot_fall_back_to_maker_company` |
+| `factory finish` refuses while a question, a call or a piece is still open, and writes nothing when it refuses. | `test_T_TN_08_finish_refuses_questions_calls_and_pieces_atomically` |
+| A build is shown as "Finished" only after `factory finish`, never because all pieces are done. | `test_T_TN_05_all_done_is_not_finished_without_marker` |
+| A model that may keep what it is sent gets a call only when it is marked `--non-private` and the input is public or passes the scan. | `test_run_data_retention_rule` |
+| A prompt typed only on the command line is refused: an agent call needs `--call` and an `--input` file. | `test_run_rejects_uncaptured_agent_but_supports_commands_and_missing_program` |
+| A gate question that holds ids, is empty or is longer than 300 characters is refused, and nothing is logged. | `test_gate_rejects_ids_empty_missing_long_and_id_recommendation` |
+| `factory check` reports calls that were planned and never logged, duplicates and unplanned calls. | `test_check_missing_duplicate_unplanned_and_late_fixes` |
+| The dashboard answers only GET and HEAD, so it cannot change anything. | `test_T_DB_13_all_write_methods_are_read_only` |
+| The dashboard refuses a request whose `Host` is not this computer's own address. | `test_T_DB_14_host_header_is_exact` |
+| `factory plain` needs the `summaries` role from your settings and refuses without it. | `test_T_PG_25_to_32_plain_rewriter_is_append_only_bounded_and_idempotent` |
+
+### Rules on trust
+
+These rules are instructions to the agents. No code stops an agent that breaks them, and nothing checks afterwards unless you read the log. Each one is marked `[on trust]` where the docs state it.
+
+1. A model from a different company than the maker reviews the plan, writes the tests, diagnoses stuck pieces and reviews the final change. The settings check refuses a same-company fallback, but the kit does not pick or verify the model that really ran. On the engine path it does pick the model, and it records the model the runner reports; the older hand path stays as described here.
+2. Maker and checker are never the same session.
+3. Makers cannot change locked tests. `TESTLOCK` is a record, not a lock. On the engine path the driver does stop a piece whose locked test changed; a build run by hand has no such stop.
+4. Nothing is pushed, published or merged before GATE B.
+5. Breakers fire when a piece is stuck. They are computed by the orchestrator, not by the kit.
+6. A maker gets a small packet and never the whole plan.
+7. A wait timer runs whenever an agent runs.
+8. Raw log lines never go into a model prompt.
+9. Nothing that existed before the build is deleted or overwritten.
+10. `factory check` runs before each gate, and project commands run only through `factory step`.
+11. The model each role uses is the one in your settings. The command that starts an agent takes whatever model is typed. On the engine path (`--role`) a typed model is refused; the older `--actor` path with no `models` list still takes it.
+12. `factory finish` is run at the end. Until it is, the board says the build is not closed.
+
+### Rules the engine enforces
+
+These rules are marked `[enforced by code]` in the docs. Each test is in `tests_v2/` and passes today. The test would fail if the rule broke.
+
+| Rule | Test that proves it |
+|---|---|
+| A fourth live helper is refused by `factory run`, and one driver never runs more than three at once. | `test_G2_7_fourth_live_agent_across_builds_is_refused`, `test_G2_3_driver_caps_three_calls_and_fills_slot_within_two_polls` |
+| A piece starts only after its dependencies are approved. Starting early needs a reason and writes a departure. | `test_G2_5_dependency_approval_precedes_first_dependent_start`, `test_G2_6_out_of_order_and_hand_launch_require_reason_and_deviation` |
+| A piece builds in its own copy and a change outside its files fails the round. | `test_G2_8_piece_gets_own_worktree_and_foreign_change_fails_OWN` |
+| A failed kit check sends the round back with no checker call. | `test_G1_3_failed_kit_check_rejects_without_checker` |
+| An approval that has a failed or missing criterion is recorded as rejected. | `test_G1_5_approval_with_failed_or_missing_criterion_is_rejected` |
+| The loop stops at the round limit, at the time limit, and after two rounds with no progress. | `test_G1_7_checker_rejection_stops_at_exact_round_limit`, `test_G1_8_time_limit_counts_open_call_time_and_stops_saved_pid`, `test_G1_9_two_non_improving_rounds_stop_but_a_gain_resets_count` |
+| A checker that shares the builder's session cannot approve. | `test_G1_11_same_builder_and_checker_session_rejects_and_deviates` |
+| An approval covers the exact files that were checked. | `test_G1_12_approved_verdict_uses_independently_computed_files_hash` |
+| A criterion that fails twice gets outside help, and if that cannot start the piece stops. | `test_G1_13_unavailable_outside_help_stops_without_silent_skip` |
+| Tests are written first and locked, and a changed locked test stops before any agent runs. | `test_G1_14_test_writer_runs_first_locks_hashes_and_mutation_rejects`, `test_G4_1_changed_or_missing_locked_test_stops_before_any_agent` |
+| Approved work is merged only after the fast tests pass again. | `test_G2_9_approval_merges_owned_files_runs_fast_tests_and_blocks_on_failure` |
+| A restart does not rerun a round that has a verdict. | `test_G1_16_restart_skips_verdict_round_and_closes_gone_process` |
+| A piece can be reopened only with a reason, and the round count carries on. | `test_G1_15_reopen_requires_reason_and_continues_round_count` |
+| A typed model, an unknown role and a model not on the list are refused on the role path. | `test_G3_1_refuses_typed_model_unknown_role_missing_effort_and_unlisted_model` |
+| Another model needs a written reason. | `test_G3_2_override_requires_reason_then_runs_and_records_deviation` |
+| The most capable model that answers is picked, the outside check never uses the builder's company, and a builder that failed twice moves up one level. | `test_G3_5_each_role_gets_the_highest_level_candidate_that_answers`, `test_G3_6_outside_role_never_falls_back_to_the_builders_company`, `test_G3_8_builder_is_promoted_exactly_one_level_after_two_failures` |
+| A free or data-keeping model runs text only in a new empty folder, and a missing, misspelled or non true-or-false mark is refused. | `test_G3_4_every_free_or_data_keeping_model_uses_text_only_in_a_new_empty_folder`, `test_G3_4_missing_or_misspelled_model_privacy_marks_fail_closed`, `test_G3_4_example_verification_marks_and_opencode_refusal` |
+| The record holds the model that really ran, or `not observable`. | `test_G3_7_model_that_ran_is_in_the_closed_record_and_status` |
+| A changed or hand typed record line is found. | `test_G4_15_changed_or_hand_typed_record_line_is_found` |
+| Release steps wait for a yes on this exact commit and green tests. | `test_G4_5_release_refuses_without_exact_yes_and_green_tests` |
+| A popup is used only for a real decision. | `test_G4_6_desktop_popup_is_only_used_for_a_real_decision` |
+| The privacy patterns have one source. | `test_G4_16_one_privacy_pattern_source_governs_every_model_launch` |
+| `factory.py conform` compares the plan with the record and counts each fact. | `test_G4_3_conform_compares_planned_calls_with_the_record_and_rules`, `test_G4_4_conform_returns_exact_integer_counts_for_each_comparison_fact` |
+| The bootstrap audit names a piece built by hand that broke order, check or session rules. | `test_G0_6_audit_fact_a_dependency_order`, `test_G0_6_audit_fact_b_checker_requires_passing_check`, `test_G0_6_audit_fact_c_checker_session_is_separate` |
+| A rule departure cannot be written without its rule, and unexplained ones are counted. | `test_G0_1_incident_and_deviation_require_rule`, `test_G0_1_owner_not_told_makes_departure_unexplained` |
+
+## Tests
+
+Python tests. Run from the kit folder: `PYTHONPYCACHEPREFIX=/tmp/factory-test-cache python3 -m unittest discover -s tests -t .` (the setting keeps Python's compiled files in one temporary folder, so the many small test programs do not each recompile the kit; without it the run takes about twice as long and one timing test can fail; with it the run took about 50 seconds on one macOS machine). This one command runs the older Python tests only. The engine has its own suite: from the kit folder run `PYTHONPYCACHEPREFIX=/tmp/factory-test-cache FACTORY_OSASCRIPT_BIN=/usr/bin/true python3 -m unittest discover -s tests_v2 -t .` (190 tests, about a minute; the `FACTORY_OSASCRIPT_BIN` setting keeps the desktop notice from firing). Run both for a full check. The tests use synthetic fixtures and fake agent programs. They never call a real model and never use the internet; the dashboard tests start a small server on this computer only (`127.0.0.1`), so they need a machine that allows that.
+
+Browser checks. The checks that open the dashboard in a real browser are a separate, optional runner that is not part of the command above. See `tests/browser/README.md` for how to run it.

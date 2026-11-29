@@ -1,0 +1,693 @@
+#!/usr/bin/env python3
+"""Machine effects for the driver (E4): a git work copy per piece, merge, fast tests, processes.
+
+`factory tests [--times N]` runs the project's fast tests and writes one `tests_run` line each.
+Python 3.9 standard library only. Nothing here deletes a file.
+"""
+
+import importlib
+import json
+import os
+import re
+import shutil
+import tempfile
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+GROUP_RE = re.compile(r"^group\s+(\w+):\s*(ok|FAIL)\b", re.M)
+FAST_TESTS_DEFAULT = "bin/test"
+
+
+def _git(repo, *args, check=False):
+    return subprocess.run(["git", "-C", str(repo)] + list(args), capture_output=True, text=True,
+                          check=check, timeout=120)
+
+
+def _fast_cmd(cfg):
+    tests = cfg.get("tests") if isinstance(cfg, dict) else None
+    fast = tests.get("fast") if isinstance(tests, dict) else None
+    cmd = fast.get("cmd") if isinstance(fast, dict) else None
+    return cmd if isinstance(cmd, (str, list)) and cmd else FAST_TESTS_DEFAULT
+
+
+class _Stopped(Exception):
+    """The driver was asked to stop: no new launch may start."""
+
+
+class _LaunchFailed(Exception):
+    """A launch exited non-zero. That is a failed launch on the record, not a round."""
+
+
+class _OwnerStopped(_LaunchFailed):
+    """The owner stopped this call with `factory stop <call>`: not a failed launch."""
+
+
+ROLE_ARG = {"builder": "maker"}  # the loop says builder; the kit's settings call that role maker
+JUNK_RE = re.compile(r"(^|/)(__pycache__/|\.DS_Store$)|\.pyc$")
+
+
+class _LoopHooks(object):
+    """What loop.run_piece needs for one piece, backed by `factory run --role` launches."""
+
+    def __init__(self, owner, piece, spec):
+        self.owner, self.piece, self.spec = owner, piece, spec
+        self.questions = []
+        self.own_outside = []
+        self.round = 0
+        self.retry_notes = []
+
+    def record(self, item):
+        if item.get("kind") == "agent_call":
+            return  # factory run writes the one line for each launch (call, round, pid, started_by)
+        if item.get("kind") == "verdict" and self.own_outside:
+            outside, self.own_outside = self.own_outside, []
+            ok = list(self.owner.own_passing.get(self.piece, []))
+            fails = [c for c in (item.get("rubric_fail") or []) if c not in ok]
+            if "OWN" not in fails:
+                fails.append("OWN")
+            item["rubric_fail"] = fails
+            item["rubric_pass"] = list(item.get("rubric_pass") or []) + [
+                c for c in ok if c not in (item.get("rubric_pass") or [])]
+            sent = item.get("sent_back") or []
+            sent = [sent] if isinstance(sent, str) else list(sent)
+            item["sent_back"] = [self.own_text(outside)] + [
+                x for x in sent if x != self.own_text(outside)
+                and not (isinstance(x, str) and any(c in x for c in ok) and x.rstrip().endswith("ok"))]
+        item = dict(item)
+        item.setdefault("started_by", "drive")
+        self.owner.collect(self.piece, item)
+
+    @staticmethod
+    def own_text(outside):
+        return "OWN: this piece changed files it does not own: %s. Nothing was merged." % ", ".join(sorted(outside))
+
+    def _round(self, role):
+        """The round this launch belongs to: the builder opens the next one, the others join it."""
+        if role in ("builder", "maker"):
+            self.round = self.owner.top_round(self.piece) + 1
+        return self.round if role in ("builder", "maker", "checker", "stuck-diagnosis") else None
+
+    def now(self):
+        return time.time()
+
+    def launch(self, role, prompt, time_left_s=None, rejected_rounds=0, session=None, **fields):
+        owner = self.owner
+        count = owner.next_call_number(self.piece, role)
+        call = "%s.%s.%d" % (self.piece, role, count)
+        number = self._round(role)
+        if role in ("builder", "maker") and self.retry_notes:
+            notes, self.retry_notes = self.retry_notes, []
+            try:
+                with open(str(prompt), "a", encoding="utf-8") as stream:
+                    stream.write("\n\nThe fast tests failed after your last approved work was merged. "
+                                 "Sent back:\n" + "\n".join(notes) + "\n")
+            except OSError:
+                pass
+        argv = [sys.executable, str(SCRIPT_DIR / "factory.py"), "run", "--role", ROLE_ARG.get(role, role),
+                "--node", self.piece, "--call", call, "--input", str(prompt),
+                "--cwd", owner.worktrees.get(self.piece, owner.repo), "--build", owner.build_name]
+        if number:
+            argv += ["--iteration", str(number)]
+        if time_left_s:
+            argv += ["--timeout", str(max(1, int(time_left_s)))]
+        env = dict(os.environ, FACTORY_STARTED_BY="drive", FACTORY_BUILD=owner.build_name)
+        if number:
+            env["FACTORY_ROUND"] = str(number)
+        with owner.lock:  # the stop flag and the child are set together, so a stop never misses a launch
+            if owner.stopping:
+                raise _Stopped()
+            proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                                    cwd=owner.repo, start_new_session=True)
+            owner.children[self.piece] = proc
+        out, err = proc.communicate()
+        owner.children.pop(self.piece, None)
+        if owner.stopping:
+            raise _Stopped()
+        if proc.returncode != 0 and owner.owner_stopped(call):
+            raise _OwnerStopped("%s was stopped by the owner with factory stop" % call)
+        if proc.returncode != 0:
+            message = ("launch of %s for %s ended with exit %s: %s"
+                       % (role, self.piece, proc.returncode, (err or out or "no output").strip()[-300:]))
+            owner.note_failed_call(self.piece, call, role, number, proc.pid, message)
+            raise _LaunchFailed(message)
+        return {"text": out, "pid": proc.pid, "session": owner.session_of(call), "exit_code": proc.returncode,
+                "stderr": err, "company": role_company(owner.cfg, role)}
+
+    def run_check(self, _node, round_number):
+        cmd = self.spec.get("check_cmd") or ""
+        done = subprocess.run(cmd, shell=True, cwd=self.owner.worktrees.get(self.piece, self.owner.repo),
+                              capture_output=True, text=True, timeout=1800)
+        output = (done.stdout or "") + (done.stderr or "")
+        result = {"output": output, "exit_code": done.returncode}
+        if round_number == 0:
+            return result  # the tests-first baseline, before any build
+        outside = self.owner.outside_paths(self.piece)
+        if outside:
+            # the own-files check happens inside the round, before any approval can be written
+            self.own_outside = outside
+            names = list(self.spec.get("criteria") or [])
+            ok = [c for c in names if any(c in ln and ln.rstrip().endswith("ok") for ln in output.splitlines())]
+            self.owner.own_passing[self.piece] = ok
+            result.update({"passed": [], "failed": names,
+                           "output": output.rstrip("\n") + "\n" + self.own_text(outside) + "\n"})
+        return result
+
+    def stop_process(self, pid):
+        self.owner.stop_process_group(pid)
+
+    def process_alive(self, pid):
+        return self.owner.process_alive(pid)
+
+    def files_hash(self, paths):
+        loop = importlib.import_module("loop")
+        return loop.files_hash(self.owner.worktrees.get(self.piece, self.owner.repo), paths)
+
+    def lock_test(self, path, sha256):
+        self.owner.collect(self.piece, {"kind": "test_lock", "node": self.piece, "path": path, "sha256": sha256})
+
+    def open_decision(self, question):
+        lib = importlib.import_module("factorylib")
+        try:
+            subprocess.run([sys.executable, str(SCRIPT_DIR / "factory.py"), "gate", "open", "--name",
+                            "%s stopped" % self.piece, "--question", str(question), "--recommend",
+                            "Give it more rounds or stop it.", "--node", self.piece, "--build",
+                            self.owner.build_name], capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, FACTORY_BUILD=self.owner.build_name,
+                                    FACTORY_ONE_WAIT_LINE="1"))
+        except (OSError, subprocess.SubprocessError, lib.FactoryError):
+            pass
+        return None
+
+
+class RealHooks(object):
+    """The machine boundary the driver uses for real runs."""
+
+    records_own_calls = True  # `factory run` writes the one call line for each launch
+
+    def __init__(self, spec, build, cfg):
+        self.spec, self.build, self.cfg = spec, build, cfg or {}
+        self.repo = str(spec.get("repo") or os.getcwd())
+        self.build_dir = Path(spec.get("build_dir") or ".")
+        self.build_name = "%s/%s" % (getattr(build, "project", "?"), getattr(build, "id", "?"))
+        self.worktrees, self.bases, self.children = {}, {}, {}
+        self.threads, self.results, self.buffers = {}, {}, {}
+        self.counts = {}
+        self.own_passing = {}
+        self.stopping = False
+        self.lock = threading.RLock()
+        self.started_at = time.time()
+
+    # -- records -----------------------------------------------------------
+
+    def record(self, item):
+        lib = importlib.import_module("factorylib")
+        item = dict(item)
+        item.pop("at", None)
+        item.setdefault("start", lib.now())
+        lib.append(self.build_dir, item)
+
+    def collect(self, piece, item):
+        lib = importlib.import_module("factorylib")
+        item = dict(item)
+        item.setdefault("start", lib.now())
+        with self.lock:
+            lib.append(self.build_dir, item)
+            self.buffers.setdefault(piece, []).append(item)
+
+    def next_call_number(self, piece, role):
+        """The next call number for piece and role, counted on past the highest one on the record."""
+        lib = importlib.import_module("factorylib")
+        with self.lock:
+            key = (piece, role)
+            top = self.counts.get(key, 0)
+            pattern = re.compile(r"^%s\.%s\.(\d+)$" % (re.escape(piece), re.escape(role)))
+            for line in lib.raw_lines(self.build_dir):
+                match = pattern.match(str(line.get("call") or ""))
+                if match:
+                    top = max(top, int(match.group(1)))
+            self.counts[key] = top + 1
+            return top + 1
+
+    def top_round(self, piece):
+        """The highest round with a verdict (or an owner-granted next round) for the piece on the record."""
+        lib = importlib.import_module("factorylib")
+        top = 0
+        for line in lib.raw_lines(self.build_dir):
+            if line.get("node") != piece:
+                continue
+            if line.get("kind") == "verdict" and isinstance(line.get("round"), int):
+                top = max(top, line["round"])
+            elif (line.get("kind") == "deviation" and isinstance(line.get("next_round"), int)
+                  and line.get("failure_class") in ("reopened", "more_rounds", "rule_changed")):
+                top = max(top, line["next_round"] - 1)
+        return top
+
+    def owner_stopped(self, call):
+        """True when `factory stop <call>` asked for this call to end (it leaves a mark before it stops anything)."""
+        try:
+            marks = (self.build_dir / "owner_stops.txt").read_text(encoding="utf-8").split()
+        except OSError:
+            return False
+        return call in marks
+
+    def note_failed_call(self, piece, call, role, number, pid, message):
+        """A launch that failed leaves its error on the record; if the call has no line yet, this is it."""
+        lib = importlib.import_module("factorylib")
+        with self.lock:
+            if any(line.get("call") == call for line in lib.raw_lines(self.build_dir)):
+                return
+            lib.append(self.build_dir, {"kind": "agent_call", "actor": role, "node": piece, "call": call,
+                                        "round": number, "pid": pid, "status": "failed",
+                                        "started_by": "drive", "failure_class": "env-tooling",
+                                        "notes": message[:400], "start": lib.now(), "end": lib.now()})
+
+    def outside_paths(self, piece):
+        """Changed files in the piece's copy that the piece does not own (case folded)."""
+        drive = importlib.import_module("drive")
+        plan = self.spec["loop_specs"].get(piece, {}) if isinstance(self.spec.get("loop_specs"), dict) else {}
+        allowed = [str(x).casefold() for x in list(plan.get("owns_files") or []) + list(plan.get("test_files") or [])]
+        worktree = self.worktrees.get(piece)
+        if not worktree:
+            return []
+        return [p for p in self.changed_paths(piece, worktree) if not drive._covers(allowed, p.casefold())]
+
+    def session_of(self, call):
+        lib = importlib.import_module("factorylib")
+        session = None
+        for line in lib.raw_lines(self.build_dir):
+            if line.get("call") == call and line.get("session"):
+                session = line["session"]
+        return session
+
+    # -- copies and merges -------------------------------------------------
+
+    def create_worktree(self, piece, base_commit, destination):
+        dest = Path(destination)
+        if (dest / ".git").exists():
+            self.worktrees[piece] = str(dest)
+            # the copy is still on the commit it was made from: that is its real starting point
+            found = _git(self.repo, "merge-base", "HEAD", _git(str(dest), "rev-parse", "HEAD").stdout.strip())
+            real = found.stdout.strip() if found.returncode == 0 and found.stdout.strip() else None
+            self.bases[piece] = real or self.bases.get(piece) or base_commit
+            return str(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        branch = "factory-%s-%s" % (self.build_name.replace("/", "-"), piece)
+        done = _git(self.repo, "worktree", "add", "-B", branch, str(dest), str(base_commit or "HEAD"))
+        if done.returncode:
+            raise RuntimeError("could not make the work copy for %s: %s" % (piece, done.stderr.strip()))
+        self.worktrees[piece] = str(dest)
+        self.bases[piece] = base_commit
+        return str(dest)
+
+    def bring_up_to_main(self, piece, worktree):
+        """Reused copy, main moved: merge main into the copy and make the new main its starting point."""
+        main = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        if not main or not (Path(worktree) / ".git").exists():
+            return
+        if _git(worktree, "merge-base", "--is-ancestor", main, "HEAD").returncode == 0:
+            return  # main is already inside the copy
+        done = _git(worktree, "merge", "--no-edit", main)
+        if done.returncode:
+            _git(worktree, "merge", "--abort")
+            return
+        self.bases[piece] = main
+
+    def passing_criteria(self, piece):
+        """Criteria whose own test passed in the round that was rejected for OWN."""
+        return list(self.own_passing.pop(piece, []))
+
+    def base_of(self, piece):
+        return self.bases.get(piece)
+
+    def changed_paths(self, piece, worktree):
+        names = set()
+        base = self.bases.get(piece)
+        if not base:
+            found = _git(worktree, "merge-base", "HEAD", _git(self.repo, "rev-parse", "HEAD").stdout.strip())
+            base = found.stdout.strip() if found.returncode == 0 else None
+        if base:
+            diff = _git(worktree, "diff", "--name-only", str(base), "HEAD")
+            names.update(x for x in diff.stdout.splitlines() if x)
+        status = _git(worktree, "status", "--porcelain", "-uall")
+        for line in status.stdout.splitlines():
+            if len(line) > 3:
+                names.add(line[3:].split(" -> ")[-1].strip('"'))
+        return sorted(n for n in names if not JUNK_RE.search(n))
+
+    def _candidate_mark(self):
+        return Path(self.build_dir) / "candidate.json"
+
+    def _remove_candidate_dir(self, folder, root=None):
+        if folder:
+            _git(self.repo, "worktree", "remove", "--force", str(folder))
+        _git(self.repo, "worktree", "prune")
+        if root:
+            try:
+                os.rmdir(root)  # only the empty temporary folder that held the work copy
+            except OSError:
+                pass
+
+    def clean_leftover_candidate(self):
+        """Remove a candidate left by a driver that was killed (its folder is noted in the build folder)."""
+        mark = self._candidate_mark()
+        folder = root = None
+        try:
+            noted = json.loads(mark.read_text(encoding="utf-8"))
+            folder, root = noted.get("dir"), noted.get("root")
+        except (OSError, ValueError, AttributeError):
+            pass
+        self._remove_candidate_dir(folder, root)
+        if folder:
+            mark.write_text("{}", encoding="utf-8")
+
+    def _drop_candidate(self):
+        held = getattr(self, "candidate", None)
+        self.candidate = None
+        if held:
+            self._remove_candidate_dir(held["dir"], held.get("root"))
+            self._candidate_mark().write_text("{}", encoding="utf-8")
+
+    def merge_files(self, piece, worktree, paths):
+        """Build a candidate (main plus the piece) in a temporary work copy. Main does not move here."""
+        self._drop_candidate()
+        self.clean_leftover_candidate()
+        head = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        folder = tempfile.mkdtemp(prefix="factory-candidate-")
+        cand = folder + "/c"
+        self._candidate_mark().write_text(json.dumps({"dir": cand, "root": folder}), encoding="utf-8")
+        made = _git(self.repo, "worktree", "add", "--detach", cand, head)
+        if made.returncode:
+            self._remove_candidate_dir(cand, folder)
+            raise RuntimeError("could not make the candidate for %s: %s" % (piece, made.stderr.strip()))
+        for relative in paths:
+            source = Path(worktree) / relative
+            target = Path(cand) / relative
+            if source.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(source), str(target))
+        if paths:
+            _git(cand, "add", "-A", "--", *paths)
+        _git(cand, "-c", "user.name=factory", "-c", "user.email=factory" + chr(64) + "localhost.invalid",
+             "commit", "-q", "-m", "factory: %s approved" % piece)
+        commit = _git(cand, "rev-parse", "HEAD").stdout.strip()
+        self.candidate = {"piece": piece, "dir": cand, "root": folder, "commit": commit}
+        return commit
+
+    # -- tests -------------------------------------------------------------
+
+    def run_fast_tests(self, times=1):
+        """Run the fast tests on the candidate if one is waiting; only a pass moves main forward."""
+        held = getattr(self, "candidate", None)
+        cmd = _fast_cmd(self.cfg)
+        try:
+            done = subprocess.run(cmd, shell=isinstance(cmd, str), cwd=held["dir"] if held else self.repo,
+                                  capture_output=True, text=True, timeout=900)
+            code, output = done.returncode, (done.stdout or "") + (done.stderr or "")
+        except (FileNotFoundError, PermissionError) as exc:
+            code, output = 127, str(exc)
+        if code == 127:
+            output = output.rstrip() + "\nfast tests command was not found"
+        if held:
+            if code == 0:
+                moved = _git(self.repo, "merge", "--ff-only", held["commit"])
+                if moved.returncode:
+                    code, output = 1, output + "\nmain could not take the merge: " + moved.stderr.strip()
+            self._drop_candidate()
+        return {"exit_code": code, "groups": {m.group(1): m.group(2) for m in GROUP_RE.finditer(output)},
+                "output": output}
+
+    # -- processes ---------------------------------------------------------
+
+    def process_alive(self, pid):
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+        return True
+
+    def stop_process_group(self, pid):
+        """Stop one saved process group. Never the driver's own group, never a process we did not save."""
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+            return
+        try:
+            if pid == os.getpgrp() or os.getpgid(pid) != pid:
+                return
+            os.killpg(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            return
+        for _ in range(30):
+            if not self.process_alive(pid):
+                return
+            time.sleep(0.1)
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def stop_piece(self, piece):
+        proc = self.children.get(piece)
+        if proc is not None:
+            self.stop_process_group(proc.pid)
+
+    def shutdown(self, wait_s=15.0):
+        """Stop the loop threads: no new launch starts, every child is stopped, the threads are joined."""
+        with self.lock:
+            self.stopping = True
+            procs = list(self.children.values())
+        for proc in procs:
+            self.stop_process_group(proc.pid)
+        deadline = time.time() + wait_s
+        for thread in list(self.threads.values()):
+            thread.join(max(0.0, deadline - time.time()))
+        with self.lock:
+            procs = list(self.children.values())
+        for proc in procs:  # a launch that slipped in during the join
+            self.stop_process_group(proc.pid)
+
+    def now(self):
+        return time.time()
+
+    def driver_stop_requested(self):
+        mark = self.build_dir / "driver.stop"
+        try:
+            return mark.stat().st_mtime > self.started_at
+        except OSError:
+            return False
+
+    stop_requested = driver_stop_requested
+
+    # -- one piece's loop in a thread --------------------------------------
+
+    def start_piece(self, piece, worktree, started_by="drive", round_number=1):
+        loop = importlib.import_module("loop")
+        lib = importlib.import_module("factorylib")
+        plan = self.spec["loop_specs"][piece]
+        every = lib.raw_lines(self.build_dir)
+        span_node = {x.get("span_id"): x.get("node") for x in every
+                     if x.get("kind") == "agent_call" and x.get("span_id") and x.get("node")}
+        existing = [x for x in every if x.get("node") == piece]
+        for line in every:  # time spent by earlier launches of this piece still counts after a restart
+            if (line.get("kind") == "agent_call" and not line.get("node")
+                    and span_node.get(line.get("span_id")) == piece
+                    and isinstance(line.get("duration_s"), (int, float))):
+                existing.append({"kind": "agent_call", "node": piece, "seconds": line["duration_s"]})
+        notes = []
+        last = None
+        for index, line in enumerate(existing):
+            if line.get("kind") == "verdict":
+                last = (index, line)
+        if (last and last[1].get("verdict") != "approved" and "TESTS" in (last[1].get("rubric_fail") or [])):
+            # the approved round was undone by the failed tests: it counts once, as the rejected round
+            existing = [x for x in existing if not (x.get("kind") == "verdict" and x.get("verdict") == "approved"
+                                                    and x.get("round") == last[1].get("round"))]
+            sent = last[1].get("sent_back") or []
+            notes = [sent] if isinstance(sent, str) else [str(x) for x in sent]
+        spec = dict(plan, node=piece, repo=worktree, build_dir=str(self.build_dir), started_by=started_by,
+                    existing_records=existing)
+        hooks = _LoopHooks(self, piece, plan)
+        hooks.retry_notes = notes
+
+        def work():
+            try:
+                self.results[piece] = loop.run_piece(spec, hooks)
+            except _Stopped:
+                self.results[piece] = {"stopped": True}
+            except _OwnerStopped as exc:
+                self.results[piece] = {"launch_failed": str(exc), "owner_stop": True}
+            except _LaunchFailed as exc:
+                self.results[piece] = {"launch_failed": str(exc)}
+            except Exception as exc:  # the driver must see a stop, not a silent thread
+                self.results[piece] = {"error": "%s: %s" % (type(exc).__name__, exc)}
+
+        thread = threading.Thread(target=work, daemon=True)
+        self.threads[piece] = thread
+        thread.start()
+        return {"piece": piece, "pid": None, "session": None, "started_by": started_by, "round": round_number}
+
+    def poll_piece(self, piece):
+        thread = self.threads.get(piece)
+        if thread is not None and thread.is_alive():
+            return None
+        self.threads.pop(piece, None)
+        result = self.results.pop(piece, {}) or {}
+        with self.lock:
+            records = self.buffers.pop(piece, [])
+        verdicts = [x for x in records if x.get("kind") == "verdict"]
+        final = verdicts[-1] if verdicts else {}
+        outcome = {"verdict": final.get("verdict") or "rejected", "round": final.get("round"),
+                   "rubric_pass": final.get("rubric_pass") or [], "rubric_fail": final.get("rubric_fail") or [],
+                   "content_hash": final.get("content_hash"), "records": records, "already_recorded": True}
+        if result.get("loop_stop"):
+            outcome["loop_stop"] = result["loop_stop"]
+        if result.get("launch_failed"):
+            outcome["verdict"] = "rejected"
+            outcome["launch_failed"] = result["launch_failed"]
+            if result.get("owner_stop"):
+                outcome["owner_stop"] = True
+        if result.get("error"):
+            outcome["verdict"] = "rejected"
+            outcome["loop_stop"] = outcome.get("loop_stop") or "round_limit"
+            outcome["error"] = result["error"]
+        return outcome
+
+
+# ---------------------------------------------------------------------------
+# building the driver's spec from the project (factory drive)
+# ---------------------------------------------------------------------------
+
+def _kit_commit(kit):
+    done = _git(kit, "rev-parse", "HEAD")
+    return done.stdout.strip() if done.returncode == 0 else "unknown"
+
+
+def _read_proofs(repo):
+    """{criterion id: Proof column text} from the GOALS.md next to GRAPH.yaml."""
+    sched = importlib.import_module("sched")
+    lib = importlib.import_module("factorylib")
+    try:
+        base = sched._plan_dir(Path(repo), lib.load_config_full(Path(repo))[0])
+        text = (base / "GOALS.md").read_text(encoding="utf-8")
+    except Exception:
+        return {}
+    found, col = {}, None
+    for line in text.splitlines():
+        row = line.strip()
+        if not row.startswith("|"):
+            col = None
+            continue
+        cells = [c.strip() for c in row.strip("|").split("|")]
+        if cells and cells[0].lower() == "id":
+            col = next((i for i, c in enumerate(cells) if c.lower().startswith("proof")), None)
+            continue
+        if col is not None and len(cells) > col and sched.ID_ROW.match(row) and cells[col]:
+            found.setdefault(cells[0], cells[col])
+    return found
+
+
+def role_company(cfg, role):
+    """The company of the model a role uses, read from the models list of the settings (None if unknown)."""
+    roles = cfg.get("roles") if isinstance(cfg, dict) and isinstance(cfg.get("roles"), dict) else {}
+    entry = roles.get(ROLE_ARG.get(role, role))
+    name = entry.get("model") if isinstance(entry, dict) else None
+    models = cfg.get("models") if isinstance(cfg, dict) and isinstance(cfg.get("models"), list) else []
+    for item in models:
+        if isinstance(item, dict) and item.get("name") == name and item.get("company"):
+            return str(item["company"])
+    return None
+
+
+def build_driver_spec(build_arg, cwd):
+    lib = importlib.import_module("factorylib")
+    sched = importlib.import_module("sched")
+    build = lib.select_build(build_arg)
+    cfg = lib.load_config_full(Path(cwd))[0]
+    try:
+        info = json.loads((Path(build.dir) / "build.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        info = {}
+    repo = info.get("repo") if isinstance(info.get("repo"), str) and Path(info["repo"]).is_dir() else str(cwd)
+    pieces, goals, allowed = sched.load_plan(Path(repo))
+    problems = sched.check_plan(pieces, goals, allowed)
+    if problems:
+        raise lib.FactoryError(lib.EXIT.USAGE, "factory: the plan has problems: " + " | ".join(problems),
+                               "plan has problems")
+    limits = cfg.get("limits") if isinstance(cfg.get("limits"), dict) else {}
+    kit = lib.kit_dir()
+    spec_pieces, loop_specs = [], {}
+    proofs = _read_proofs(repo)
+    for piece in pieces:
+        lists, fields = piece["lists"], piece["fields"]
+        spec_pieces.append({"id": piece["id"], "depends_on": lists["depends_on"], "owns_files": lists["owns_files"],
+                            "test_files": lists["test_files"], "criteria": lists["criteria"],
+                            "max_rounds": fields.get("max_rounds")})
+        loop_specs[piece["id"]] = {
+            "plain_name": fields.get("plain_name") or piece["id"],
+            "criteria": {c: goals.get(c, c) for c in lists["criteria"]},
+            "criteria_proof": {c: proofs[c] for c in lists["criteria"] if c in proofs},
+            "max_rounds": fields.get("max_rounds", 5), "max_minutes": fields.get("max_minutes", 60),
+            "no_progress_rounds": fields.get("no_progress_rounds", 2), "check_cmd": fields.get("check_cmd"),
+            "owns_files": lists["owns_files"], "test_files": lists["test_files"],
+            "tests_by": fields.get("tests_by"), "purpose": fields.get("purpose"),
+            "builder_company": role_company(cfg, "maker"),
+            "checker_company": role_company(cfg, "stuck-diagnosis"),
+            "dependents": [p["id"] for p in pieces if piece["id"] in p["lists"]["depends_on"]]}
+    head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    spec = {"project": build.project, "build": build.id, "repo": repo, "build_dir": str(build.dir),
+            "kit_dir": str(kit), "kit_commit": _kit_commit(kit), "build_commit": head,
+            "max_agents": limits.get("max_agents", 3) if isinstance(limits.get("max_agents", 3), int) else 3,
+            "poll_s": lib.timers_of(cfg).get("poll_s", 1), "pieces": spec_pieces, "loop_specs": loop_specs,
+            "existing_records": lib.raw_lines(build.dir)}
+    return spec, RealHooks(spec, build, cfg), build
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["tests"] and sys.argv[1:] == argv:
+        argv = argv[1:]
+    lib = importlib.import_module("factorylib")
+    drive = importlib.import_module("drive")
+    times = 1
+    build_arg = None
+    for index, item in enumerate(argv):
+        if item == "--times" and index + 1 < len(argv):
+            try:
+                times = int(argv[index + 1])
+            except ValueError:
+                times = 0
+        elif item == "--build" and index + 1 < len(argv):
+            build_arg = argv[index + 1]
+    if times < 1:
+        sys.stderr.write("factory: tests: --times needs a whole number of 1 or more\n")
+        return lib.EXIT.USAGE
+    try:
+        build = lib.select_build(build_arg)
+        cfg = lib.load_config_full(Path(os.getcwd()))[0]
+    except lib.FactoryError as exc:
+        sys.stderr.write(exc.line() + "\n")
+        return exc.code
+    try:
+        info = json.loads((Path(build.dir) / "build.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        info = {}
+    repo = info.get("repo") if isinstance(info.get("repo"), str) and Path(info["repo"]).is_dir() else os.getcwd()
+    hooks = RealHooks({"repo": repo, "build_dir": str(build.dir)}, build, cfg)
+    result = drive.run_tests({"build_commit": _git(repo, "rev-parse", "HEAD").stdout.strip()}, hooks, times)
+    for item in result["records"]:
+        print("factory: tests exit %s, groups %s, %.1f s" % (item["exit_code"], item["groups"], item["seconds"]))
+    return 0 if result["exit_code"] == 0 else lib.EXIT.NO
+
+
+if __name__ == "__main__":
+    sys.exit(main())

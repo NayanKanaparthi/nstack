@@ -1,112 +1,143 @@
 # Factory
 
-A build process for coding agents, as a Claude Code skill plus a small set of command line tools. You hand it a goal. It plans, has the plan reviewed, writes the tests first, builds piece by piece with a maker and a separate checker, and stops at two gates where only you decide. Two words you will see often: **spec-first** means the written plan (what to build and how to tell it is done) comes before any code, so a login form starts as "a user can sign in with an email and password", not as code. **Multi-agent** means several separate AI agent sessions each do one job (plan, build, check) instead of one session doing everything. Everything it does goes into one log, and a script turns that log into a report card.
+**Ship working software with AI, without babysitting it.**
 
-Version 0.1.0.
+You describe what you want. Factory writes the plan, decides up front what "done" means for every part in a way that can be checked, builds the parts with your AI models (side by side where it can), and accepts only the work that passes those checks. When something gets stuck, it asks you one clear question. Otherwise it keeps going on its own.
 
-## What it does
+## Why Factory
 
-- Runs one process on any project: intake, plan, plan review, approval gate, tests first, build loop, integration, end to end checks, release approval gate, release, retro.
-- Keeps maker and checker apart, and asks a different vendor to review the plan and the final diff.
-- Logs every agent call and command to an append-only log (new lines are only ever added at the end, old lines are never edited, like a ship's log). Logging is done by the tools, not typed by hand.
-- Catches gaps: a check compares the calls that were planned with the calls that were logged.
-- Asks plain questions at the gates, and notifies you only through channels you configured.
-- Computes bottlenecks and a short report card from the log, with no model call.
+AI coding tools are very good at producing code. They are much less good at proving it works. In practice that shows up as:
 
-Project specifics (tests, eval metrics, release steps, optional rules file) live in a settings file, not in the kit.
+- **Work that looks finished but is not.** It runs and demos well, but misses the case you actually cared about, or quietly breaks something that used to work.
+- **You end up managing every step.** You re-prompt, re-check, decide what comes next, and keep the whole picture in your head, feature after feature.
+- **No real proof.** "All tests pass," said by the same AI that wrote the code, is not evidence. You cannot see what was checked, against what, or by which model.
+- **Slow and expensive by default.** Everything runs one step at a time on one model, even when parts could run in parallel and simple steps could use a cheaper model.
 
-## Commands
+Factory takes the process out of the prompt and puts it in code:
 
-`init`, `new`, `phase`, `log`, `run`, `step`, `wait`, `gate`, `check`, `status`, `preflight`, `trace-report`, `report-card`, `plain` and `eval` (`eval run`, `eval show`, `eval diagnose`, `eval improve`).
+- **"Done" is defined before any code exists**, as checks with one clear right answer, so there is no arguing about it later.
+- **Checking is independent.** The checks are written by a test writer from a different AI company than the builder, run by Factory itself, and judged by a separate checker: a different model, in its own session, that never built the work.
+- **It runs the project for you.** It works out what can run in parallel and what has to wait, picks the right model for each job, retries with the reasons when something fails, and only pulls you in when a decision is really yours.
+- **Every step leaves proof** you can read later: what was checked, what passed, which model did it, who decided.
+- **Built for people with and without deep coding experience.** You talk to it in plain language; it handles the commands.
 
-`log end`, `log event`, `run` and `step` take `--plain` (a one to three sentence summary in plain words), `--stop-reason` (`on_purpose`, `usage_limit`, `stuck`, `error`), and `--next-step`; `run` also takes `--plain-file` and `--group`. `factory plain` writes summaries for steps that have none (`--dry-run`, `--limit`, `--timeout`, `--fallback-only`). `factory new --from-graph` writes `plan.json` from the graph's `stages:` block, and `--stop-plain "GATE B=Release decision"` names a deadline in plain words. `gate open --node <piece>` ties a question to a piece.
+## What "tested" means here
 
-## Evals
+Every goal in the plan comes with its proof: a check with one clear right answer, agreed before any code is written. Depending on what you are building, that can be:
 
-An eval is a small quiz for your program: a list of inputs with the answer you expect, and a score for how many it got right. Evals are optional and only matter when the build changes what a program picks, ranks or says.
+| Kind of check | Example |
+|---|---|
+| What a user can do | "Signing in with the right email and password opens the dashboard; a wrong password shows an error." |
+| What a command or script produces | "Exporting creates a file with these columns, one row per order." |
+| A page, checked in a real browser | "The settings page shows the new switch, and the choice is still there after a reload." |
+| Quality of an AI feature (evals) | "On these 50 questions with known answers, at least 90 percent are right, each in under 2 seconds." |
+| Nothing else broke | Your project's existing tests all still pass. |
+| A second pair of eyes | A separate checker model reads the work against the goals and looks for what tests can miss, such as a shortcut that passes the check without doing the real work. When work keeps failing, a model from another company is brought in for a fresh diagnosis. |
 
-**1. The example file.** An eval set is a JSONL file ("JSON Lines": a plain text file with one JSON object per line, no commas between lines). Each line is one example, for instance `{"id": "e1", "input": "hello", "expected": "HELLO", "tags": ["greeting"]}`. `id` and tags use letters, digits, dot, dash and underscore. `input` and `expected` can be any JSON value.
+Anything that can be run and gives a clear pass or fail can be a check: unit tests, end to end tests, a browser script, an eval, a command and its output.
 
-**2. The settings.** Declare the set in the project's `factory.json` under `evals.sets`:
+How Factory keeps the checks honest:
 
-- `id`: the name you type in `factory eval run <id>`.
-- `file`: the example file, relative to the project folder.
-- `cmd`: the command that reads one input on stdin and prints one answer.
-- `example_timeout_s`: seconds each example may take (a number you choose).
-- `scorer`: how an answer is marked, always an object with a `type`: `{"type": "exact"}` (answer must equal the expected text), `number`, `contains` (expected text appears in the answer) or `json_field`.
-- `targets`: the scores you want, written like `">=0.9"`. `accuracy` is the share of examples right. `p95_s` is a percentile timing: sort all example times from fastest to slowest and take the one 95% of the way up, so `"<=2"` means 19 of 20 examples finished within 2 seconds. `cost_per_example` is the average cost.
+- The checks are written by a separate test writer and **locked before building starts**. If a builder changes or deletes one, that part stops.
+- **Factory runs the checks itself** and reads the results. A builder saying "everything passes" counts for nothing.
+- A check that runs but does not clearly prove a goal is **not counted as a pass**; Factory stops and asks you instead.
 
-**3. A complete example that works.** Save the lines below as `evals.jsonl` in your project folder:
+## How you use it
+
+You talk to it. In Claude Code (or an app that runs Claude Code, such as Conductor), with Factory installed, just ask:
+
+> Use the factory to add a sign-in page to this app.
+
+> Use the factory to build the export feature we discussed. Run it overnight and ask me only if it gets stuck.
+
+What happens next:
+
+1. **Plan.** Factory writes down the goals and, for each goal, a pass test with one clear right answer. It splits the work into pieces and works out which pieces depend on which. You read the plan in plain words and say yes, or ask for changes.
+2. **Build.** Factory runs the plan by itself. For each piece: a test writer writes the tests first, and they are locked. A builder builds. The tests run. A separate checker judges the work against the pass tests. If something fails, the piece goes back with the reasons, and the loop repeats until the tests pass.
+3. **Only when it needs you.** If a piece is stuck (it ran out of tries, out of time, or stopped improving), Factory stops that piece and asks you one plain question. Everything else keeps going.
+4. **Release.** Finished work joins your project only after the whole project's tests pass. Anything you release waits for your yes on that exact work.
+
+To watch it work, ask: "open the factory dashboard". You see what needs you, where the build is, and every piece with what each try did.
+
+You rarely type a command. Claude runs them for you. They are all listed in [REFERENCE.md](REFERENCE.md) if you want to run them by hand.
+
+## What Factory guarantees, and why it matters
+
+| Guarantee | Why it matters | How it works |
+|---|---|---|
+| Checks are written before the code, then locked | A builder cannot pass by changing, skipping or watering down the checks | Each test file gets a fingerprint when it is written. If a locked test changes or disappears, that piece stops before any helper runs. A test can only change through a planning decision followed by the test writer. |
+| The builder never approves its own work | "Done" means a second, independent judge agreed | Approvals from the builder are refused. The checker runs in its own session, and a shared session is refused. |
+| Work loops until it really passes | You get working results, not first drafts | Build, test, check and fix repeat until every pass test passes. Stop rules (tries, time, no progress) end the loop and ask you instead of looping forever. |
+| Stuck work gets a second opinion | Fresh eyes from a different model often find what the builder missed | After a check fails twice, a model from another company diagnoses the problem before the next try. |
+| Independent work runs side by side | Faster builds without overloading your machine or your accounts | Factory reads the plan, starts every piece that is ready, and never runs more than three helpers at once. Each piece works in its own copy of the project. |
+| Your main project is never broken by a piece | What you have keeps working | Approved work is first combined in a trial copy and the full test suite runs there. Only if it passes does the work join your project. |
+| The right model for each job | Quality where it counts, low cost where it does not | Each role picks the most capable model that answers. The test writer and outside reviewers always come from a different company than the builder. Free or data-keeping models run text only, on tools whose text-only mode is verified. Misspelled or missing settings are refused, never guessed. |
+| A record you can trust | You can audit what really happened, not what an agent says happened | Every step is recorded: which model really ran, what was checked, who decided what. Each line carries a fingerprint of the line before it, like links in a chain. If anyone edits or slips in a line later, the check names the exact spot where the chain breaks. |
+| Releases wait for your yes on the exact work | Nothing ships that you did not approve, or that was not tested | A release step refuses unless the tests passed on that exact work and your yes was for that exact work. |
+| Plan versus reality | You see if anything was skipped or added | One report lists what the plan expected but never happened, what happened without being planned, and every departure from the rules. |
+| Popups only when you must decide | You stay focused | Notifications are only used to ask for a decision. |
+| Survives restarts | A crash or a closed laptop does not lose progress or repeat work | On restart, Factory rebuilds where every piece was from the record, including tries used and time spent. |
+
+Every rule in the docs is labelled `[enforced by code]` (a test proves it) or `[on trust]` (an instruction the models follow, not yet checked by a program). The full list is in [REFERENCE.md](REFERENCE.md).
+
+## How it is built
+
+For contributors. Factory is plain Python 3.9 with no extra packages, so anyone can read and change it.
 
 ```
-{"id": "e1", "input": "hello", "expected": "HELLO", "tags": ["greeting"]}
-{"id": "e2", "input": "world", "expected": "WORLD", "tags": ["greeting"]}
+ You:  "build X"
+   |
+   v
+ Plan            GOALS.md   goals, each with a pass test
+                 GRAPH.yaml pieces, who depends on whom, which files each piece owns
+   |
+   v
+ Driver          drive.py      starts ready pieces, at most three at a time
+   |  uses       sched.py      reads the plan, works out the order and what is ready
+   |             workspace.py  a separate copy of the project for each piece
+   v
+ Loop, per piece loop.py       test writer -> lock -> builder -> tests -> checker -> fix
+                 lock.py       test fingerprints
+                 roles.py      picks the model for each role
+   |
+   v
+ Merge gate      trial copy + full test suite, then into your project
+   |
+   v
+ Record          factorylib.py  append-only, every line chained to the one before
+ Reports         conform.py     plan versus reality
+ Dashboard       dashboard/     a local page to watch it all
 ```
 
-Then in `factory.json`, replace `"evals": {"metrics": [], "sets": []}` with:
+The engine's own tests live in `tests_v2/`, the kit's older tests in `tests/`. Run them from this folder:
 
 ```
-"evals": {"metrics": [], "sets": [
-  {"id": "upper", "file": "evals.jsonl", "cmd": "tr a-z A-Z",
-   "example_timeout_s": 10, "scorer": {"type": "exact"},
-   "targets": {"accuracy": ">=0.9"}}
-]}
+python3 -m unittest discover -s tests -t .
+python3 -m unittest discover -s tests_v2 -t .
 ```
 
-Start a build with `factory new demo --title Demo`, then run `factory eval run upper`. It prints `2 of 2 passed, accuracy 1.0000 (target >=0.9 met)`. (`tr a-z A-Z` is a standard Unix program that upper-cases its input, so no model is needed to try this.)
+Each takes about a minute. To write a plan by hand, start from `templates/GRAPH.engine.yaml` and `templates/GOALS.engine.md`.
 
-**Other settings.** A program can print `factory-cost: 0.01` on stderr to report what an example cost; `evals.cost_unit` (default `USD`) only changes how it is printed. `evals.improve` (`max_rounds`, `max_minutes`, `stall_rounds`) bounds the optional improve loop, which asks an agent to try fixes when a target is missed. The limits are yours to set; the kit does not pick a number for you. `factory eval run <set id>` scores every example, writes new files under the build's `evals/` folder, and shows up on the report card and in `factory status`. A missed target is information for the owner, not a release block by itself. `templates/EVALSET.jsonl` is a one-line example file.
+Factory was built with Factory: this release was planned, tested, built and checked by its own engine.
 
-**Held-out set.** If you tune a program against an eval set, keep a second set aside that you never look at while tuning, and score on it only at the end. That second set is the held-out set. It tells you whether the program really got better or just learned the first set (like a student who memorized last year's exam).
+## Part of nstack
 
-## Install
+Factory lives in [nstack](https://github.com/NayanKanaparthi/nstack), next to other tools for building with AI, such as agent-memory-design for designing how an agent remembers. More are coming, and they are designed to work together.
 
-Requirements: Python 3.9 or newer, standard library only. Git. The agent CLIs the default settings require: `claude`, `codex` and `opencode` (`ollama` and `cursor` are optional). If one is missing, preflight reports `Not ready`. Change `vendors` and `roles` in `factory.json` to fit what you have.
+To install, follow the Quick start in the [nstack README](https://github.com/NayanKanaparthi/nstack#quick-start): two commands in a Claude Code session.
 
-1. Copy this folder to `~/.claude/skills/factory` (or link it there).
-2. In a project folder, run `python3 ~/.claude/skills/factory/scripts/factory.py init`. This writes `factory.json`.
-3. Optional, once per machine: copy `machine.example.json` to `~/.factory/config.json` for private settings (notification command, runner locations). Set `FACTORY_HOME` to use a different folder.
-4. Start of day: `python3 ~/.claude/skills/factory/scripts/factory.py preflight`.
-5. In Claude Code, run `/factory` and describe what you want built.
+Factory needs Python 3.9 or newer and Git, plus at least one AI command line tool you are signed in to (for example Claude Code). It works best with a second tool from another company, which writes the tests and gives second opinions. Setting up your models is covered in [REFERENCE.md](REFERENCE.md).
 
-The tools never change Claude Code configuration files.
+## Planned, and open for contributions
 
-## How a run goes
+- **A sandboxed command guard.** Agents run commands; a guard should stop risky ones (searching your whole disk, stopping other programs, opening windows, deleting outside the project). Reading the command text is not enough, so the plan is a sandbox.
+- **Progress notices sent by Factory itself**, by email or chat, each time a piece finishes.
+- **A loop view on the dashboard**: every try of every piece, which pass tests passed or failed, and what was sent back.
+- **The guard joined into the engine**, so every helper Factory starts runs inside it.
+- **Role trials**: measure which of your models is best at which job, and pick by evidence.
 
-1. `factory preflight` checks settings, the log folder, every model your roles use, the vendors, that the machine stays awake and that notifications reach you.
-2. `factory new <build-id> --title "..."` starts a build and its log.
-3. The orchestrator writes the plan from `templates/`, a reviewer from another vendor checks it, and you answer a short list of plain questions at GATE A.
-4. A test writer writes failing tests. They are locked. Makers cannot change them.
-5. Each piece is built by a maker and judged by a checker, in a loop, with breakers (automatic stops that fire when a piece is stuck, for example the same check failing twice).
-6. Integration, end to end checks and (for projects that need them) evals run through `factory step`.
-7. You approve the release candidate at GATE B. Nothing is pushed, published or merged before then.
-8. `factory trace-report` and `factory report-card` show where the time went. `factory status` shows the board at any moment.
+If you want to build one of these, open an issue or a pull request.
 
-Commands: `init`, `new`, `phase`, `log`, `run`, `step`, `wait`, `gate`, `check`, `status`, `preflight`, `trace-report`, `report-card`. Run any of them with `--help`.
+---
 
-Numbers in this kit (3 plan review rounds, 5 questions per gate, a 480 second wait, summary lengths) are the author's choices, not rules of nature. Most are settings you can change in `factory.json`.
-
-## Files
-
-- `SKILL.md`: the `/factory` command text.
-- `PROCESS.md`: the process in detail.
-- `factory.example.json`: the project settings file.
-- `machine.example.json`: the private machine settings file.
-- `templates/`: plan and packet templates.
-- `scripts/`: the tools. `tests/`: their tests, using synthetic data only.
-
-## Known limits
-
-1. An in-session sub-agent beyond the first tries seeded from the plan is on record only if the orchestrator logs it. The check cannot know an agent existed if both the log call and the add call were forgotten.
-2. Built and proven on one machine, running macOS.
-3. The sleep check and the desktop notification are macOS only. On other systems they report `not checked` or count as not delivered.
-4. Preflight cannot read remaining credit. It sends a real one-line request and reports whether the model answered.
-5. In-session sub-agents are logged by two short commands, not by a hook. `factory check` is what catches a missed one.
-6. No dashboard is included. The board is `factory status`.
-7. Only secret-looking values (API keys, tokens, passwords) in a wrapped program's output are replaced before anything is shown or saved. Other personal data, such as an email address, is kept as the program printed it, in the saved output and in `factory status`. Do not wrap programs whose output holds personal data you would not want stored.
-   A related limit: a single line longer than 1 MB with no line break is not saved at all: it is replaced by a short note saying how big it was, because it cannot be checked safely while it streams.
-8. Evals run one example at a time and are scored by a fixed formula only; no model does the scoring. The improve loop is small: it changes project code only, one change per round, and keeps a change only if the tests and evals still pass. Improve-loop privacy limit: the kit never hands example text to the research agent, but that agent has file tools and may search the web, and keeping it out of your eval files is an instruction in its prompt that the kit cannot enforce. If your eval inputs must never leave this machine, do not run the improve loop.
-
-## Tests
-
-Run from the kit folder: `PYTHONPYCACHEPREFIX=/tmp/factory-test-cache python3 -m unittest discover -s tests -t .` (the setting keeps Python's compiled files in one temporary folder, so the many small test programs do not each recompile the kit; without it the run takes about twice as long and one timing test can fail; with it the run took about 40 seconds on the author's Mac; the tests use synthetic fixtures and fake agent programs, and never call a model or the network).
+factory · by Nayan Kanaparthi

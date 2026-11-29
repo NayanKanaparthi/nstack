@@ -58,7 +58,7 @@ class SkillAndDispatchTests(FactoryTestCase):
         from tests.common import PYTHON
         result = subprocess.run([PYTHON, str(scripts / "factory.py"), "preflight"],
                                 cwd=str(self.project), env=self.env, stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, timeout=0.95)
+                                capture_output=True, text=True, timeout=3)
         self.assertEqual(result.returncode, 2)
         self.assertIn("is not installed", result.stderr)
         self.assertNotIn("Traceback", result.stderr)

@@ -1,0 +1,57 @@
+# GRAPH (engine format): <build id>
+# Use this file with `factory new <build-id> --from-graph <plan folder>/GRAPH.yaml`.
+# (The older template, GRAPH.yaml, stays for the hand-run process.)
+#
+# One entry per piece. Every file has exactly one owner, and two pieces that can
+# run at the same time may not own the same file.
+# depends_on is written on one line like [A, B].
+# criteria are ids from GOALS.md and look like G1.1, G1.2, G2.1. Every criterion
+# belongs to exactly one piece.
+# tests_by, maker and checker are role names from the roles block of factory.json.
+# Numbers below (rounds, minutes) are example picks. Change them for your project.
+
+nodes:
+  - id: A
+    name: Export button
+    plain_name: Export button
+    purpose: Lets a person save their list as a CSV file.
+    depends_on: []
+    owns_files:
+      - src/export.py
+    test_files:
+      - tests/test_export.py
+    check_cmd: "python3 -m unittest tests.test_export -v"
+    criteria: [G1.1, G1.2]
+    max_rounds: 4
+    max_minutes: 30
+    no_progress_rounds: 2
+    tests_by: test-writer
+    maker: maker
+    checker: checker
+
+  - id: B
+    name: Export page
+    plain_name: Export page
+    purpose: Shows the export button and the download message.
+    depends_on: [A]
+    owns_files:
+      - src/page.py
+    test_files:
+      - tests/test_page.py
+    check_cmd: "python3 -m unittest tests.test_page -v"
+    criteria: [G2.1]
+    max_rounds: 4
+    max_minutes: 30
+    no_progress_rounds: 2
+    tests_by: test-writer
+    maker: maker
+    checker: checker
+
+# The plan in order. Pieces in one stage run side by side.
+stages:
+  - name: Core
+    purpose: Build the part everything else needs.
+    members: [A]
+  - name: Screen
+    purpose: Build the page that uses it.
+    members: [B]

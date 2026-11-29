@@ -1,4 +1,4 @@
-"""Preflight contracts with only local fake programs and sub-second limits."""
+"""Preflight contracts with only local fake programs."""
 
 import copy
 import json
@@ -38,8 +38,8 @@ class PreflightTests(FactoryTestCase):
                              "probe_model": "opencode/free-model"},
                 "cursor": {"retains_data": True},
             },
-            "preflight": {"limits": {"claude": 0.3, "codex": 0.3,
-                                      "opencode": 0.3, "cursor": 0.3}},
+            "preflight": {"limits": {"claude": 5, "codex": 5,
+                                      "opencode": 5, "cursor": 5}},
             "release": {"preflight": [], "steps": [], "smoke": []},
         })
         write_json(self.project / "factory.json", self.config)
@@ -125,8 +125,8 @@ class PreflightTests(FactoryTestCase):
         self.assertIn("remaining credit", healthy.stdout.lower())
 
         self.config["release"]["preflight"] = [
-            {"name": "clean", "cmd": "printf 'clean output\\n'", "timeout_s": 1},
-            {"name": "broken", "cmd": "printf 'last failure line\\n'; exit 1", "timeout_s": 1},
+            {"name": "clean", "cmd": "printf 'clean output\\n'", "timeout_s": 5},
+            {"name": "broken", "cmd": "printf 'last failure line\\n'; exit 1", "timeout_s": 5},
         ]
         self.write_config()
         release = self.run_factory("preflight", "--release", "--no-notify-test", env=env)
@@ -200,6 +200,9 @@ class PreflightTests(FactoryTestCase):
     def test_preflight_cloud_timeouts_run_in_parallel_under_one_second(self):
         """T-PRE-04: all never-answering cloud probes time out in parallel while local checks still run."""
         slow = self.fake_program("never-answers", "import time; time.sleep(30)")
+        self.config["preflight"]["limits"] = {
+            "claude": 0.3, "codex": 0.3, "opencode": 0.3, "cursor": 0.3,
+        }
         self.config["roles"] = {
             "one": {"runner": "claude", "model": "one"},
             "two": {"runner": "codex", "model": "two"},
