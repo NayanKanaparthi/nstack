@@ -95,6 +95,10 @@ button{background:#1b2029;color:var(--tx);border:1px solid var(--line);border-ra
 .fx2-lg:first-child{border-top:0}
 .fx2-lg b{font-size:14px;font-weight:600;display:block}
 .fx2-lg span{font-size:13px;color:var(--fx2-l2);line-height:1.4;display:block;margin-top:1px}
+.fx2-lg-h{padding:14px 0 4px;border-top:.5px solid var(--fx2-hair);font-size:12px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--fx2-l2)}
+.fx2-plan-h-end{justify-content:flex-end;margin-bottom:2px}
+.fx2-note{font-size:13px;line-height:1.45;color:var(--fx2-l1);margin-top:8px;padding:8px 12px;border-radius:10px;background:rgba(255,255,255,.07);overflow-wrap:anywhere}
+.fx2-note-l{color:var(--fx2-l2);font-weight:600}
 .fx2-shd{display:flex;align-items:baseline;gap:12px;margin:0 4px 12px;flex-wrap:wrap}
 .fx2-n{width:22px;height:22px;border-radius:50%;background:rgba(255,255,255,.12);display:inline-grid;place-items:center;font-size:12px;font-weight:700;color:var(--fx2-l2);align-self:center}
 .fx2-t{font-size:17px;font-weight:600;letter-spacing:-.015em}
@@ -243,4 +247,4 @@ body::after{content:"";position:fixed;left:0;right:0;bottom:0;height:40px;z-inde
 .fd-intro-by{font-size:15px;font-weight:500;letter-spacing:.01em;color:rgba(235,235,245,.5);animation:fd-by .4s ease-out .7s both}
 
 /* The word guide never runs behind the bottom credit strip: it scrolls inside itself. */
-#view-factory .fx2-legend-box{position:fixed;top:72px;bottom:60px;right:max(24px,calc(50vw - 526px));max-height:none;overflow-y:auto;box-sizing:border-box;height:fit-content}
+#view-factory .fx2-legend-box{position:fixed;top:72px;bottom:60px;right:max(24px,calc(50vw - 526px));max-height:calc(100vh - 132px);overflow-y:auto;box-sizing:border-box;height:fit-content}

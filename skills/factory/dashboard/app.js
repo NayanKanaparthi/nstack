@@ -10,6 +10,7 @@
   var ABOUT = 'This page shows one build: what needs you, how far along it is, and every piece the AI is building.';
   var EMPTY = 'No builds yet. In Claude Code, say: Use the factory to build <what you want>.';
   var ANSWER_HOW = 'To answer, go back to your Claude Code chat and say what you want.';
+  var PLAN_SUB = 'Pieces run top to bottom. Pieces in the same row run side by side. Each piece is built by one AI and checked by another.';
 
   /* The ten words of the legend (fixed text, same as the approved mockup). */
   var LEGEND = [
@@ -23,6 +24,15 @@
     ['Waiting for you', 'A decision only you can make. It appears at the top of the page.'],
     ['Try 2', 'How many times the builder has tried this piece. A piece sent back gets a new try. Writing the tests first is not counted.'],
     ['Built, not reviewed yet', 'The builder finished this piece. No checker has started on it yet.']
+  ];
+  /* The words next to each build in the build list (state_word on the board). */
+  var BUILD_WORDS = [
+    ['Working', 'The AI is building or checking a piece right now.'],
+    ['Quiet', 'Nothing is running and nothing needs you, but the build has not been still for long.'],
+    ['Stalled', 'Nothing has run for a long time and nothing needs you. Ask in your chat to run the build again.'],
+    ['Needs you', 'A question or a stuck piece is waiting for you. Open the build to see what to do.'],
+    ['All done', 'Every piece is done, but the build is not closed yet. Closing it is the last step.'],
+    ['Finished', 'The build is closed. Nothing is left to do.']
   ];
   var MEANING = {waiting: 0, building: 1, checking: 2, sent_back: 3, done: 4, stopped: 5, needs_you: 7, built: 9};
   var STATE_WORD = {
@@ -263,6 +273,12 @@
       var tag = h('div', 'fx2-tag', 'Needs you · ' + str(it.gate_label, 'Decision'));
       var q = exempt(h('div', 'fx2-q', str(it.question, 'A decision is needed (question not recorded)')), 'gate-question');
       add(p, tag, q);
+      if (str(it.note, '')) {
+        var nt = h('div', 'fx2-sug');
+        add(nt, h('div', 'fx2-sug-l', 'The note it left'),
+            exempt(fx(h('div', 'fx2-sug-a', it.note), 'stop-note'), 'stop-note'));
+        p.appendChild(nt);
+      }
       if (str(it.recommend, '')) {
         var sug = h('div', 'fx2-sug');
         add(sug, h('div', 'fx2-sug-l', 'Suggested answer'),
@@ -271,7 +287,7 @@
       }
       /* How to answer is plain text, not a button: the page cannot answer for the owner. */
       var how = h('div', 'fx2-how');
-      var when = '';
+      var when = str(it.when_text, '');
       if (str(it.asked_label, '')) when = 'Asked at ' + it.asked_label + '.';
       if (str(it.waiting_label, '')) when += (when ? ' ' : '') + 'Waiting ' + it.waiting_label + ' so far.';
       add(how, exempt(fx(h('p', 'fx2-answer', str(it.how, ANSWER_HOW)), 'answer-how'), 'answer-how'),
@@ -286,7 +302,7 @@
     var calm = obj(owner.calm);
     var stalled = calm.tone === 'stalled';
     var p = fx(h('section', 'fx2-mat fx2-need ' + (stalled ? 'fx2-stall' : 'fx2-no')), 'calm');
-    attr(p, 'data-tone', stalled ? 'stalled' : 'calm');
+    attr(p, 'data-tone', stalled ? 'stalled' : str(calm.tone, 'calm'));
     var body = h('div', 'fx2-calm-b');
     add(body, h('div', 'fx2-calm-h', str(calm.title, 'Nothing needs you')),
         plain(h('div', 'fx2-calm-p', str(calm.text, ''))));
@@ -315,7 +331,9 @@
     var meta = h('div', 'fx2-meta');
     var left = h('span', 'fx2-meta-l');
     if (str(owner.started_label, '')) {
-      var finished = st.board && st.board.build && st.board.build.state === 'done';
+      /* A closed build, or one whose pieces are all done, is not counting any more. */
+      var finished = (st.board && st.board.build && st.board.build.state === 'done') ||
+        obj(owner.calm).tone === 'all_done';
       text(left, 'Started at ' + owner.started_label + '. ');
       if (str(owner.elapsed_label, '')) add(left, document.createTextNode(finished ? 'Took ' : ''), h('b', '', owner.elapsed_label), document.createTextNode(finished ? '.' : ' so far.'));
     }
@@ -332,11 +350,16 @@
     d.addEventListener('toggle', function () { st.legendOpen = d.open; });
     d.appendChild(h('summary', '', 'What do these words mean?'));
     var box = h('div', 'fx2-glass fx2-legend-box');
-    LEGEND.forEach(function (row) {
-      var r = fx(h('div', 'fx2-lg'), 'legend-row');
-      add(r, exempt(fx(h('b', '', row[0]), 'legend-title'), 'legend-title'), plain(h('span', '', row[1])));
-      box.appendChild(r);
-    });
+    function rows(list) {
+      list.forEach(function (row) {
+        var r = fx(h('div', 'fx2-lg'), 'legend-row');
+        add(r, exempt(fx(h('b', '', row[0]), 'legend-title'), 'legend-title'), plain(h('span', '', row[1])));
+        box.appendChild(r);
+      });
+    }
+    rows(LEGEND);
+    box.appendChild(label(fx(h('div', 'fx2-lg-h', 'Words in the build list'), 'legend-group')));
+    rows(BUILD_WORDS);
     d.appendChild(box);
     return d;
   }
@@ -413,19 +436,27 @@
       return box;
     }
     if (finished) {
+      /* Open unless the person folded it: the page tells them to select a piece. */
       var d = fx(h('details', 'fx2-mat fx2-fold'), 'plan-fold');
-      foldOpen(d, 'plan');
+      d.open = st.folds.plan !== false;
       var sm = h('summary');
+      var sumd = label(fx(h('span', 'fx2-sumd', d.open ? 'Hide' : 'Show'), 'plan-fold-toggle'));
+      d.addEventListener('toggle', function () {
+        st.folds.plan = d.open;
+        sumd.textContent = d.open ? 'Hide' : 'Show';
+      });
       add(sm, h('span', 'fx2-ck', '✓'),
           label(h('span', 'fx2-sumt', 'The plan: ' + total + (total === 1 ? ' piece' : ' pieces') + ', all finished')),
-          label(h('span', 'fx2-sumd', 'Show')));
-      add(d, sm, add(h('div', 'fx2-foldbody'), flow(stages, byId, true)));
+          sumd);
+      /* The word guide sits outside the fold: a fixed box inside a glass panel would be clipped. */
+      add(box, add(h('div', 'fx2-plan-h fx2-plan-h-end'), legendBlock()));
+      add(d, sm, add(h('div', 'fx2-foldbody'), plain(h('div', 'fx2-sub', PLAN_SUB)), flow(stages, byId, true)));
       box.appendChild(d);
       return box;
     }
     var ph = h('div', 'fx2-plan-h');
     add(ph, h('div', 'fx2-h2', 'The plan'), legendBlock());
-    add(box, ph, plain(h('div', 'fx2-sub', 'Pieces run top to bottom. Pieces in the same row run side by side. Each piece is built by one AI and checked by another.')),
+    add(box, ph, plain(h('div', 'fx2-sub', PLAN_SUB)),
         flow(stages, byId, false));
     return box;
   }
@@ -541,6 +572,11 @@
     }
     add(b, top, exempt(h('div', 'fx2-who', who), 'who-line'),
         plain(h('div', 'fx2-pn', str(c.plain, ''))));
+    if (str(c.note, '')) {
+      var nt = h('div', 'fx2-note');
+      add(nt, h('span', 'fx2-note-l', 'The note it left: '), exempt(fx(h('span', '', c.note), 'stop-note'), 'stop-note'));
+      b.appendChild(nt);
+    }
     var then = str(c.then, '');
     if (then) b.appendChild(plain(h('div', 'fx2-th', /^Next:/.test(then) ? then : 'Then: ' + then)));
     b.appendChild(techLine('entry: ' + str(c.key, '(none)') + ' · call: ' + str(c.call, '(none)')));

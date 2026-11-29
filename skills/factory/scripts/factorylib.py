@@ -652,6 +652,8 @@ def plain_fallback_text(status):
 PLAIN_FALLBACK_DONE = "No summary for this step yet. Turn on technical details to read the original note."
 PLAIN_FALLBACK_EARLY = ("This step ended early. The reason was not written down. "
                         "Turn on technical details to read the original note.")
+EARLY_NO_REASON_TEXT = "This step ended early. The reason was not written down."
+STOPPED_NOTE_ONLY = "It ended early. Open it to read the note it left."
 # Fallback sentences older builds wrote into their logs, shown with today's words.
 _OLD_FALLBACKS = {
     "This step finished. Its original note is too technical to show here; "
@@ -773,9 +775,31 @@ def model_name(model):
     return text if _MODEL_ID_RE.match(text) else "Another AI model"
 
 
-def who_label(role, model):
-    """`Builder, Claude Sonnet 5.5`: the plain role and the model that played it."""
-    return "%s, %s" % (role_name(role), model_name(model))
+_RUNNER_NAMES = {"claude": "Claude", "claude-agent": "Claude", "codex": "Codex", "ollama": "a local model",
+                 "opencode": "OpenCode", "cursor": "Cursor", "cursor-agent": "Cursor"}
+
+
+def runner_name(runner):
+    """The program that ran a step, for when its model was not written down, or None."""
+    if not isinstance(runner, str) or not runner.strip():
+        return None
+    text = runner.strip()
+    if text.lower() in _RUNNER_NAMES:
+        return _RUNNER_NAMES[text.lower()]
+    return text if _MODEL_ID_RE.match(text) else None
+
+
+def step_model_name(model, runner=None):
+    """The model's name, else the program that ran it, else `Model not recorded`."""
+    if isinstance(model, str) and model.strip():
+        return model_name(model)
+    return runner_name(runner) or model_name(None)
+
+
+def who_label(role, model, runner=None):
+    """`Builder, Claude Sonnet 5.5`: the plain role and the model that played it. With no model
+    written down, the program that ran it (`Test writer, Codex`) when that was written down."""
+    return "%s, %s" % (role_name(role), step_model_name(model, runner))
 
 
 def clock_label(epoch):
@@ -845,6 +869,133 @@ def quote_plain(text, allowed=()):
     if len(ss) > 1 and not plain_check(" ".join(ss[:2]), allowed):
         return " ".join(ss[:2])
     return text.strip()
+
+
+# ---------------------------------------------------------------------------
+# text from a model or a terminal, made safe to show (no escape codes, no spinners)
+# ---------------------------------------------------------------------------
+
+# ESC [ ... final byte (colours, cursor moves, show/hide cursor), ESC ] ... BEL or ESC \ (titles),
+# the other two-byte ESC sequences
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[PX^_][^\x1b]*(?:\x1b\\)?|[@-Z\\-_])")
+# the same sequences after their escape byte was lost on the way: [?25l [?2026h [2K [1G
+_BARE_CSI_RE = re.compile(r"\[\?\d+[hl]|\[\d+(?:;\d+)*[GKJm]")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x9b]")
+# terminal spinner frames: the braille block and the usual circle and star frames
+_SPINNER_RE = re.compile(u"[⠀-⣿◐-◓◴-◷✢✳✶✻✽]")
+
+
+def clean_display(text):
+    """Text from a model or a terminal with escape codes, spinner frames and control
+    characters taken out. A carriage return redraws its line, so only the last drawing is kept."""
+    if not isinstance(text, str) or not text:
+        return text
+    text = _ANSI_RE.sub("", text)
+    text = _BARE_CSI_RE.sub("", text)
+    text = _SPINNER_RE.sub("", text)
+    lines = []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if "\r" in line:
+            drawn = [part for part in line.split("\r") if part.strip()]
+            line = drawn[-1] if drawn else ""
+        line = _CONTROL_RE.sub("", line)
+        lines.append(re.sub(r"[ \t]{2,}", " ", line).strip())
+    return "\n".join(lines).strip()
+
+
+# ---------------------------------------------------------------------------
+# why a step or a piece stopped, in plain words (PAGE-SPEC 4.5)
+# ---------------------------------------------------------------------------
+
+# the loop_stop reasons the engine writes, as the end of `It stopped because ...`
+_LOOP_STOP_WORDS = {
+    "launch_failed": "it could not start",
+    "stopped_by_owner": "you stopped it",
+    "locked_test_changed": "a locked test was changed or is missing",
+    "round_limit": "it used all its tries",
+    "time_limit": "it ran out of time",
+    "no_progress": "its last tries made no progress",
+    "no_verdict": "the checker's answer could not be read",
+    "no_outside_help": "no helper from another company could look at it",
+    "no_separate_checker": "the checker was not separate from the builder",
+    "no_test_file": "the tests it needs were never written",
+    "tests_unnamed": "the tests do not name their criteria",
+}
+_LAUNCH_NOTE_RE = re.compile(r"^\s*launch of [\w.-]+(?: for [\w.-]+)? ended with exit -?\d+:\s*", re.I)
+_FACTORY_PREFIX_RE = re.compile(r"^\s*factory:\s*", re.I)
+# known notes, told in plain words: (pattern, function of the match giving one sentence)
+_NOTE_WORDS = (
+    (re.compile(r"\brole ([\w-]+) has no effort\b", re.I),
+     lambda m: "The %s has no effort setting in the settings file." % role_name(m.group(1)).lower()),
+    (re.compile(r"\brole ([\w-]+) has no (model|runner)\b", re.I),
+     lambda m: "The %s has no %s setting in the settings file." % (role_name(m.group(1)).lower(), m.group(2).lower())),
+    (re.compile(r"\btimed out after (\d+)\s*s\b", re.I),
+     lambda m: "It ran past its time limit of %s." % plain_duration(int(m.group(1)))),
+    (re.compile(r"\b(?:usage|rate) limit|\bquota\b|\bout of credits?\b", re.I),
+     lambda m: "It ran out of usage."),
+    (re.compile(r"\bnot logged in\b|\blog in with\b|\bplease (?:log|sign) in\b|\bunauthori[sz]ed\b", re.I),
+     lambda m: "The program it needs is not logged in."),
+    (re.compile(r"\bnot installed\b|\bcommand not found\b|\bprogram not found\b", re.I),
+     lambda m: "A program it needs is not installed."),
+)
+_FAILURE_CLASS_WORDS = {"model-stall": "it got stuck"}
+
+
+def stop_note(*texts):
+    """The first note that was written, cleaned for showing: no escape codes, no launch prefix."""
+    for text in texts:
+        if not isinstance(text, str) or not text.strip():
+            continue
+        note = clean_display(redact(text)) or ""
+        note = _LAUNCH_NOTE_RE.sub("", note)
+        note = _FACTORY_PREFIX_RE.sub("", note).strip()
+        if note:
+            return note[:300]
+    return None
+
+
+def stop_explain(span=None, loop_stop=None):
+    """Why a step stopped, from every place the record may say it.
+
+    Returns {"because": the end of `It stopped because ...` or None,
+             "detail": one plain sentence from a known note or None,
+             "note": the note itself, cleaned, or None}."""
+    span = span if isinstance(span, dict) else {}
+    loop_stop = loop_stop if isinstance(loop_stop, dict) else {}
+    note = stop_note(span.get("notes"), span.get("last"), loop_stop.get("detail"), loop_stop.get("why"))
+    raw = " ".join(t for t in (span.get("notes"), loop_stop.get("detail"), loop_stop.get("why"))
+                   if isinstance(t, str))
+    because = None
+    if span.get("stop_reason") in _STOP_REASON_WORDS:
+        because = _STOP_REASON_WORDS[span["stop_reason"]]
+    elif loop_stop.get("reason") in _LOOP_STOP_WORDS:
+        because = _LOOP_STOP_WORDS[loop_stop["reason"]]
+    elif _LAUNCH_NOTE_RE.match(raw or ""):
+        because = _LOOP_STOP_WORDS["launch_failed"]
+    elif span.get("failure_class") in _FAILURE_CLASS_WORDS:
+        because = _FAILURE_CLASS_WORDS[span["failure_class"]]
+    detail = None
+    for pattern, words in _NOTE_WORDS:
+        match = pattern.search(raw) if raw else None
+        if match:
+            detail = words(match)
+            break
+    if because is None and detail is not None and detail.startswith("It ran past"):
+        because, detail = "it ran past its time limit", None
+    elif because is None and detail == "It ran out of usage.":
+        because, detail = "it ran out of usage", None
+    return {"because": because, "detail": detail, "note": note}
+
+
+def stop_sentence(explain, lead="It stopped"):
+    """`It stopped because it could not start. The test writer has no effort setting...`, or None
+    when the record gives no reason at all."""
+    parts = []
+    if explain.get("because"):
+        parts.append("%s because %s." % (lead, explain["because"]))
+    if explain.get("detail"):
+        parts.append(explain["detail"])
+    return " ".join(parts) or None
 
 
 # ---------------------------------------------------------------------------
@@ -2177,7 +2328,7 @@ def _tail_line(path, limit=200):
             data = stream.read()
     except OSError:
         return ""
-    for raw in reversed(data.decode("utf-8", "replace").splitlines()):
+    for raw in reversed((clean_display(data.decode("utf-8", "replace")) or "").splitlines()):
         if raw.strip():
             return redact_plain(raw.strip())[:limit]
     return ""
@@ -2350,16 +2501,46 @@ def _recent_piece(node, piece_names):
     return name, name
 
 
+def is_helper_call(span):
+    """True for the summary writer's own calls: helpers that write the plain notes. They are never
+    work on the build: they do not make it look busy, keep its clock running or show as activity."""
+    return isinstance(span, dict) and span.get("actor") in HELPER_ROLES
+
+
+def _loop_stops(spans):
+    """{piece: its newest loop_stop line}."""
+    found = {}
+    for span in spans:
+        if span.get("kind") == "loop_stop" and isinstance(span.get("node"), str) and span.get("node"):
+            found[span["node"]] = span
+    return found
+
+
+def _stop_of_call(span, loop_stops):
+    """The loop_stop line that tells why this call's piece stopped, when it came after the call began."""
+    stop = loop_stops.get(span.get("node")) if isinstance(span.get("node"), str) else None
+    if stop is None:
+        return None
+    began = _span_when(span, "start", "event")
+    when = _span_when(stop, "start", "event")
+    if began is not None and when is not None and when < began:
+        return None
+    return stop
+
+
 def _board_recent(spans, labels, states, now_epoch_value, piece_names=None, stop_plain=None, allowed=(),
                   deadline_names=()):
     piece_names = piece_names or {}
     stop_plain = stop_plain or {}
+    loop_stops = _loop_stops(spans)
     entries = []
     for span in spans:
         kind = span.get("kind")
         state = states.get(span["span_id"])
         plain = None
         piece_name = None
+        if kind in ("agent_call", "command") and is_helper_call(span):
+            continue
         if kind == "agent_call":
             who = role_label(span.get("actor"))
             label, _pid = _piece(span.get("node"), labels)
@@ -2396,7 +2577,8 @@ def _board_recent(spans, labels, states, now_epoch_value, piece_names=None, stop
             else:
                 continue
             if state in ("failed", "stopped"):
-                reason = _STOP_REASON_WORDS.get(span.get("stop_reason"), "the reason was not written down")
+                reason = stop_explain(span, _stop_of_call(span, loop_stops))["because"] \
+                    or "the reason was not written down"
                 plain = "%s did not finish %s because %s." % (actor_phrase, piece, reason)
         elif kind == "wait" and span.get("waiting_on") == "human":
             gate = span.get("gate") or "A decision"
@@ -2430,7 +2612,8 @@ def _board_recent(spans, labels, states, now_epoch_value, piece_names=None, stop
         epoch = to_epoch(when)
         if epoch is None:
             continue
-        entry = {"when": from_epoch(epoch), "text": text, "plain": plain, "piece_name": piece_name}
+        entry = {"when": from_epoch(epoch), "text": clean_display(text), "plain": clean_display(plain),
+                 "piece_name": piece_name}
         entries.append((epoch, entry))
     entries.sort(key=lambda item: item[0], reverse=True)
     return [item[1] for item in entries[:15]]
@@ -2510,6 +2693,7 @@ _PLAN_STAMPED_RE = re.compile(r"^plan-(\d{8}T\d{6}Z)(?:-(\d+))?\.json$")
 CHECKER_ROLES = ("checker", "plan-reviewer", "public-reviewer", "final-reviewer", "judge")
 TEST_ROLES = ("test-writer",)
 NON_PIECE_ROLES = ("orchestrator", "summaries")
+HELPER_ROLES = ("summaries",)
 NO_PLAIN_NAME = "A piece without a plain name"
 OTHER_WORK_NAME = "Work outside the plan"
 OTHER_WORK_PURPOSE = "Work that was done but is not one of the planned pieces."
@@ -2827,6 +3011,31 @@ def _then_last(call, piece_state, verdict, has_builder=True):
     return "Nothing else has run on this piece yet."
 
 
+def _active_loop_stops(spans, loop_stops):
+    """{piece: loop_stop line} for pieces the loop stopped and nothing has moved on since:
+    no later step, approval, start of a new drive, or owner's change (opened again, more rounds)."""
+    later = {}
+    for span in spans:
+        node = span.get("node")
+        if not isinstance(node, str):
+            continue
+        kind = span.get("kind")
+        if not ((kind in ("agent_call", "drive_start") and not is_helper_call(span))
+                or (kind == "verdict" and span.get("verdict") == "approved")
+                or (kind == "deviation" and span.get("failure_class") in SETTLING_DEVIATIONS)):
+            continue
+        when = _span_when(span, "start", "event")
+        if when is not None and when > later.get(node, float("-inf")):
+            later[node] = when
+    active = {}
+    for node, stop in loop_stops.items():
+        when = _span_when(stop, "start", "event")
+        if when is None or later.get(node, float("-inf")) > when:
+            continue
+        active[node] = stop
+    return active
+
+
 def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes, now_e, allowed):
     """The `plan` part of the board (PAGE-SPEC 3 and 4.3 to 4.5). Returns (plan, names, warnings)."""
     plan, unreadable = read_plan(build_dir)
@@ -2866,6 +3075,8 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
         by_node[node].append(call)
     for calls in by_node.values():
         calls.sort(key=lambda c: (c["start_e"], c["index"]))
+    loop_stops = _loop_stops(spans)
+    active_stops = _active_loop_stops(spans, loop_stops)
     # what the checks said: on the call itself, on a verdict line naming the call, or on a
     # verdict line for the piece (the automatic test check writes those)
     verdict_by_call, verdict_times = {}, {}
@@ -2955,13 +3166,18 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
         if node in waiting_nodes:
             return "needs_you"
         if not calls:
-            return "waiting"
+            return "stopped" if node in active_stops else "waiting"
         running = [c for c in calls if c["state"] == "running"]
         if running:
             return "building" if running[-1]["cls"] == "builder" else "checking"
         last = calls[-1]
         if last["state"] in ("failed", "stopped", "unfinished", "other"):
             return "stopped"
+        if node in active_stops:
+            # the loop stopped the piece after its last step: it is not moving on by itself
+            tail = [c for c in calls if c["counted"]]
+            if not (tail and tail[-1]["cls"] == "checker" and verdict_of(tail[-1], None) == "approved"):
+                return "stopped"
         counted = [c for c in calls if c["counted"]]
         if not counted:
             return "stopped"
@@ -3043,6 +3259,22 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
             nxt = later[0] if later else None
             plain_text = span.get("plain") if isinstance(span.get("plain"), str) and span.get("plain") \
                 and not span.get("plain_flag") else None
+            plain_text = clean_display(plain_text) or None
+            ended_early = c["state"] in ("failed", "stopped", "unfinished", "other")
+            explain = stop_explain(span, _stop_of_call(span, loop_stops) if nxt is None else None) \
+                if ended_early or not c["counted"] else {"because": None, "detail": None, "note": None}
+            if ended_early and (plain_text is None or span.get("plain_source") == "fallback"
+                                or current_plain_words(plain_text) == PLAIN_FALLBACK_EARLY):
+                # the fixed fallback hides a reason the record has: say it instead
+                plain_text = None
+                reason_text = stop_sentence(explain, "This step ended early")
+                if reason_text is None and explain["note"]:
+                    reason_text = "This step ended early. The note it left is shown below."
+                if reason_text is not None:
+                    plain_text = reason_text
+                    span = dict(span, plain_source="reason")
+                elif span.get("plain"):
+                    plain_text = EARLY_NO_REASON_TEXT
             if c["state"] == "running":
                 text = "The builder is working on it." if c["cls"] == "builder" \
                     else "The checker is reading the work and looking for problems."
@@ -3052,7 +3284,6 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
                 source = span.get("plain_source") if isinstance(span.get("plain_source"), str) else None
             else:
                 text, source = PLAIN_MISSING_TEXT, "missing"
-            ended_early = c["state"] in ("failed", "stopped", "unfinished", "other")
             next_step = span.get("next_step") if isinstance(span.get("next_step"), str) and span.get("next_step") else None
             if c["state"] == "running":
                 if c["tests"]:
@@ -3084,12 +3315,14 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
                 duration = plain_duration(end_e - start_e)
             raw_note = span.get("last") if isinstance(span.get("last"), str) and span.get("last") else (
                 span.get("notes") if isinstance(span.get("notes"), str) and span.get("notes") else "(empty)")
+            raw_note = clean_display(raw_note) or "(empty)"
             c["row"] = {
                 "key": span["span_id"], "call": span.get("call") if isinstance(span.get("call"), str) else None,
                 "label": c["label"], "role": c["role"] or None, "role_name": role_name(c["role"]),
-                "who": who_label(c["role"], span.get("model")),
+                "who": who_label(c["role"], span.get("model"), span.get("runner")),
                 "model": span.get("model") if isinstance(span.get("model"), str) and span.get("model") else None,
-                "model_name": model_name(span.get("model")),
+                "model_name": step_model_name(span.get("model"), span.get("runner")),
+                "runner": span.get("runner") if isinstance(span.get("runner"), str) and span.get("runner") else None,
                 "loop": _int_or_none(span.get("iteration")), "state": c["state"], "result": result,
                 "counted": c["counted"], "start": span.get("start"), "end": span.get("end"),
                 "start_label": clock_label(start_e) if start_e is not None else None,
@@ -3097,11 +3330,13 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
                 "duration_label": duration, "plain": text, "plain_source": source,
                 "plain_flag": span.get("plain_flag") or None, "then": then,
                 "stop_reason": c["stop_reason"], "next_step": next_step, "raw_note": raw_note,
+                "note": explain["note"] if ended_early else None,
                 "has_plain": plain_text is not None,
             }
             call_rows.append(c["row"])
         # now, last, roles, chips
         prior = None
+        stop_info = None
         running_calls = [c for c in calls if c["state"] == "running"]
         if state == "waiting":
             names_waiting = [names[d] for d in waits_for]
@@ -3133,10 +3368,33 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
             now_text = "The checker asked for fixes. The builder picks it up next."
         elif state == "stopped":
             last_call = calls[-1] if calls else None
-            if last_call is not None and last_call["row"]["has_plain"]:
+            own_stop = active_stops.get(node)
+            if last_call is not None and last_call["state"] in ("failed", "stopped", "unfinished", "other"):
+                explain = stop_explain(last_call["span"], _stop_of_call(last_call["span"], loop_stops))
+            else:
+                explain = stop_explain(None, own_stop)
+            reason_text = stop_sentence(explain, "It stopped")
+            if last_call is not None and last_call["row"]["has_plain"] \
+                    and last_call["row"]["plain_source"] not in ("fallback", "reason"):
                 now_text = quote_plain(last_call["row"]["plain"], allowed)
+            elif reason_text is not None:
+                now_text = reason_text
+            elif explain["note"]:
+                now_text = STOPPED_NOTE_ONLY
             else:
                 now_text = "This try ended early. The reason was not written down."
+            named = stop_sentence(explain, "%s stopped" % piece["name"])
+            if last_call is not None and last_call["row"]["has_plain"] \
+                    and last_call["row"]["plain_source"] not in ("fallback", "reason"):
+                named = None
+            stop_info = {"text": None if now_text == STOPPED_NOTE_ONLY else now_text,
+                         "question": named or ("%s stopped. %s" % (piece["name"], now_text)),
+                         "note": explain["note"],
+                         # the record says it stopped (not a step left open by a build that went quiet)
+                         "recorded": own_stop is not None or (last_call is not None and (
+                             last_call["state"] in ("failed", "stopped") or last_call["stop_reason"] is not None)),
+                         "at": (_span_when(own_stop, "start", "event") if own_stop is not None else None)
+                         or (_span_when(last_call["span"], "end", "event", "start") if last_call else None)}
         elif state == "needs_you":
             now_text = "This waits on your decision."
         else:
@@ -3203,7 +3461,7 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
             "waits_for_names": [names[d] for d in waits_for], "state": state, "state_label": label_of(state),
             "attempts": attempts, "reviews": reviews, "attempt_label": attempt_label, "now": now_text,
             "last": last, "roles": roles, "chips": {"earlier": len(chip_calls) - len(shown), "items": items},
-            "quiet_text": quiet_text, "summary": summary,
+            "quiet_text": quiet_text, "summary": summary, "stop": stop_info,
             "calls": [{k: v for k, v in row.items() if k != "has_plain"} for row in call_rows],
         })
     out_stages = []
@@ -3243,6 +3501,10 @@ ANSWER_HOW = "To answer, go back to your Claude Code chat and say what you want.
 ANSWER_HOW_STUCK = ("To answer, go back to your Claude Code chat and say what you want, for example: "
                     "give it more tries, stop it, or change what done means.")
 STALLED_TITLE = "Stalled: nothing is running"
+STOPPED_HOW = "Fix what it says, then tell Claude to try again."
+ALL_DONE_TITLE = "All done. The last step is yours."
+ALL_DONE_TEXT = "All pieces are done."
+ALL_DONE_HINT = "Ask Claude to close the build (factory finish)."
 STALLED_HINT = "To continue, ask Claude to run the build again (factory drive)."
 
 
@@ -3283,6 +3545,20 @@ def _owner_board(plan, waiting_items, meta, state, state_label, feature_closed, 
     all_done = total > 0 and counts["done"] == total
     finished = feature_closed and not needs
     stopped = counts["stopped"]
+    if not needs and not feature_closed and not all_done and not running_any and stopped:
+        # a stopped piece with no question open still waits on the owner: say so, with its reason
+        for piece in planned:
+            info = piece.get("stop") or {}
+            if piece["state"] != "stopped" or not info.get("recorded"):
+                continue
+            question = info.get("question") or "%s stopped. %s" % (piece["name"], STOPPED_NOTE_ONLY)
+            at = info.get("at")
+            items.append({"gate_label": STUCK_LABEL, "kind": "stopped", "question": question,
+                          "note": info.get("note"), "recommend": None, "piece": piece["id"],
+                          "asked_label": None, "waiting_label": None,
+                          "when_text": ("Stopped at %s." % _clock_or_day(at, now_e)) if at is not None else None,
+                          "how": STOPPED_HOW})
+        needs = bool(items)
     noun = "piece" if total == 1 else "pieces"
     tail = _other_sentence(other["running"])
     if finished and total and all_done:
@@ -3297,7 +3573,9 @@ def _owner_board(plan, waiting_items, meta, state, state_label, feature_closed, 
             sentence += (" 1 piece ended early, so it needs another try." if stopped == 1 else
                          " %d pieces ended early, so they need another try." % stopped)
         stuck_items = sum(1 for item in items if item["kind"] == "stuck")
-        if items[0]["kind"] == "stuck":
+        if items[0]["kind"] == "stopped":
+            pass  # the ended-early words above already say it
+        elif items[0]["kind"] == "stuck":
             sentence += (" One piece is stuck and needs your decision." if stuck_items == 1 else
                          " %d pieces are stuck and need your decision." % stuck_items)
         else:
@@ -3336,6 +3614,8 @@ def _owner_board(plan, waiting_items, meta, state, state_label, feature_closed, 
         calm = {"title": STALLED_TITLE, "tone": "stalled",
                 "text": "Last activity %s." % _local_day_clock(build_last, now_e),
                 "hint": STALLED_HINT}
+    elif not needs and all_done and not finished:
+        calm = {"title": ALL_DONE_TITLE, "text": ALL_DONE_TEXT, "hint": ALL_DONE_HINT, "tone": "all_done"}
     elif not needs:
         if state == "done":
             text = "This build is finished. Nothing is left to decide."
@@ -3482,6 +3762,11 @@ def board(build_dir, now_value=None, cfg=None):
     mtimes = _out_mtimes(build_dir)
     per_span, build_last = _activity(read, mtimes)
     stale = build_last is not None and (now_e - build_last) > timers["stale_s"]
+    # the last time the build itself moved: the summary writer's own calls do not count
+    work_times = [per_span[s["span_id"]] for s in spans
+                  if not is_helper_call(s) and per_span.get(s["span_id"]) is not None]
+    work_last = max(work_times) if work_times else build_last
+    work_stale = work_last is not None and (now_e - work_last) > timers["stale_s"]
     labels = _piece_names(spans, build_dir)
     states = {}
     for span in spans:
@@ -3531,7 +3816,7 @@ def board(build_dir, now_value=None, cfg=None):
                 last = _tail_line(out_path)
         if not last and isinstance(span.get("notes"), str):
             last = span["notes"][:200]
-        last = last[:200]
+        last = (clean_display(last) or "")[:200]
         own_last = per_span.get(span_id)
         last_age = max(0, int(now_e - own_last)) if own_last is not None else None
         quiet = state == "running" and last_age is not None and last_age > timers["quiet_s"]
@@ -3579,11 +3864,11 @@ def board(build_dir, now_value=None, cfg=None):
         if "question" in span.get("not_recorded", []):
             question = "A decision is needed (question not recorded)"
         else:
-            question = span.get("question") or span.get("notes") or "A decision is needed"
+            question = clean_display(span.get("question") or span.get("notes")) or "A decision is needed"
         waiting.append((since_e if since_e is not None else now_e, {
             "gate": span.get("gate") or "Decision",
             "question": question,
-            "recommend": span.get("recommend") if isinstance(span.get("recommend"), str) else None,
+            "recommend": clean_display(span.get("recommend")) if isinstance(span.get("recommend"), str) else None,
             "since": since,
             "mins": int(max(0, now_e - since_e) // 60) if since_e is not None else None,
         }))
@@ -3646,7 +3931,7 @@ def board(build_dir, now_value=None, cfg=None):
     marker = _finish_marker(spans)
     feature_closed = marker is not None
     running_any = any(s.get("kind") in ("agent_call", "command") and states[s["span_id"]] == "running"
-                      for s in spans)
+                      and not is_helper_call(s) for s in spans)
     if waiting_entries:
         state = "waiting"
         state_label = BUILD_STATE_LABELS["waiting"]
@@ -3658,7 +3943,7 @@ def board(build_dir, now_value=None, cfg=None):
         state_label = BUILD_STATE_LABELS["running"]
     else:
         state = "idle"
-        state_label = ("No activity since %s" % _day_label(build_last, now_e)) if build_last is not None \
+        state_label = ("No activity since %s" % _day_label(work_last, now_e)) if work_last is not None \
             else "No activity logged yet"
 
     current_phase = None
@@ -3689,8 +3974,8 @@ def board(build_dir, now_value=None, cfg=None):
     if started_e is not None:
         if state in ("running", "waiting"):
             elapsed_total = max(0, int(now_e - started_e))
-        elif build_last is not None:
-            elapsed_total = max(0, int(min(build_last, now_e) - started_e))
+        elif work_last is not None:
+            elapsed_total = max(0, int(min(work_last, now_e) - started_e))
     stops = []
     raw_stops = meta.get("stop_times")
     if isinstance(raw_stops, list):
@@ -3710,7 +3995,8 @@ def board(build_dir, now_value=None, cfg=None):
         count = len(read["bad_fields"])
         warnings.append(_count_phrase(count, "%d detail in the build record could not be read, so it shows as not recorded",
                                       "%d details in the build record could not be read, so they show as not recorded"))
-    open_work = [item for item in unfinished(read, now_text, cfg) if item["reason"] != "human"]
+    open_work = [item for item in unfinished(read, now_text, cfg)
+                 if item["reason"] != "human" and not is_helper_call(item["span"])]
     if open_work:
         oldest = max(item["age_s"] for item in open_work)
         warnings.append("%s started and never finished. The oldest started %s ago." % (
@@ -3745,9 +4031,9 @@ def board(build_dir, now_value=None, cfg=None):
     owner_items = []
     for entry, extra in zip(waiting_entries, [x[1] for x in waiting_extra]):
         owner_items.append(dict(entry, since_e=extra["since_e"]))
-    owner = _owner_board(plan_out, owner_items, meta, state, state_label, feature_closed, build_last,
+    owner = _owner_board(plan_out, owner_items, meta, state, state_label, feature_closed, work_last,
                          started, elapsed_total, now_e, allowed, stop_plain,
-                         running_any=running_any, quiet_s=timers["quiet_s"], stale=stale)
+                         running_any=running_any, quiet_s=timers["quiet_s"], stale=work_stale)
     deadline_names = {item["label"] for item in stops}
     shown_phase = phase_label(current_phase)
     if state == "done":
@@ -3815,7 +4101,7 @@ def list_builds(factory_home=None, now_value=None, cfg=None):
             meta = load_meta(path)
             title = meta.get("title") if isinstance(meta.get("title"), str) and meta.get("title") else None
             waiting = len(data["waiting_on_you"])
-            word = ("Needs you" if waiting > 0
+            word = ("Needs you" if waiting > 0 or data["owner"].get("needs_you")
                     else "Working" if data["build"]["state"] == "running"
                     else "Finished" if data["build"]["state"] == "done"
                     else "Stalled" if data["owner"].get("stalled")

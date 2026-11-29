@@ -230,7 +230,7 @@ async function T_TN_30(browser, fixture) {
       equal(await card.locator('.fx2-on').count(), 0, 'built card running ring');
       await page.getByText('What do these words mean?', { exact: true }).click();
       const rows = page.locator('[data-fx="legend-row"]');
-      equal(await rows.count(), 10, 'legend row count');
+      equal(await rows.count(), 16, 'legend row count: ten piece words, then six build list words');
       equal(await rows.nth(9).locator('[data-fx="legend-title"]').innerText(),
         'Built, not reviewed yet', 'tenth legend title');
       await page.keyboard.press('Escape');
