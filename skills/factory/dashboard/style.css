@@ -64,6 +64,11 @@ button{background:#1b2029;color:var(--tx);border:1px solid var(--line);border-ra
 .fx2-how{margin-top:22px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
 .fx2-cta{display:inline-flex;align-items:center;padding:11px 22px;border-radius:999px;background:var(--fx2-blue);color:#fff;font-weight:600;font-size:15px;cursor:default}
 .fx2-how-m{font-size:13px;color:var(--fx2-l2)}
+.fx2-answer{flex:1 1 100%;margin:0;max-width:820px;font-size:15px;line-height:1.45;color:var(--fx2-l1)}
+.fx2-about{margin:-18px 4px 24px;font-size:14px;line-height:1.45;color:var(--fx2-l2);max-width:760px}
+.fx2-need.fx2-stall{display:flex;align-items:center;gap:18px;padding:20px 26px;border:.5px solid rgba(255,159,10,.45);background:linear-gradient(160deg,rgba(255,159,10,.14),rgba(255,255,255,.04) 60%)}
+.fx2-okc.fx2-stallc{background:rgba(255,159,10,.18);color:var(--fx2-orange)}
+.fx2-calm-hint{margin-top:4px;color:var(--fx2-l1)}
 .fx2-need.fx2-no{display:flex;align-items:center;gap:18px;padding:20px 26px}
 .fx2-okc{width:44px;height:44px;border-radius:50%;display:grid;place-items:center;background:rgba(48,209,88,.18);color:var(--fx2-green);font-size:21px;flex:none;font-weight:600}
 .fx2-calm-h{font-size:20px;font-weight:600;letter-spacing:-.015em}

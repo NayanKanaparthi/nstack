@@ -137,7 +137,7 @@ async function installClock(page, iso) {
 }
 
 async function openState(browser, fixtureHome, build, options) {
-  const now = CLOCKS[build] || CLOCKS.pg1;
+  const now = (options && options.now) || CLOCKS[build] || CLOCKS.pg1;
   const home = options && options.empty ? `${fixtureHome}-empty` : fixtureHome;
   const server = await startServer(home, now);
   const made = await guardedContext(browser, options && options.context);
@@ -389,7 +389,7 @@ async function pageCases(browser, home) {
     const state = await openState(browser, home, 'pg-needs', {seen: true}); await settleData(state.page);
     equal(await state.page.locator('[data-fx=needs]').count(), 1);
     const text = await state.page.locator('[data-fx=needs]').innerText();
-    for (const phrase of ['Needs you · Release decision', 'Suggested answer', 'Asked at', 'Reply in your Claude Code session']) check(text.includes(phrase), `${phrase} missing`);
+    for (const phrase of ['Needs you · Release decision', 'Suggested answer', 'Asked at', 'To answer, go back to your Claude Code chat and say what you want.']) check(text.includes(phrase), `${phrase} missing`);
     equal(await state.page.locator('[data-fx=needs] button, [data-fx=needs] input, [data-fx=needs] textarea, [data-fx=needs] select, [data-fx=needs] a[href]').count(), 0);
     equal(await state.page.locator('[data-fx=sentence]').innerText(), '3 of 4 pieces are done. Your answer is needed: release decision.');
     await cleanupState(state);
@@ -464,7 +464,7 @@ async function pageCases(browser, home) {
     const state = await openState(browser, home, 'pg1', {seen: true}); await settleData(state.page);
     await state.page.getByText('What do these words mean?', {exact: true}).click();
     equal(await state.page.locator('[data-fx=legend-row]').count(), 10);
-    equal(await state.page.locator('[data-fx=legend-title]').allInnerTexts(), ['Waiting', 'Building', 'Being checked', 'Sent back', 'Done', 'Stopped', "Didn't finish (shown as 'failed' in technical details)", 'Waiting for you', 'Attempt 2 of this piece', 'Built, waiting for a check']);
+    equal(await state.page.locator('[data-fx=legend-title]').allInnerTexts(), ['Waiting', 'Building', 'Being checked', 'Sent back', 'Done', 'Stopped', "Didn't finish (shown as 'failed' in technical details)", 'Waiting for you', 'Try 2', 'Built, not reviewed yet']);
     await cleanupState(state);
   });
 
@@ -488,6 +488,61 @@ async function pageCases(browser, home) {
     const lastBounds = await last.boundingBox();
     check(lastBounds.y >= boxBounds.y && lastBounds.y + lastBounds.height <= stripTop,
       'last word guide entry is not fully visible above the bottom credit strip');
+    await cleanupState(state);
+  });
+
+  await test('T-DB-80', async () => {
+    // How to answer is a sentence, not a blue pill that looks clickable and does nothing.
+    const state = await openState(browser, home, 'pg-needs', {seen: true}); await settleData(state.page);
+    equal(await state.page.locator('.fx2-cta').count(), 0);
+    const how = state.page.locator('[data-fx=answer-how]');
+    equal(await how.count(), 1);
+    equal(await how.evaluate((el) => el.tagName), 'P');
+    equal(await how.innerText(), 'To answer, go back to your Claude Code chat and say what you want.');
+    const look = await how.evaluate((el) => { const s = getComputedStyle(el); return [s.cursor, s.backgroundColor, s.borderRadius]; });
+    check(look[0] !== 'pointer', 'answer sentence has a pointer cursor');
+    check(look[1] === 'rgba(0, 0, 0, 0)', `answer sentence has a button background: ${look[1]}`);
+    equal(look[2], '0px');
+    await cleanupState(state);
+  });
+
+  await test('T-DB-81', async () => {
+    // One line says what the page is; the bar fills with finished pieces only (1 of 4).
+    const state = await openState(browser, home, 'pg1', {seen: true}); await settleData(state.page);
+    equal(await state.page.locator('[data-fx=about]').innerText(),
+      'This page shows one build: what needs you, how far along it is, and every piece the AI is building.');
+    const widths = await state.page.locator('[data-fx=progress]').evaluate((bar) => [bar.getBoundingClientRect().width,
+      Array.from(bar.children).map((child) => child.getBoundingClientRect().width)]);
+    equal(widths[1].length, 1);
+    check(Math.abs(widths[1][0] / widths[0] - 0.25) < 0.01, `bar is not a quarter full: ${widths[1][0]} of ${widths[0]}`);
+    await cleanupState(state);
+  });
+
+  await test('T-DB-82', async () => {
+    // Long after the last activity, with nothing running and nothing asked, the page says it stalled.
+    const state = await openState(browser, home, 'pg1', {seen: true, now: '2026-01-10T18:00:00Z'}); await settleData(state.page);
+    const calm = state.page.locator('[data-fx=calm]');
+    equal(await calm.getAttribute('data-tone'), 'stalled');
+    const text = await calm.innerText();
+    check(text.includes('Stalled: nothing is running'), 'stalled title missing');
+    check(!text.includes('Nothing needs you'), 'stalled build still says nothing needs you');
+    equal(await state.page.locator('[data-fx=calm-hint]').innerText(), 'To continue, ask Claude to run the build again (factory drive).');
+    await state.page.screenshot({path: shot('T-DB-82-stalled.png')});
+    await cleanupState(state);
+  });
+
+  await test('T-DB-83', async () => {
+    // The drawer numbers builder tries, names the role with its model, and says what really came next.
+    const state = await openState(browser, home, 'pg1', {seen: true}); await settleData(state.page);
+    await state.page.locator('[data-piece=B1]').click();
+    const labels = await state.page.locator('[data-fx=call] .fx2-call-a b').allInnerTexts();
+    equal(labels, ['Try 1', 'Review 1', 'Try 2']);
+    const who = await state.page.locator('[data-fx=call] .fx2-who').allInnerTexts();
+    check(who[0].startsWith('Builder, Claude Sonnet 5.5 · '), `who line: ${who[0]}`);
+    const then = await state.page.locator('[data-fx=call] .fx2-th').allInnerTexts();
+    equal(then.slice(0, 2), ['Then: A checker reviewed it.', 'Then: Sent back to the builder for fixes.']);
+    const drawer = await state.page.locator('[data-fx=drawer]').innerText();
+    for (const old of ['Attempt', 'Another AI model', 'too technical']) check(!drawer.includes(old), `${old} still shown`);
     await cleanupState(state);
   });
 
@@ -557,7 +612,7 @@ async function watermarkAndLiveCases(browser, home) {
 
   await test('T-DB-65', async () => {
     const state = await openState(browser, home, 'pg1', {seen: true, empty: true, path: '/'}); await settleData(state.page);
-    equal(await state.page.locator('[data-fx=empty]').innerText(), 'No factory builds yet. Start one with /factory in Claude Code.');
+    equal(await state.page.locator('[data-fx=empty]').innerText(), 'No builds yet. In Claude Code, say: Use the factory to build <what you want>.');
     equal(await state.page.title(), 'factory'); await state.page.screenshot({path: shot('T-DB-65-empty.png')}); await cleanupState(state);
   });
 

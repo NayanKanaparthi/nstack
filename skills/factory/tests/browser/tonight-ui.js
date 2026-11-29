@@ -209,12 +209,12 @@ async function T_TN_30(browser, fixture) {
     try {
       const { page } = opened;
       equal(await page.locator('[data-fx="sentence"]').innerText(),
-        'Building: 1 of 4 pieces done, 1 waiting for a check, none running right now.',
+        'Building: 1 of 4 pieces done, 1 not reviewed yet, none running right now.',
         'T-TN-30 built sentence');
       const card = page.locator('[data-piece="B1"]');
       equal(await card.getAttribute('data-state'), 'built', 'B1 state');
       const state = card.locator('.fx2-st').first();
-      check((await state.innerText()).startsWith('Built, waiting for a check'), 'built state text');
+      check((await state.innerText()).startsWith('Built, not reviewed yet'), 'built state text');
       check(await state.evaluate((node) => node.classList.contains('fx2-st-built')),
         'built state color class missing');
       const colors = await state.evaluate((node) => {
@@ -226,13 +226,13 @@ async function T_TN_30(browser, fixture) {
         return value;
       });
       equal(colors[0], colors[1], 'built and sent-back colors');
-      contains(await card.innerText(), 'Built. Waiting for a check. No checker has started yet.');
+      contains(await card.innerText(), 'Built. No checker has started reviewing it yet.');
       equal(await card.locator('.fx2-on').count(), 0, 'built card running ring');
       await page.getByText('What do these words mean?', { exact: true }).click();
       const rows = page.locator('[data-fx="legend-row"]');
       equal(await rows.count(), 10, 'legend row count');
       equal(await rows.nth(9).locator('[data-fx="legend-title"]').innerText(),
-        'Built, waiting for a check', 'tenth legend title');
+        'Built, not reviewed yet', 'tenth legend title');
       await page.keyboard.press('Escape');
       await card.click();
       contains(await page.locator('[data-fx="drawer"]').innerText(),
@@ -261,10 +261,13 @@ async function T_TN_31(browser, fixture) {
     const quiet = await openPage(browser, server, 'tn/quiet', '2026-01-11T05:35:00Z');
     try {
       equal(await quiet.page.locator('[data-fx="sentence"]').innerText(),
-        'Nothing is running. Last activity Jan 10, 9:35 am. 1 of 4 pieces done, 1 waiting for a check.',
+        'Nothing is running. Last activity Jan 10, 9:35 am. 1 of 4 pieces done, 1 not reviewed yet.',
         'quiet sentence');
+      // Quiet overnight with nothing asked: the calm panel says the build stalled and how to go on.
       contains((await quiet.page.locator('[data-fx="calm"]').innerText()).toLowerCase(),
-        'nothing is running either');
+        'stalled: nothing is running');
+      contains(await quiet.page.locator('[data-fx="calm"]').innerText(),
+        'To continue, ask Claude to run the build again (factory drive).');
       await quiet.page.screenshot({ path: screenshotPath('T-TN-31-quiet.png'), fullPage: true });
     } finally {
       await closePage(quiet);
@@ -354,12 +357,12 @@ async function T_TN_33(browser, fixture) {
     try {
       const { page } = opened;
       equal(await page.locator('[data-fx="sentence"]').innerText(),
-        'Building: 0 of 7 pieces done, 1 waiting for a check. 1 other task running.',
+        'Building: 0 of 7 pieces done, 1 not reviewed yet. 1 other task running.',
         'other-work sentence');
       equal(await page.locator('[data-fx="progress"]').getAttribute('aria-valuemax'), '7',
         'planned progress maximum');
       const stages = page.locator('[data-fx="stage-name"]');
-      equal(await stages.last().innerText(), 'Other work', 'last stage name');
+      equal(await stages.last().innerText(), 'Work outside the plan', 'last stage name');
       contains(await page.locator('[data-piece="P1"]').innerText(), 'Plan piece one');
       check(!(await page.locator('body').innerText()).includes('Planner model rule overridden'),
         'event note renamed the planned piece');

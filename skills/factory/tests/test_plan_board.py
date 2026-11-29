@@ -324,10 +324,10 @@ class BoardOwnerContractTests(PageFixtureCase):
         pieces = {piece["id"]: piece for piece in board["plan"]["pieces"]}
         a1, b1, b2, c1 = [pieces[key] for key in ("A1", "B1", "B2", "C1")]
         self.assertEqual((a1["state"], a1["attempts"], a1["reviews"], a1["summary"]),
-                         ("done", 1, 1, "1 attempt · 15 min"))
+                         ("done", 1, 1, "1 try · 15 min"))
         self.assertEqual([chip["text"] for chip in a1["chips"]["items"]], ["Built", "Approved"])
         self.assertEqual((b1["state"], b1["attempts"], b1["reviews"]), ("building", 2, 1))
-        self.assertEqual(b1["attempt_label"], "Attempt 2 of this piece")
+        self.assertEqual(b1["attempt_label"], "Try 2")
         self.assertEqual(b1["now"], "The builder is making the fixes the checker asked for.")
         self.assertEqual(b1["last"]["label"], "Review 1")
         self.assertEqual([chip["text"] for chip in b1["chips"]["items"]],
@@ -371,10 +371,10 @@ class BoardOwnerContractTests(PageFixtureCase):
         _, purpose = self.board(purpose_build)
         purpose_b1 = next(piece for piece in purpose["plan"]["pieces"] if piece["id"] == "B1")
         self.assertEqual((purpose_b1["attempts"], purpose_b1["attempt_label"]),
-                         (2, "Attempt 2 of this piece"))
+                         (2, "Try 2"))
         uncounted = next(call for call in purpose_b1["calls"] if call["call"] == "B1.maker.2")
         self.assertEqual((uncounted["result"], uncounted["counted"], uncounted["label"]),
-                         ("Stopped on purpose", False, "Attempt, ended early"))
+                         ("Stopped on purpose", False, "Try, ended early"))
 
         grouped_lines = [
             start_line("ga", "2026-01-10T14:00:00Z", "test-writer", "A1.writer-a.1",
@@ -390,9 +390,9 @@ class BoardOwnerContractTests(PageFixtureCase):
         _, grouped = self.board(group_build, "2026-01-10T14:20:00Z")
         grouped_a1 = next(piece for piece in grouped["plan"]["pieces"] if piece["id"] == "A1")
         self.assertEqual((grouped_a1["attempts"], grouped_a1["attempt_label"],
-                          grouped_a1["state"]), (1, "", "built"))
+                          grouped_a1["state"]), (0, "", "built"))
         self.assertEqual([call["label"] for call in grouped_a1["calls"]],
-                         ["Attempt 1", "Attempt 1"])
+                         ["Tests written", "Tests written"])
 
         completed = pg1_lines() + [
             end_line("b2c1", "2026-01-10T14:35:00Z",
@@ -428,7 +428,7 @@ class BoardOwnerContractTests(PageFixtureCase):
                          ("needs_you", "Waiting for you", "This waits on your decision."))
         self.assertTrue(needs["owner"]["needs_you"])
         self.assertEqual(needs["owner"]["items"][0]["how"],
-                         "Answer in the session where you are running the build.")
+                         "To answer, go back to your Claude Code chat and say what you want.")
         self.assertEqual(needs["owner"]["sentence"],
                          "3 of 4 pieces are done. Your answer is needed: release decision.")
 
@@ -484,9 +484,9 @@ class BoardOwnerContractTests(PageFixtureCase):
         ]
         extra_build = self.make_custom("pg-extra", extra_lines)
         _, extra = self.board(extra_build)
-        self.assertEqual(extra["plan"]["stages"][-1]["name"], "Other work")
+        self.assertEqual(extra["plan"]["stages"][-1]["name"], "Work outside the plan")
         self.assertEqual(extra["plan"]["stages"][-1]["purpose"],
-                         "Work in the log that the plan does not list.")
+                         "Work that was done but is not one of the planned pieces.")
         self.assertEqual(extra["plan"]["pieces"][-1]["name"], "Extra work")
 
         unlabelled_lines = pg1_lines() + [
@@ -530,7 +530,7 @@ class BoardOwnerContractTests(PageFixtureCase):
         calls = {call["call"]: call for call in pieces["B1"]["calls"]}
         maker = calls["B1.maker.1"]
         self.assertEqual((maker["label"], maker["role_name"], maker["model_name"]),
-                         ("Attempt 1", "Builder", "Claude Sonnet 5.5"))
+                         ("Try 1", "Builder", "Claude Sonnet 5.5"))
         self.assertEqual((maker["start_label"], maker["end_label"], maker["duration_label"]),
                          ("9:15 am", "9:30 am", "15 min"))
         self.assertEqual(maker["then"], "A checker reviewed it.")
@@ -549,13 +549,14 @@ class BoardOwnerContractTests(PageFixtureCase):
                           if piece["id"] == "C1")
         flagged_call = next(call for call in flagged_c1["calls"] if call["call"] == "C1.maker.1")
         self.assertEqual(flagged_call["plain"],
-                         "No plain summary has been written for this step yet.")
+                         "No summary for this step yet.")
         self.assertEqual(flagged_call["plain_source"], "missing")
 
         self.assertEqual(lib.role_name("public-reviewer"), "Independent reviewer")
         self.assertEqual(lib.role_name("foo-bar"), "Foo bar")
         self.assertEqual(lib.model_name("qwen3:14b"), "Qwen 3 (14B, local)")
-        self.assertEqual(lib.model_name("weird-model"), "Another AI model")
+        self.assertEqual(lib.model_name("weird-model"), "weird-model")
+        self.assertEqual(lib.model_name("a model with spaces"), "Another AI model")
         self.assertEqual(lib.model_name(None), "Model not recorded")
         self.assertLessEqual(len(board["recent"]), 15)
         plains = [item["plain"] for item in board["recent"]]

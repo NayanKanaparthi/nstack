@@ -7,23 +7,26 @@
   var ROOT_ID = 'fx-root', VIEW_ID = 'view-factory';
   var FAST_MS = 3000, SLOW_MS = 10000, RETRY_MS = 3000;
   var ASK_POINTER = 'Answer at the top of this page.';
+  var ABOUT = 'This page shows one build: what needs you, how far along it is, and every piece the AI is building.';
+  var EMPTY = 'No builds yet. In Claude Code, say: Use the factory to build <what you want>.';
+  var ANSWER_HOW = 'To answer, go back to your Claude Code chat and say what you want.';
 
   /* The ten words of the legend (fixed text, same as the approved mockup). */
   var LEGEND = [
     ['Waiting', 'This piece cannot start yet because it needs other pieces to finish first.'],
     ['Building', 'A builder is making this piece right now.'],
     ['Being checked', "A different AI is reading the builder's work and looking for problems."],
-    ['Sent back', 'The checker found problems. The builder will fix them in a new attempt.'],
+    ['Sent back', 'The checker found problems. The builder will fix them in a new try.'],
     ['Done', 'The checker is satisfied. Nothing more is needed on this piece.'],
-    ['Stopped', 'This attempt ended early, on purpose or because something ran out or got stuck. The note says which and what happens next.'],
-    ["Didn't finish (shown as 'failed' in technical details)", 'This attempt ended with a problem it could not fix by itself, such as hitting a usage limit. The note says why, and another attempt follows.'],
+    ['Stopped', 'This try ended early, on purpose or because something ran out or got stuck. The note says which and what happens next.'],
+    ["Didn't finish (shown as 'failed' in technical details)", 'This try ended with a problem it could not fix by itself, such as hitting a usage limit. The note says why, and another try follows.'],
     ['Waiting for you', 'A decision only you can make. It appears at the top of the page.'],
-    ['Attempt 2 of this piece', 'How many times a builder has taken a turn at this piece. A piece sent back gets a new attempt.'],
-    ['Built, waiting for a check', 'The builder finished this piece. No checker has started on it yet.']
+    ['Try 2', 'How many times the builder has tried this piece. A piece sent back gets a new try. Writing the tests first is not counted.'],
+    ['Built, not reviewed yet', 'The builder finished this piece. No checker has started on it yet.']
   ];
   var MEANING = {waiting: 0, building: 1, checking: 2, sent_back: 3, done: 4, stopped: 5, needs_you: 7, built: 9};
   var STATE_WORD = {
-    waiting: 'Waiting', building: 'Building', checking: 'Being checked', built: 'Built, waiting for a check',
+    waiting: 'Waiting', building: 'Building', checking: 'Being checked', built: 'Built, not reviewed yet',
     sent_back: 'Sent back for fixes', stopped: 'Stopped', done: 'Done', needs_you: 'Waiting for you'
   };
 
@@ -108,12 +111,12 @@
     el.root = root;
     el.page = h('div', 'fx2-page');
     el.data = h('div', 'fx2-data');
-    el.emptyMsg = fx(h('div', 'fx2-empty', 'No factory builds yet. Start one with /factory in Claude Code.'), 'empty');
+    el.emptyMsg = fx(h('div', 'fx2-empty', EMPTY), 'empty');
     el.emptyMsg.style.display = 'none';
     el.warn = fx(h('div', 'fx2-warn'), 'warnings');
     el.warn.style.display = 'none';
     el.foot = fx(h('div', 'fx2-foot'), 'footer');
-    el.footMsg = h('div', 'fx2-foot-msg', 'Select any piece to see what each attempt did and why.');
+    el.footMsg = h('div', 'fx2-foot-msg', 'Select any piece to see what each try did and why.');
     el.footAge = h('div', 'fx2-foot-age', '');
     add(el.foot, el.footMsg, el.footAge);
     add(el.page, el.data, el.emptyMsg, el.foot);
@@ -266,12 +269,13 @@
             exempt(h('div', 'fx2-sug-a', it.recommend), 'gate-suggestion'));
         p.appendChild(sug);
       }
+      /* How to answer is plain text, not a button: the page cannot answer for the owner. */
       var how = h('div', 'fx2-how');
-      var pillText = 'Reply in your Claude Code session';
       var when = '';
       if (str(it.asked_label, '')) when = 'Asked at ' + it.asked_label + '.';
       if (str(it.waiting_label, '')) when += (when ? ' ' : '') + 'Waiting ' + it.waiting_label + ' so far.';
-      add(how, h('span', 'fx2-cta', pillText), when ? h('span', 'fx2-how-m', when) : null);
+      add(how, exempt(fx(h('p', 'fx2-answer', str(it.how, ANSWER_HOW)), 'answer-how'), 'answer-how'),
+          when ? h('span', 'fx2-how-m', when) : null);
       p.appendChild(how);
       out.push(p);
     });
@@ -280,11 +284,15 @@
 
   function calmPanel(owner) {
     var calm = obj(owner.calm);
-    var p = fx(h('section', 'fx2-mat fx2-need fx2-no'), 'calm');
+    var stalled = calm.tone === 'stalled';
+    var p = fx(h('section', 'fx2-mat fx2-need ' + (stalled ? 'fx2-stall' : 'fx2-no')), 'calm');
+    attr(p, 'data-tone', stalled ? 'stalled' : 'calm');
     var body = h('div', 'fx2-calm-b');
     add(body, h('div', 'fx2-calm-h', str(calm.title, 'Nothing needs you')),
         plain(h('div', 'fx2-calm-p', str(calm.text, ''))));
-    add(p, h('div', 'fx2-okc', '✓'), body);
+    /* The hint names Claude and a command, so it is kept out of the plain-word check. */
+    if (str(calm.hint, '')) body.appendChild(exempt(fx(h('div', 'fx2-calm-p fx2-calm-hint', calm.hint), 'calm-hint'), 'next-step-hint'));
+    add(p, h('div', stalled ? 'fx2-okc fx2-stallc' : 'fx2-okc', stalled ? '!' : '✓'), body);
     return p;
   }
 
@@ -293,18 +301,16 @@
     var box = h('section', 'fx2-status');
     var counts = obj(owner.counts);
     var total = num(counts.total) || 0, done = num(counts.done) || 0;
-    var flight = (num(counts.building) || 0) + (num(counts.checking) || 0) + (num(counts.built) || 0) +
-      (num(counts.sent_back) || 0) + (num(counts.stopped) || 0) + (num(counts.needs_you) || 0);
     add(box, plain(fx(h('div', 'fx2-sent', str(owner.sentence, '')), 'sentence')));
     var bar = fx(h('div', 'fx2-bar'), 'progress');
     attr(bar, 'role', 'progressbar');
     attr(bar, 'aria-valuemin', 0);
     attr(bar, 'aria-valuemax', total);
     attr(bar, 'aria-valuenow', done);
-    var pd = h('i', 'fx2-bar-d'), pa = h('i', 'fx2-bar-a');
-    pd.style.width = (total ? done / total * 100 : 0) + '%';
-    pa.style.width = (total ? flight / total * 100 : 0) + '%';
-    add(bar, pd, pa);
+    /* The bar fills with finished pieces only: 0 of 2 done is an empty bar. */
+    var pd = h('i', 'fx2-bar-d');
+    pd.style.width = (total ? Math.min(done, total) / total * 100 : 0) + '%';
+    add(bar, pd);
     box.appendChild(bar);
     var meta = h('div', 'fx2-meta');
     var left = h('span', 'fx2-meta-l');
@@ -525,7 +531,7 @@
     var res = state === 'done' ? 'fx2-ok' : (state === 'running' ? 'fx2-go' : 'fx2-warn-t');
     var top = h('div', 'fx2-call-a');
     add(top, label(h('b', '', str(c.label, 'Attempt'))), label(h('span', 'fx2-res ' + res, str(c.result, ''))));
-    var who = str(c.role_name, 'Worker') + ' · ' + str(c.model_name, 'Model not recorded');
+    var who = str(c.who, str(c.role_name, 'Worker') + ', ' + str(c.model_name, 'Model not recorded'));
     var start = str(c.start_label, '');
     if (start) {
       if (state === 'running') who += ' · ' + start + ' to now';
@@ -663,6 +669,7 @@
         var owner = obj(b.owner);
         var frag = document.createDocumentFragment();
         frag.appendChild(header());
+        frag.appendChild(fx(plain(h('p', 'fx2-about', ABOUT)), 'about'));
         if (owner.needs_you === true && arr(owner.items).length) needsPanels(owner).forEach(function (n) { frag.appendChild(n); });
         else if (b.owner) frag.appendChild(calmPanel(owner));
         if (b.owner) frag.appendChild(statusBlock(owner));

@@ -242,7 +242,7 @@ class BoardTests(FactoryTestCase):
         self.assertEqual(quiet["agents"][0]["quiet_label"], "Quiet for 12 min")
         write_jsonl(build / "log-errors.jsonl", [{"reason": "x"}, {"reason": "x"}])
         warned = lib.board(build, "2026-01-10T10:15:00Z")
-        self.assertTrue(any("2 log entries failed" in warning for warning in warned["warnings"]))
+        self.assertTrue(any("2 notes could not be saved to the build record" in warning for warning in warned["warnings"]))
 
         stale = lib.board(build, "2026-01-10T10:45:00Z")
         self.assertEqual(stale["agents"][0]["state"], "unfinished")
