@@ -463,8 +463,11 @@ async function pageCases(browser, home) {
   await test('T-DB-58', async () => {
     const state = await openState(browser, home, 'pg1', {seen: true}); await settleData(state.page);
     await state.page.getByText('What do these words mean?', {exact: true}).click();
-    equal(await state.page.locator('[data-fx=legend-row]').count(), 10);
-    equal(await state.page.locator('[data-fx=legend-title]').allInnerTexts(), ['Waiting', 'Building', 'Being checked', 'Sent back', 'Done', 'Stopped', "Didn't finish (shown as 'failed' in technical details)", 'Waiting for you', 'Try 2', 'Built, not reviewed yet']);
+    // ten words for the pieces, then the six words the build list uses
+    equal(await state.page.locator('[data-fx=legend-row]').count(), 16);
+    equal(await state.page.locator('[data-fx=legend-title]').allInnerTexts(), ['Waiting', 'Building', 'Being checked', 'Sent back', 'Done', 'Stopped', "Didn't finish (shown as 'failed' in technical details)", 'Waiting for you', 'Try 2', 'Built, not reviewed yet',
+      'Working', 'Quiet', 'Stalled', 'Needs you', 'All done', 'Finished']);
+    equal(await state.page.locator('[data-fx=legend-group]').textContent(), 'Words in the build list');
     await cleanupState(state);
   });
 
@@ -543,6 +546,34 @@ async function pageCases(browser, home) {
     equal(then.slice(0, 2), ['Then: A checker reviewed it.', 'Then: Sent back to the builder for fixes.']);
     const drawer = await state.page.locator('[data-fx=drawer]').innerText();
     for (const old of ['Attempt', 'Another AI model', 'too technical']) check(!drawer.includes(old), `${old} still shown`);
+    await cleanupState(state);
+  });
+
+  await test('T-DB-84', async () => {
+    // A finished plan starts open, so "Select any piece" is true at once; it can still be folded.
+    const state = await openState(browser, home, 'pg-done', {seen: true}); await settleData(state.page);
+    const fold = state.page.locator('details[data-fx=plan-fold]');
+    check(await fold.evaluate((el) => el.open), 'finished plan is folded');
+    check(await state.page.locator('[data-piece=A1]').isVisible(), 'piece cards hidden in a finished plan');
+    equal(await state.page.locator('[data-fx=plan-fold-toggle]').innerText(), 'Hide');
+    await state.page.locator('details[data-fx=plan-fold] > summary').click();
+    check(!(await fold.evaluate((el) => el.open)), 'plan did not fold');
+    equal(await state.page.locator('[data-fx=plan-fold-toggle]').innerText(), 'Show');
+    equal(await state.page.locator('[data-fx=legend]').count(), 1, 'word guide missing on a finished plan');
+    await cleanupState(state);
+  });
+
+  await test('T-DB-85', async () => {
+    // A stopped piece with no question open needs the owner: the card says why and what to say.
+    const state = await openState(browser, home, 'pg-stop', {seen: true}); await settleData(state.page);
+    equal(await state.page.locator('[data-fx=calm]').count(), 0);
+    const text = await state.page.locator('[data-fx=needs]').innerText();
+    for (const phrase of ['Needs you · A piece is stuck', 'Quiet option stopped.', 'Stopped at 9:50 am.']) check(text.includes(phrase), `${phrase} missing`);
+    equal(await state.page.locator('[data-fx=answer-how]').innerText(), 'Fix what it says, then tell Claude to try again.');
+    await state.page.locator('[data-fx=picker]').click();
+    const item = state.page.locator('[data-fx=picker-item][data-build="toy/pg-stop"]');
+    equal(await item.locator('.fx2-mi-s').innerText(), 'Needs you');
+    await state.page.screenshot({path: shot('T-DB-85-stopped-needs-you.png')});
     await cleanupState(state);
   });
 
