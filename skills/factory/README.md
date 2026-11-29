@@ -1,21 +1,46 @@
 # Factory
 
-**A build harness for AI coding agents.** You say what you want built. Factory turns it into a plan with written pass tests, runs the work across your AI models, and lets work through only when the tests prove it is done.
+**Ship working software with AI, without babysitting it.**
 
-The difference from a prompt or a plain skill: the rules are enforced by code. Asking a model to "write tests first" or "don't approve your own work" works until it doesn't. In Factory, those rules are checked by a program, every time, the same way. The models do the creative work; the harness makes sure the work is real.
-
-Factory was built with Factory.
+You describe what you want. Factory writes the plan, decides up front what "done" means for every part in a way that can be checked, builds the parts with your AI models (side by side where it can), and accepts only the work that passes those checks. When something gets stuck, it asks you one clear question. Otherwise it keeps going on its own.
 
 ## Why Factory
 
-AI agents left to written instructions fail in predictable ways. They mark their own homework. They quietly edit the test they are judged by. They skip steps when they are under pressure. They switch to a different model than the one you chose. They start too many things at once, or run everything one by one when it could run side by side. And they say "done" when it is not.
+AI coding tools are very good at producing code. They are much less good at proving it works. In practice that shows up as:
 
-Factory is designed around those failure modes:
+- **Work that looks finished but is not.** It runs and demos well, but misses the case you actually cared about, or quietly breaks something that used to work.
+- **You end up managing every step.** You re-prompt, re-check, decide what comes next, and keep the whole picture in your head, feature after feature.
+- **No real proof.** "All tests pass," said by the same AI that wrote the code, is not evidence. You cannot see what was checked, against what, or by which model.
+- **Slow and expensive by default.** Everything runs one step at a time on one model, even when parts could run in parallel and simple steps could use a cheaper model.
 
-- **Deterministic where it matters.** Every rule that a program can check is checked by a program, not left to the model's good behaviour.
-- **Your whole model team, used well.** Each job goes to the most capable model you have that is answering right now. Work is checked by a model from a different company than the one that built it. Free models only do text-only work and never touch your files.
-- **Fast without cutting corners.** Parts of the work that do not depend on each other run side by side. Parts that do depend on each other wait, in the right order.
-- **For builders and non-builders.** You talk to it in plain language. You do not need to know the commands, or much code, to plan and ship good work.
+Factory takes the process out of the prompt and puts it in code:
+
+- **"Done" is defined before any code exists**, as checks with one clear right answer, so there is no arguing about it later.
+- **Checking is independent.** The checks are written by a test writer from a different AI company than the builder, run by Factory itself, and judged by a separate checker: a different model, in its own session, that never built the work.
+- **It runs the project for you.** It works out what can run in parallel and what has to wait, picks the right model for each job, retries with the reasons when something fails, and only pulls you in when a decision is really yours.
+- **Every step leaves proof** you can read later: what was checked, what passed, which model did it, who decided.
+- **Built for people with and without deep coding experience.** You talk to it in plain language; it handles the commands.
+
+## What "tested" means here
+
+Every goal in the plan comes with its proof: a check with one clear right answer, agreed before any code is written. Depending on what you are building, that can be:
+
+| Kind of check | Example |
+|---|---|
+| What a user can do | "Signing in with the right email and password opens the dashboard; a wrong password shows an error." |
+| What a command or script produces | "Exporting creates a file with these columns, one row per order." |
+| A page, checked in a real browser | "The settings page shows the new switch, and the choice is still there after a reload." |
+| Quality of an AI feature (evals) | "On these 50 questions with known answers, at least 90 percent are right, each in under 2 seconds." |
+| Nothing else broke | Your project's existing tests all still pass. |
+| A second pair of eyes | A separate checker model reads the work against the goals and looks for what tests can miss, such as a shortcut that passes the check without doing the real work. When work keeps failing, a model from another company is brought in for a fresh diagnosis. |
+
+Anything that can be run and gives a clear pass or fail can be a check: unit tests, end to end tests, a browser script, an eval, a command and its output.
+
+How Factory keeps the checks honest:
+
+- The checks are written by a separate test writer and **locked before building starts**. If a builder changes or deletes one, that part stops.
+- **Factory runs the checks itself** and reads the results. A builder saying "everything passes" counts for nothing.
+- A check that runs but does not clearly prove a goal is **not counted as a pass**; Factory stops and asks you instead.
 
 ## How you use it
 
@@ -40,13 +65,13 @@ You rarely type a command. Claude runs them for you. They are all listed in [REF
 
 | Guarantee | Why it matters | How it works |
 |---|---|---|
-| Tests are written before the code, then locked | A builder cannot pass by quietly changing the test | Each test file gets a fingerprint when it is written. If a locked test changes or disappears, that piece stops before any helper runs. A test can only change through a planning decision followed by the test writer. |
+| Checks are written before the code, then locked | A builder cannot pass by changing, skipping or watering down the checks | Each test file gets a fingerprint when it is written. If a locked test changes or disappears, that piece stops before any helper runs. A test can only change through a planning decision followed by the test writer. |
 | The builder never approves its own work | "Done" means a second, independent judge agreed | Approvals from the builder are refused. The checker runs in its own session, and a shared session is refused. |
 | Work loops until it really passes | You get working results, not first drafts | Build, test, check and fix repeat until every pass test passes. Stop rules (tries, time, no progress) end the loop and ask you instead of looping forever. |
 | Stuck work gets a second opinion | Fresh eyes from a different model often find what the builder missed | After a check fails twice, a model from another company diagnoses the problem before the next try. |
 | Independent work runs side by side | Faster builds without overloading your machine or your accounts | Factory reads the plan, starts every piece that is ready, and never runs more than three helpers at once. Each piece works in its own copy of the project. |
 | Your main project is never broken by a piece | What you have keeps working | Approved work is first combined in a trial copy and the full test suite runs there. Only if it passes does the work join your project. |
-| The right model for each job | Quality where it counts, low cost where it does not | Each role picks the most capable model that answers. The outside check always comes from a different company. Free or data-keeping models run text only, on tools whose text-only mode is verified. Misspelled or missing settings are refused, never guessed. |
+| The right model for each job | Quality where it counts, low cost where it does not | Each role picks the most capable model that answers. The test writer and outside reviewers always come from a different company than the builder. Free or data-keeping models run text only, on tools whose text-only mode is verified. Misspelled or missing settings are refused, never guessed. |
 | A record you can trust | You can audit what really happened, not what an agent says happened | Every step is recorded: which model really ran, what was checked, who decided what. Each line carries a fingerprint of the line before it, like links in a chain. If anyone edits or slips in a line later, the check names the exact spot where the chain breaks. |
 | Releases wait for your yes on the exact work | Nothing ships that you did not approve, or that was not tested | A release step refuses unless the tests passed on that exact work and your yes was for that exact work. |
 | Plan versus reality | You see if anything was skipped or added | One report lists what the plan expected but never happened, what happened without being planned, and every departure from the rules. |
@@ -93,13 +118,15 @@ python3 -m unittest discover -s tests_v2 -t .
 
 Each takes about a minute. To write a plan by hand, start from `templates/GRAPH.engine.yaml` and `templates/GOALS.engine.md`.
 
+Factory was built with Factory: this release was planned, tested, built and checked by its own engine.
+
 ## Part of nstack
 
 Factory lives in [nstack](https://github.com/NayanKanaparthi/nstack), next to other tools for building with AI, such as agent-memory-design for designing how an agent remembers. More are coming, and they are designed to work together.
 
 To install, follow the Quick start in the [nstack README](https://github.com/NayanKanaparthi/nstack#quick-start): two commands in a Claude Code session.
 
-Factory needs Python 3.9 or newer and Git, plus at least one AI command line tool you are signed in to (for example Claude Code). It works best with a second tool from another company for checking. Setting up your models is covered in [REFERENCE.md](REFERENCE.md).
+Factory needs Python 3.9 or newer and Git, plus at least one AI command line tool you are signed in to (for example Claude Code). It works best with a second tool from another company, which writes the tests and gives second opinions. Setting up your models is covered in [REFERENCE.md](REFERENCE.md).
 
 ## Planned, and open for contributions
 
