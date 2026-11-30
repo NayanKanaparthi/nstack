@@ -465,6 +465,8 @@ class _Loop(object):
             lines += ["", "Sent back last round:"] + list(self.last_sent_back)
         if self.note:
             lines += ["", self.note]
+        if self.research_notes:
+            lines += ["", self.research_notes]
         lines += ["", "Change only these files: %s" % ", ".join(self.owned),
                   "Do not edit any test file."]
         return "\n".join(lines) + "\n"
@@ -800,6 +802,11 @@ class _Loop(object):
                 "Say what is wrong and what to try. Begin with: Outside diagnosis:\n" % (
                     self.name, "\n".join("- %s: %s" % (c, self._criterion_text(c)) for c in stuck),
                     "\n".join(self.last_sent_back)))
+        self._research(stuck)
+        if self.stop:
+            return False
+        if self.research_notes:
+            text += "\n" + self.research_notes + "\n"
         try:
             answer = self.call("stuck-diagnosis", "diagnosis", text, company=company)
         except Exception:
@@ -816,6 +823,41 @@ class _Loop(object):
             return False
         self.note = note if note.startswith("Outside diagnosis") else "Outside diagnosis: " + note
         return True
+
+    research_notes = None
+
+    def _research(self, stuck):
+        """Before the outside diagnosis, once per newly stuck goal: research on the plain failure reason
+        (research.py, only when the settings turn it on). Only the quoted notes are kept, never web pages."""
+        done = getattr(self, "_researched", set())
+        if set(stuck) <= done:
+            return
+        self._researched = done | set(stuck)
+        try:
+            import research
+            started = time.monotonic()
+            result = research.stuck_research(self.spec, [self._criterion_text(c) for c in stuck],
+                                             self._plain_reasons())
+            self.spent += time.monotonic() - started
+        except Exception:
+            return
+        if self.spent > self.limit_s:
+            self.stop = "time_limit"
+        if isinstance(result, dict) and result.get("notes"):
+            self.research_notes = result["notes"]
+
+    def _plain_reasons(self):
+        """Plain failure reasons from what was sent back last, most specific first (no test output)."""
+        found = []
+        for item in self.last_sent_back:
+            match = _REASON_RE.match(str(item).strip())
+            if match:
+                found.append(match.group(1))
+        for item in reversed(self.last_sent_back):
+            match = _ERROR_LINE_RE.match(str(item))
+            if match:
+                found.append("the tests fail with this message: %s" % match.group(2))
+        return found
 
     @staticmethod
     def _sentence(text, limit=WHY_LIMIT):

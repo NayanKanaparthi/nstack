@@ -45,3 +45,10 @@ Which files change and why.
 ## 8. Risks
 
 The top 3, each with a mitigation.
+
+## 9. Research choices
+
+One row per non-trivial goal. Run `factory research "<question in plain words>" --for plan` first; the notes are in the build folder under `research/`.
+
+| Goal | Research id | Option chosen | Why it fits this project now (or why the recommendation was not taken) |
+|---|---|---|---|

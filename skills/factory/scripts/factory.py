@@ -62,6 +62,7 @@ COMMAND_HELP = (
     ("contracts", "each goal's acceptance contract: check, show, approve, waive, run"),
     ("services", "check the outside services the gateway carries"),
     ("breaks", "preview the small deliberate breaks Factory makes to test a check"),
+    ("research", "look up how others solve a problem: options with sources and one recommendation"),
 )
 # One fixed table from command to file. A part that is not built yet says so, and a file added
 # later is found without changing this file (G0.2).
@@ -73,6 +74,7 @@ SEAMS = {
     "breaks": "mutate",
 }
 SEAMS["services"] = "gateway"
+SEAMS["research"] = "research"
 # Help for the engine commands, printed by factory itself: asking for help never runs a command.
 SEAM_HELP = {
     "graph": ("factory graph check [plan folder or GRAPH.yaml] [--json]",
@@ -110,6 +112,12 @@ SEAM_HELP = {
                "List the small deliberate breaks Factory would make in these files to see whether a check "
                "notices them. Test files are never broken. Changes nothing."),
 }
+SEAM_HELP["research"] = (
+    "factory research \"<question>\" [--for plan | --for piece <id>] [--goal \"...\"] [--why \"...\"] "
+    "[--build project/id] [--timeout S]",
+    "Ask the researcher role to look up, on the web, how others solve this. It returns 2 to 4 options with "
+    "sources and one recommendation, saved as research/<id>.md in the build folder. Only plain words are "
+    "sent: a question holding code, file contents, keys or personal details is not sent.")
 SEAM_HELP["services"] = (
     "factory services check [--connect] [--json]",
     "List each outside service in the settings: whether the gateway can carry it (anything it cannot carry "

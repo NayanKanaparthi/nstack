@@ -1661,6 +1661,7 @@ KNOWN_KEYS = PROJECT_ONLY_KEYS + ("roles", "vendors", "runners", "public_roots",
 KNOWN_KEYS += ("limits",)
 KNOWN_KEYS += ("install_cmd", "run_as")  # the clean runner (runner.py)
 KNOWN_KEYS += ("services",)
+KNOWN_KEYS += ("research",)  # the researcher (research.py): in_build, stack, timeout_s
 
 DEFAULT_TIMERS = {
     "wake_s": 480, "quiet_s": 600, "stale_s": 1800, "node_timebox_s": 2400,

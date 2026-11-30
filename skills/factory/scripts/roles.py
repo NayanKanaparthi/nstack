@@ -303,6 +303,36 @@ def _with_empty_tools(cmd):
     return out + [TOOLS_FLAG, ""]
 
 
+# Claude flags a research launch drops: they could open files, commands or other tools.
+_RESEARCH_DROP_ONE = ("--tools", "--allowedtools", "--allowed-tools", "--disallowedtools", "--disallowed-tools",
+                      "--permission-mode", "--add-dir", "--mcp-config", "--settings", "--agents", "--plugin-dir")
+_RESEARCH_DROP_FLAG = ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions")
+
+
+def _with_web_tools_only(cmd):
+    """A Claude research launch: only web search and web reading, no MCP servers, whatever the settings say."""
+    out, skip = [], False
+    for part in cmd:
+        text = str(part)
+        low = text.lower()
+        if skip:
+            if text.startswith("-"):
+                skip = False
+            else:
+                continue
+        name = low.split("=", 1)[0]
+        if name in _RESEARCH_DROP_ONE:
+            skip = "=" not in text
+            continue
+        if low in _RESEARCH_DROP_FLAG:
+            continue
+        out.append(part)
+    return out + ["--tools", WEB_TOOLS, "--allowedTools", WEB_TOOLS, "--strict-mcp-config"]
+
+
+WEB_TOOLS = "WebSearch,WebFetch"
+
+
 # Roles the engine never starts through `factory run --role`: the summary writer (factory plain)
 # picks its own effort when it has none.
 NO_EFFORT_NEEDED = ("summaries",)
@@ -377,6 +407,7 @@ def cmd_run_role(argv):
     p.add_argument("--build")
     p.add_argument("--builder-failures", dest="builder_failures", type=int, default=None)
     p.add_argument("--text-only", dest="text_only", action="store_true")
+    p.add_argument("--research", action="store_true")
     args = p.parse_args(list(argv))
 
     if args.model is not None:
@@ -440,9 +471,20 @@ def cmd_run_role(argv):
     restricted = _restricted(model, cfg, runner_name)
     # --text-only (the contract review): the reviewer gets only the prompt. Its verified text-only command
     # when the runner has one, and always an empty folder to work in, never the project.
-    text_only = bool(args.text_only) or restricted
+    text_only = bool(args.text_only) or restricted or args.research
     key = "text_only_cmd" if restricted or (args.text_only and runner.get("text_only_verified") is True
                                             and runner.get("text_only_cmd")) else "cmd"
+    if args.research:
+        # The researcher: its runner's research_cmd (web search and web reading only), an empty folder,
+        # and a prompt that passes the research privacy gate (research.py). Never the build command.
+        key = "research_cmd"
+        if not isinstance(runner.get(key), list) or not runner.get(key):
+            _fail(lib.EXIT.USAGE, "runners.%s.research_cmd is missing in the settings, so the %s role cannot "
+                  "look anything up. Not launched." % (runner_name, args.role), "runner without research_cmd")
+        if runner.get("research_verified") is not True:
+            _fail(lib.EXIT.USAGE, "the research command of runner %s is not verified (runners.%s.research_verified "
+                  "is not true). Confirm it allows only web search and web reading, then set it. Not launched."
+                  % (runner_name, runner_name), "research command not verified")
     cmd = runner.get(key)
     if not isinstance(cmd, list) or not cmd:
         if restricted:
@@ -451,7 +493,7 @@ def cmd_run_role(argv):
                   "restricted model without text_only_cmd")
         _fail(lib.EXIT.USAGE, "runners.%s.cmd is missing in the settings" % runner_name, "runner without cmd")
 
-    if restricted and runner.get("text_only_verified") is not True:
+    if restricted and not args.research and runner.get("text_only_verified") is not True:
         _fail(lib.EXIT.USAGE, "the model %s is free or may keep what it is sent, and the text-only command of "
               "runner %s is not verified (runners.%s.text_only_verified is not true). Not launched."
               % (chosen, runner_name, runner_name), "text-only command not verified")
@@ -465,9 +507,14 @@ def cmd_run_role(argv):
             _fail(lib.EXIT.USAGE, "the privacy scan found %d private-looking things in the input (%s), and %s "
                   "is free or may keep what it is sent. Not launched."
                   % (len(found), ", ".join(sorted(set(found))), chosen), "privacy scan found private text")
+    if args.research:
+        import research
+        found = research.privacy_problems(user_text, cfg)
+        if found:
+            _fail(lib.EXIT.USAGE, research.refusal_text(found), "research question not plain public words")
     argv_out = _fill(cmd, chosen, effort)
     if _is_claude(runner_name, argv_out):
-        argv_out = _with_empty_tools(argv_out)
+        argv_out = _with_web_tools_only(argv_out) if args.research else _with_empty_tools(argv_out)
     prompt = MACHINE_BOUNDARY_TEXT + BOUNDARY_SEPARATOR + user_text
 
     build = lib.select_build(args)
@@ -480,7 +527,7 @@ def cmd_run_role(argv):
         "iteration": args.iteration, "model": chosen, "effort": effort, "runner": runner_name,
         "argv": argv_out, "input_text": prompt, "input_as_arg": False, "timeout": timeout,
         "group": args.group, "no_expected": not args.call,
-        "extra": {"text_only": True} if text_only else {},
+        "extra": dict({"text_only": True} if text_only else {}, **({"research": True} if args.research else {})),
     }
     if args.override_model:
         _write_deviation(build, args.role, planned, chosen, args.reason.strip())
@@ -495,7 +542,7 @@ def cmd_run_role(argv):
     os.environ[NOTIFY_ENV[0]] = NOTIFY_ENV[1]
     try:
         if text_only:
-            with tempfile.TemporaryDirectory(prefix="factory-text-only-") as empty:
+            with tempfile.TemporaryDirectory(prefix="factory-research-" if args.research else "factory-text-only-") as empty:
                 spec["cwd"] = empty
                 return agents._execute(build, spec, finalize)
         spec["cwd"] = args.cwd
