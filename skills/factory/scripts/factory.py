@@ -61,6 +61,7 @@ COMMAND_HELP = (
     ("bootstrap", "check the pieces built by hand: run-check, audit"),
     ("contracts", "each goal's acceptance contract: check, show, approve, waive, run"),
     ("services", "check the outside services the gateway carries"),
+    ("breaks", "preview the small deliberate breaks Factory makes to test a check"),
 )
 # One fixed table from command to file. A part that is not built yet says so, and a file added
 # later is found without changing this file (G0.2).
@@ -69,6 +70,7 @@ SEAMS = {
     "start": "drive", "drive": "drive", "stop": "drive", "tests": "workspace",
     "roles": "roles", "lock": "lock", "conform": "conform", "notice": "notices",
     "rules": "rules", "guard": "guard", "bootstrap": "bootstrap", "contracts": "contracts",
+    "breaks": "mutate",
 }
 SEAMS["services"] = "gateway"
 # Help for the engine commands, printed by factory itself: asking for help never runs a command.
@@ -103,6 +105,10 @@ SEAM_HELP = {
     "contracts": ("factory contracts check|show|approve|waive|run (see factory contracts help)",
                   "Each goal's acceptance contract in CONTRACTS.json: check that it is whole, show it in plain "
                   "words, approve or waive it (owner only), or run one goal's check for real on one commit."),
+    "breaks": ("factory breaks preview <file>... [--root DIR] [--seed S] [--limit N] [--exclude PATH] "
+               "[--keep-print] [--json]",
+               "List the small deliberate breaks Factory would make in these files to see whether a check "
+               "notices them. Test files are never broken. Changes nothing."),
 }
 SEAM_HELP["services"] = (
     "factory services check [--connect] [--json]",
