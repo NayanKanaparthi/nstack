@@ -8,7 +8,12 @@ the clock, stopping processes, locking tests, hashing files, asking the owner) l
     launch(role, prompt_path, rejected_rounds=0, session=None, **fields) -> dict with
         "text", "session", "pid" (and "company" for the diagnosis role)
     run_check(node, round) -> {"passed": [...], "failed": [...], "output": "..."}
-        (a result without passed/failed is read from its output's result lines)
+        (a result without passed/failed is read from its output's result lines; the real hooks
+        read the JUnit report the check writes to $FACTORY_RESULTS with goals_from_junit, and add
+        "unnamed": True when the report's tests name no criterion)
+    prepare_copy(node, moment) -> None or {"reason", "question", "why"}   (optional) before the
+                                  tests-first step and before every round: bring the copy up to the
+                                  latest finished work and install packages; a dict stops the piece
     now() -> float seconds        stop_process(pid)      process_alive(pid) -> bool
     files_hash(paths) -> hex      lock_test(path, sha256) open_decision(question) -> dict or None
     record(item)                  (optional) called for every record as it is made
@@ -57,7 +62,11 @@ REASON_WORDS = {
     "tests_unnamed": "the tests do not name their criteria",
     "call_limit": "it reached your limit on real calls to outside services",
     "contract_not_approved": "its contracts are not approved",
+    "copy_out_of_date": "its working copy could not take the work other pieces finished",
+    "install_failed": "the project's install step failed in its working copy",
 }
+# stops whose own question (from the hooks) says what happened; used when it reads plainly
+OWN_QUESTION_REASONS = ("call_limit", "contract_not_approved", "copy_out_of_date", "install_failed")
 
 # stops whose reason alone does not say what went wrong in the last try
 VAGUE_REASONS = ("round_limit", "no_progress", "time_limit", "no_outside_help")
@@ -209,6 +218,51 @@ def parse_result_lines(output, criteria):
     return read_results(output, list(criteria))
 
 
+JUNIT_WORD = {"passed": "ok", "failed": "FAIL", "error": "ERROR", "skipped": "skipped"}
+
+
+def goals_from_junit(report, criteria):
+    """Per-goal results from a JUnit report read by runner.read_junit, for any language.
+
+    A test case belongs to a goal when the goal id (G1.2, or G1_2) is in its name or class name.
+    A goal passes only when at least one case names it and every case that names it passed; a
+    failure or an error fails it; a skipped case, or no case at all, leaves it not passed.
+    Returns {"passed", "failed", "unnamed", "lines"}; "unnamed" is True when the report lists
+    tests but none names any goal. An unreadable report passes nothing and says why."""
+    ids = list(criteria)
+    if not report or not report.get("readable"):
+        problem = (report or {}).get("problem") or "no report"
+        return {"passed": [], "failed": ids, "unnamed": False,
+                "lines": ["JUnit report could not be used: %s." % problem]}
+    cases = list(report.get("cases") or [])
+    patterns = {cid: _id_pattern(cid) for cid in ids}
+    passed, lines, named_any = [], [], False
+    lines.append("JUnit report: %d tests: %d passed, %d failed, %d errors, %d skipped." % (
+        report.get("tests", 0), report.get("passed", 0), report.get("failures", 0),
+        report.get("errors", 0), report.get("skipped", 0)))
+    for case in cases:
+        label = case.get("name") or "?"
+        if case.get("classname"):
+            label = "%s (%s)" % (label, case["classname"])
+        word = JUNIT_WORD.get(case.get("outcome"), "ERROR")
+        message = " ".join(str(case.get("message") or "").split())[:200]
+        lines.append("%s ... %s%s" % (label, word, (": " + message) if message and word != "ok" else ""))
+    for cid in ids:
+        mine = [c for c in cases if patterns[cid].search(c.get("name") or "")
+                or patterns[cid].search(c.get("classname") or "")]
+        if mine:
+            named_any = True
+        if mine and all(c.get("outcome") == "passed" for c in mine):
+            passed.append(cid)
+        elif not mine:
+            lines.append("%s: no test in the report names this goal, so it is not passed." % cid)
+        elif any(c.get("outcome") == "skipped" for c in mine) and not any(
+                c.get("outcome") in ("failed", "error") for c in mine):
+            lines.append("%s: a test for this goal was skipped, and a skipped test proves nothing." % cid)
+    return {"passed": passed, "failed": [c for c in ids if c not in passed],
+            "unnamed": bool(cases) and not named_any, "lines": lines}
+
+
 def read_check(result, criteria):
     """Normalise a check result into (passed, failed, output); every criterion lands in one list."""
     result = result if isinstance(result, dict) else {}
@@ -284,6 +338,11 @@ def names_any_criterion(output, criteria):
 def _unnamed(output, ids):
     """True when real test results exist but none names a criterion."""
     return bool(_real_results(output)) and not names_any_criterion(output, ids)
+
+
+def _report_unnamed(raw_check):
+    """True when the check's JUnit report lists tests but none names a criterion."""
+    return isinstance(raw_check, dict) and bool(raw_check.get("unnamed"))
 
 
 def _tail(output):
@@ -606,7 +665,23 @@ class _Loop(object):
             self.history, self.node, lambda p: file_sha256(self.repo, p))
         return violation
 
+    def prepare_copy(self, moment):
+        """Optional hook: bring the piece's copy up to the latest finished work and install the
+        project's packages there. False (with self.stop set) when the piece must stop and ask."""
+        fn = getattr(self.hooks, "prepare_copy", None)
+        if not callable(fn):
+            return True
+        problem = fn(self.node, moment)
+        if not problem:
+            return True
+        self.stop = problem.get("reason") or "copy_out_of_date"
+        self.gate_question = problem.get("question")
+        self.stop_why = problem.get("why")
+        return False
+
     def play_round(self, failed_ids):
+        if not self.prepare_copy(self.round + 1):
+            return None  # no round is used: the copy is not ready, the piece asks the owner
         self.round += 1
         self.ran += 1
         self.window += 1
@@ -649,7 +724,8 @@ class _Loop(object):
             self.verdict("rejected", "kit", passed, failed + ["LOCK"], sent)
             return self._finish_round(passed, failed)
         code = self._exit_code(raw_check)
-        if (failed and (code == 0 or _real_results(output))
+        if (failed and _report_unnamed(raw_check)) or (
+                failed and (code == 0 or _real_results(output))
                 and isinstance(raw_check, dict)
                 and "passed" not in raw_check and "failed" not in raw_check
                 and not names_any_criterion(output, ids)):
@@ -867,13 +943,17 @@ class _Loop(object):
         return self._sentence(_redact(tech))
 
     def question(self, reason, failed_ids):
-        if reason in ("call_limit", "contract_not_approved") and getattr(self, "gate_question", None):
-            return self.gate_question
-        why = REASON_WORDS.get(reason, "it hit a stop rule")
         lib = _factorylib()
 
         def plain(text):
             return len(text) <= 300 and (lib is None or not lib.plain_check(text))
+
+        own = getattr(self, "gate_question", None)
+        if reason in ("call_limit", "contract_not_approved") and own:
+            return own
+        if reason in OWN_QUESTION_REASONS and own and plain(own):
+            return own
+        why = REASON_WORDS.get(reason, "it hit a stop rule")
 
         def rules(texts):
             return "; ".join(t for t in (" ".join(str(x).split()).rstrip(" .") for x in texts) if t)
@@ -902,7 +982,9 @@ class _Loop(object):
 
     def decide(self, reason, failed_ids):
         group = [self.node] + list(self.spec.get("dependents") or [])
-        why = self.why_text(reason)
+        why = self.why_text(reason) or (self._sentence(_redact(getattr(self, "stop_why", None)))
+                                        if reason in OWN_QUESTION_REASONS and getattr(self, "stop_why", None)
+                                        else None)
         self.add("loop_stop", reason=reason, round=self.round, group=group, **({"why": why} if why else {}))
         _BLOCKED.update(group)
         decision = self.hooks.open_decision(self.question(reason, failed_ids))
@@ -988,7 +1070,8 @@ class _Loop(object):
         self.add("check", round=0, baseline=True, passed=list(passed), failed=list(failed),
                  rubric_pass=list(passed), rubric_fail=list(failed),
                  exit_code=self._exit_code(raw_check), output_tail=_tail(_out))
-        if (isinstance(raw_check, dict) and "passed" not in raw_check and "failed" not in raw_check
+        if _report_unnamed(raw_check) or (
+                isinstance(raw_check, dict) and "passed" not in raw_check and "failed" not in raw_check
                 and _unnamed(_out, list(self.criteria))):
             self.verdict("rejected", "kit", [], list(self.criteria), [
                 "The tests ran but the tests do not name their criteria, so no result can be "
@@ -1040,6 +1123,12 @@ class _Loop(object):
             self.pending_stop = None
             if not self.decide(reason, shown):
                 return self._end(reason, shown)
+        while not self.prepare_copy("start"):
+            # the copy must hold the latest finished work and the installed packages before any
+            # agent or test runs in it (before the tests-first baseline)
+            reason = self.stop
+            if not self.decide(reason, []):
+                return self._end(reason, [])
         while not self.tests_first():
             reason = self.stop
             shown = list(getattr(self, "baseline_failed", []))

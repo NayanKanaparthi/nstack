@@ -46,6 +46,10 @@ class _LaunchFailed(Exception):
     """A launch exited non-zero. That is a failed launch on the record, not a round."""
 
 
+class _InstallFailed(Exception):
+    """The project's install step failed in the merge candidate, so the fast tests could not run."""
+
+
 class _OwnerStopped(_LaunchFailed):
     """The owner stopped this call with `factory stop <call>`: not a failed launch."""
 
@@ -143,22 +147,36 @@ class _LoopHooks(object):
 
     def run_check(self, _node, round_number):
         cmd = self.spec.get("check_cmd") or ""
+        report = self.owner.results_path(self.piece, round_number)
         done = subprocess.run(cmd, shell=True, cwd=self.owner.worktrees.get(self.piece, self.owner.repo),
-                              capture_output=True, text=True, timeout=1800)
+                              capture_output=True, text=True, timeout=1800,
+                              env=dict(os.environ, FACTORY_RESULTS=str(report)))
         output = (done.stdout or "") + (done.stderr or "")
         result = {"output": output, "exit_code": done.returncode}
+        names = list(self.spec.get("criteria") or [])
+        junit = self.owner.read_results(report, names)
+        if junit is not None:  # the check wrote a JUnit report: it decides, in any language
+            result.update({"passed": junit["passed"], "failed": junit["failed"], "unnamed": junit["unnamed"],
+                           "output": output.rstrip("\n") + "\n" + "\n".join(junit["lines"]) + "\n"})
+            output = result["output"]
         if round_number == 0:
             return result  # the tests-first baseline, before any build
         outside = self.owner.outside_paths(self.piece)
         if outside:
             # the own-files check happens inside the round, before any approval can be written
             self.own_outside = outside
-            names = list(self.spec.get("criteria") or [])
-            ok = [c for c in names if any(c in ln and ln.rstrip().endswith("ok") for ln in output.splitlines())]
+            if junit is not None:
+                ok = list(junit["passed"])
+            else:
+                ok = [c for c in names if any(c in ln and ln.rstrip().endswith("ok") for ln in output.splitlines())]
             self.owner.own_passing[self.piece] = ok
             result.update({"passed": [], "failed": names,
                            "output": output.rstrip("\n") + "\n" + self.own_text(outside) + "\n"})
         return result
+
+    def prepare_copy(self, _node, moment):
+        """Before the tests-first step and every round: the latest finished work, then the packages."""
+        return self.owner.prepare_copy(self.piece, moment)
 
     def stop_process(self, pid):
         self.owner.stop_process_group(pid)
@@ -212,6 +230,7 @@ class RealHooks(object):
         self.threads, self.results, self.buffers = {}, {}, {}
         self.counts = {}
         self.own_passing = {}
+        self.installed, self.install_made = {}, {}  # per piece: install inputs, what the install added
         self.stopping = False
         self.lock = threading.RLock()
         self.started_at = time.time()
@@ -385,6 +404,8 @@ class RealHooks(object):
             return str(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         branch = "factory-%s-%s" % (self.build_name.replace("/", "-"), piece)
+        # a new copy starts from the latest integrated commit at the moment the piece starts
+        base_commit = importlib.import_module("copies").newest_start(self.repo, base_commit)
         done = _git(self.repo, "worktree", "add", "-B", branch, str(dest), str(base_commit or "HEAD"))
         if done.returncode:
             raise RuntimeError("could not make the work copy for %s: %s" % (piece, done.stderr.strip()))
@@ -404,6 +425,58 @@ class RealHooks(object):
             _git(worktree, "merge", "--abort")
             return
         self.bases[piece] = main
+
+    # -- step 2: results in any language, installed packages, the latest finished work ------------
+
+    def results_path(self, piece, round_number):
+        return importlib.import_module("copies").results_path(self.build_dir, piece, round_number)
+
+    def read_results(self, path, criteria):
+        return importlib.import_module("copies").read_results(path, criteria)
+
+    def _plain_name(self, piece):
+        return ((self.spec.get("loop_specs") or {}).get(piece) or {}).get("plain_name") or piece
+
+    def prepare_copy(self, piece, moment):
+        """None when the copy holds the latest finished work and the installed packages; else the
+        stop for the loop: {"reason", "question", "why"}."""
+        copies = importlib.import_module("copies")
+        worktree = self.worktrees.get(piece)
+        if not worktree:
+            return None
+        mine = self.changed_paths(piece, worktree)
+        new_base, problem = copies.bring_up_to_date(self.repo, worktree, self.bases.get(piece), mine,
+                                                    self._plain_name(piece))
+        if problem:
+            return problem
+        if new_base:
+            self.bases[piece] = new_base
+        cmd, timeout = copies.install_setting(self.cfg)
+        if not cmd:
+            return None
+        inputs = copies.install_inputs(worktree, cmd)
+        if self.installed.get(piece) == inputs:
+            return None
+        lib = importlib.import_module("factorylib")
+        start = lib.now()
+        result = copies.run_install(worktree, cmd, timeout)
+        good = result["exit_code"] == 0 and not result["timed_out"]
+        text = cmd if isinstance(cmd, str) else " ".join(str(x) for x in cmd)
+        tail = "\n".join((result["output"] or "").strip().splitlines()[-copies.INSTALL_TAIL:])
+        fields = {"kind": "command", "actor": "orchestrator", "node": piece, "step": "install", "cmd": text,
+                  "status": "done" if good else "failed", "exit_code": result["exit_code"],
+                  "timed_out": result["timed_out"], "time_limit_s": timeout, "duration_s": result["seconds"],
+                  "start": start, "end": lib.now(), "notes": tail[-600:], "started_by": "drive",
+                  "plain": ("The project's packages were installed in this piece's copy." if good else
+                            "The project's install step failed in this piece's copy, so the piece stopped.")}
+        if not good:
+            fields.update({"stop_reason": "error", "failure_class": "env-tooling"})
+        self.record(fields)
+        self.install_made.setdefault(piece, {}).update(result["made"])
+        if not good:
+            return copies.install_problem(self._plain_name(piece), cmd, result)
+        self.installed[piece] = inputs
+        return None
 
     def passing_criteria(self, piece):
         """Criteria whose own test passed in the round that was rejected for OWN."""
@@ -425,6 +498,10 @@ class RealHooks(object):
         for line in status.stdout.splitlines():
             if len(line) > 3:
                 names.add(line[3:].split(" -> ")[-1].strip('"'))
+        made = self.install_made.get(piece)
+        if made:  # what the install step added (node_modules/, .venv/) is never the piece's work
+            copies = importlib.import_module("copies")
+            names = set(n for n in names if not copies.made_by_install(made, worktree, n))
         return sorted(n for n in names if not JUNK_RE.search(n))
 
     def _candidate_mark(self):
@@ -492,10 +569,15 @@ class RealHooks(object):
         """Run the fast tests on the candidate if one is waiting; only a pass moves main forward."""
         held = getattr(self, "candidate", None)
         cmd = _fast_cmd(self.cfg)
+        prepared = importlib.import_module("copies").install_for_tests(self.cfg, held["dir"]) if held else None
         try:
+            if prepared:  # the candidate copy needs the project's packages too; without them, no test ran
+                raise _InstallFailed(prepared)
             done = subprocess.run(cmd, shell=isinstance(cmd, str), cwd=held["dir"] if held else self.repo,
                                   capture_output=True, text=True, timeout=900)
             code, output = done.returncode, (done.stdout or "") + (done.stderr or "")
+        except _InstallFailed as exc:
+            code, output = 1, str(exc)
         except (FileNotFoundError, PermissionError) as exc:
             code, output = 127, str(exc)
         if code == 127:

@@ -134,6 +134,7 @@ Good to know:
 | Releases wait for your yes on the exact work | Nothing ships that you did not approve, or that was not tested | A release step refuses unless the tests passed on that exact work and your yes was for that exact work. |
 | Plan versus reality | You see if anything was skipped or added | One report lists what the plan expected but never happened, what happened without being planned, and every departure from the rules. |
 | Popups only when you must decide | You stay focused | Notifications are only used to ask for a decision. |
+| Works for any language, on up-to-date copies | Results are read, not guessed, and builders never redo finished work | Each piece's check saves a standard JUnit results file that most test tools can write (pytest, node:test, Jest, Vitest, Playwright, Go), and Factory reads each goal from it. The project's `install_cmd` installs packages in every copy. Every copy starts from, and is kept up to, the latest finished work; a file changed on both sides stops the piece and asks you. |
 | Survives restarts | A crash or a closed laptop does not lose progress or repeat work | On restart, Factory rebuilds where every piece was from the record, including tries used and time spent. |
 
 Every rule in the docs is labelled `[enforced by code]` (a test proves it) or `[on trust]` (an instruction the models follow, not yet checked by a program). The full list is in [REFERENCE.md](REFERENCE.md).
