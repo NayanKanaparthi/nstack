@@ -319,7 +319,7 @@ Each piece's own check (`check_cmd` in `GRAPH.yaml`) runs in the piece's copy wi
 - A test belongs to a goal when the goal id, for example `G1.2` (or `G1_2`), is in the test's name or its class name. Put the id in every test's own name.
 - A goal passes only when at least one test names it and every test that names it passed.
 - A failed test or a test that stopped with an error fails its goal. A skipped test, or no test at all for a goal, leaves the goal not passed.
-- A report that cannot be read (empty, not XML, too big, a link) passes nothing and says why. A report whose tests name no goal stops the piece, as with result lines that name no goal.
+- A report that cannot be read (empty, not XML, too big, a link) passes nothing and says why. A report whose tests name no goal stops the piece, as with result lines that name no goal; a test file that cannot load yet (before the build, the code it tests does not exist) does not count as such a test.
 - When the check writes no report, the older way still works: Python unittest result lines such as `test_G1_1_adds ... ok`. Existing plans keep working unchanged.
 
 The reports are kept in the build folder under `results/<piece>/`. How to write the report, per tool (put the goal id in each test name):

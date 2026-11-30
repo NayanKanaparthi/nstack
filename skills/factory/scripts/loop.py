@@ -219,6 +219,24 @@ def parse_result_lines(output, criteria):
 
 
 JUNIT_WORD = {"passed": "ok", "failed": "FAIL", "error": "ERROR", "skipped": "skipped"}
+# A case that only says a test file could not load is not a test result (before the build, the code
+# under test does not exist yet): unittest's load failures, pytest's collection errors, and node:test
+# or Jest naming the whole file. Like _real_results for result lines.
+_LOAD_FAIL_NAMES = ("unittest.loader._FailedTest", "unittest.loader.ModuleImportFailure",
+                    "Test suite failed to run")
+_LOAD_FAIL_MESSAGES = ("collection failure", "importerror while importing test module",
+                       "error while importing test module")
+_FILE_NAME_RE = re.compile(r"^[\w.@/\\-]+\.(?:[cm]?js|jsx|tsx?|py)$")
+
+
+def _load_failure(case):
+    if case.get("outcome") not in ("failed", "error"):
+        return False
+    name = "%s.%s" % (case.get("classname") or "", case.get("name") or "")
+    if any(marker in name for marker in _LOAD_FAIL_NAMES) or _FILE_NAME_RE.match(case.get("name") or ""):
+        return True
+    message = (case.get("message") or "").strip().lower()
+    return any(message.startswith(m) for m in _LOAD_FAIL_MESSAGES)
 
 
 def goals_from_junit(report, criteria):
@@ -227,8 +245,9 @@ def goals_from_junit(report, criteria):
     A test case belongs to a goal when the goal id (G1.2, or G1_2) is in its name or class name.
     A goal passes only when at least one case names it and every case that names it passed; a
     failure or an error fails it; a skipped case, or no case at all, leaves it not passed.
-    Returns {"passed", "failed", "unnamed", "lines"}; "unnamed" is True when the report lists
-    tests but none names any goal. An unreadable report passes nothing and says why."""
+    Returns {"passed", "failed", "unnamed", "lines"}; "unnamed" is True when the report lists real
+    tests (not only test files that could not load) but none names any goal. An unreadable report
+    passes nothing and says why."""
     ids = list(criteria)
     if not report or not report.get("readable"):
         problem = (report or {}).get("problem") or "no report"
@@ -259,8 +278,9 @@ def goals_from_junit(report, criteria):
         elif any(c.get("outcome") == "skipped" for c in mine) and not any(
                 c.get("outcome") in ("failed", "error") for c in mine):
             lines.append("%s: a test for this goal was skipped, and a skipped test proves nothing." % cid)
+    real = [c for c in cases if not _load_failure(c)]
     return {"passed": passed, "failed": [c for c in ids if c not in passed],
-            "unnamed": bool(cases) and not named_any, "lines": lines}
+            "unnamed": bool(real) and not named_any, "lines": lines}
 
 
 def read_check(result, criteria):

@@ -265,6 +265,18 @@ class ResultsInAnyLanguage(Project):
         self.assertEqual(failed, ["G1.2", "G1.3", "G1.4"])
         self.assertIn("G1.2 is wrong (test) ... FAIL", output)
 
+    @unittest.skipUnless(NODE, "node is not installed on this computer")
+    def test_a_node_test_file_that_cannot_load_yet_is_not_taken_for_unnamed_tests(self):
+        """Before the build the code under test is missing, so node:test reports the whole file as one
+        failed case. That is not a test that forgot its goal id (found by the real run on a Node project)."""
+        self.write("test/slug.test.js", "const test = require('node:test');\n"
+                   "const { slugify } = require('../src/slug.js');\n"
+                   "test('G1.1 slugs', () => { slugify('a'); });\n")
+        self.commit("tests first, no code yet")
+        passed, failed, output, raw = self.check_once(NODE_CHECK, ["G1.1"])
+        self.assertEqual((passed, failed), ([], ["G1.1"]), output)
+        self.assertFalse(raw.get("unnamed"), output)
+
     def test_a_quiet_python_piece_is_approved_and_merged_by_the_real_driver(self):
         """End to end: the piece's check prints only dots; its JUnit report shows both goals passed."""
         self.write("tests/run.py", PY_RUN)
