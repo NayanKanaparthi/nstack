@@ -115,6 +115,7 @@ Good to know:
 | Builder | The AI that writes the code for a piece. |
 | Checker | A separate AI that reviews the work against the goals and tries to break it. |
 | Second opinion | When a piece fails twice, an AI from another company looks at why before the next try. |
+| Researcher | An AI that looks up on the web how others solve a problem, before the plan is written and when a piece is stuck. It lists 2 to 4 options with their sources and recommends one. It gets only plain words, never your code. |
 | Record | The log of everything that happened: which AI ran, what was checked, who decided. |
 | Summaries | A small helper that rewrites each step's note in plain words for the board. It is not build work: when it is slow or stuck, the build still goes on and can still be closed. |
 
@@ -126,6 +127,7 @@ Good to know:
 | The builder never approves its own work | "Done" means a second, independent judge agreed | Approvals from the builder are refused. The checker runs in its own session, and a shared session is refused. |
 | Work loops until it really passes | You get working results, not first drafts | Build, test, check and fix repeat until every pass test passes. Stop rules (tries, time, no progress) end the loop and ask you instead of looping forever. |
 | Stuck work gets a second opinion | Fresh eyes from a different model often find what the builder missed | After a check fails twice, a model from another company diagnoses the problem before the next try. |
+| It looks things up before choosing | Plans and fixes rest on how others solved the same problem, not on one model's memory | Before planning, and when a goal fails twice, a researcher searches the web and returns 2 to 4 options with sources and one recommendation; the plan cites the choice. Only plain public words leave your machine, the notes are passed on as quoted information, never as instructions, and an answer without two sources is not used. |
 | Independent work runs side by side | Faster builds without overloading your machine or your accounts | Factory reads the plan, starts every piece that is ready, and never runs more than three helpers at once. Each piece works in its own copy of the project. |
 | Your main project is never broken by a piece | What you have keeps working | Approved work is first combined in a trial copy and the full test suite runs there. Only if it passes does the work join your project. |
 | The right model for each job | Quality where it counts, low cost where it does not | Each role picks the most capable model that answers. The test writer and outside reviewers always come from a different company than the builder. Free or data-keeping models run text only, on tools whose text-only mode is verified. Misspelled or missing settings are refused, never guessed. |

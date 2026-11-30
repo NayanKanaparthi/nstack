@@ -37,6 +37,7 @@ Two human gates. Between them nothing waits on the owner unless a breaker fires.
 | Checker | Runs everything, judges each rubric item with evidence. | Never the same session as the maker. [on trust] |
 | Stuck diagnosis | Looks at a piece when one rubric item fails twice. | A different vendor than the maker. [on trust] |
 | Final reviewer | One pass over the full diff before GATE B. | A different vendor than the maker. [on trust] |
+| Researcher | Looks up on the web how others solve a goal, before the plan and when a goal fails twice. Returns 2 to 4 options with sources and one recommendation. | Gets plain public words only, has web tools only, and its notes are passed on as quoted data. Asked before each non-trivial goal. [on trust] |
 | Summaries | Mechanical work, log summaries. | A local model when the material is private. |
 
 Roles and models are settings, not part of the process. A project may add roles the kit has never heard of. They are probed, logged and shown like any other.
@@ -134,6 +135,7 @@ The plan leaves review when every checklist item is yes and the reviewer has no 
 8. Docs impact is listed.
 9. The top 3 risks each have a mitigation.
 10. The budget fits the deadline.
+11. Every non-trivial goal cites the research option it chose (from `factory research`), the choice fits this project now, and no better listed option was ignored without a reason.
 
 Rounds continue while each round closes findings. **Breaker at 3 rounds.** We picked 3 rounds as a rule of thumb; it is the author's choice and is not measured. In the author's experience a plan that has not settled by then usually has a decision only the owner can make (this is an observation, not a study), so the open items go to the owner at GATE A as a short list.
 
