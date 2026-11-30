@@ -2885,7 +2885,7 @@ def parse_graph(text):
             if start:
                 ident = _graph_value(start.group(1))
                 current = {"id": ident, "name": None, "plain_name": None, "purpose": None,
-                           "depends_on": [], "show": True}
+                           "depends_on": [], "show": True, "criteria": []}
                 if not re.fullmatch(r"[A-Za-z0-9._-]+", ident):
                     errors.append("a piece id is not valid: %s" % ident[:20])
                 nodes.append(current)
@@ -2899,6 +2899,9 @@ def parse_graph(text):
                         errors.append("depends_on of %s must be written on one line like [A, B]" % current["id"])
                     else:
                         current["depends_on"] = items
+                elif name == "criteria":
+                    items = _graph_list(value.strip())
+                    current["criteria"] = [i for i in items or [] if re.fullmatch(r"G\d+\.\d+", i)]
                 elif name == "show":
                     current["show"] = _graph_value(value).lower() != "false"
                 elif name in ("name", "plain_name", "purpose"):
@@ -3007,6 +3010,9 @@ def graph_plan(text, skip=(), allowed=()):
     pieces = [{"id": node["id"], "name": node["plain_name"], "tech_name": redact_plain(node["name"]) if node["name"] else None,
                "purpose": node["purpose"], "depends_on": deps[node["id"]], "stage": owner[node["id"]]}
               for node in shown]
+    for piece, node in zip(pieces, shown):
+        if node.get("criteria"):
+            piece["goals"] = list(node["criteria"])
     out_stages = [{"n": number, "name": stage["name"], "purpose": stage["purpose"],
                    "members": list(stage["members"])} for number, stage in enumerate(parsed["stages"], 1)]
     return {"v": 1, "generated": now(), "source": "GRAPH.yaml", "pieces": pieces, "stages": out_stages}, []
@@ -3890,6 +3896,847 @@ def _deviation_counts(build_dir):
     return {"total": found["total"], "unexplained": found["unexplained"]}
 
 
+# ---------------------------------------------------------------------------
+# goals: what Factory itself checked (Factory v3 Phase C, SPEC sections 6 and 7)
+#
+# The board reads three kinds of sealed record lines and never writes anything:
+#   contract_run   one real run of a goal's check (runner.py): goal, mode, outcome, reason,
+#                  manifest (evidence/<run id>/manifest.json), manifest_hmac, run_id, contract_sha256,
+#                  labels ("Not sandboxed", "Same user" or "Separate user: <name>").
+#   contract_approval  the owner's yes (or waiver) per goal, with the hash of the contract approved.
+#   goal_result    Factory's verdict for one goal (Phase B): goal, result (passed | failed |
+#                  couldnt_tell | not_checked), badges (labels, or {"label"} objects), counts, and
+#                  optionally piece, reason (plain), reasons, run_ids, claim.
+# Only lines whose seal holds are read. The run evidence comes from the sealed manifest in the build
+# folder; a manifest whose seal does not hold is not shown. A badge the runs do not back is not shown.
+# ---------------------------------------------------------------------------
+
+GOAL_RESULT_KIND = "goal_result"
+GOAL_LINE_KINDS = ("contract_run", "contract_approval", GOAL_RESULT_KIND)
+GOAL_RESULTS = ("passed", "failed", "couldnt_tell", "not_checked")
+GOAL_RESULT_LABELS = {
+    "passed": "Passed its contract",
+    "failed": "Failed",
+    "couldnt_tell": "Couldn't tell",
+    "not_checked": "Not checked for real",
+    "undecided": "No result yet",
+    "not_yet": "Not checked yet",
+}
+_RESULT_ALIASES = {
+    "passed": "passed", "pass": "passed", "passed_its_contract": "passed",
+    "failed": "failed", "fail": "failed",
+    "couldnt_tell": "couldnt_tell", "could_not_tell": "couldnt_tell",
+    "not_checked": "not_checked", "not_checked_for_real": "not_checked", "waived": "not_checked",
+}
+REVIEW_WORDS = {"person": "a person", "security": "a security review", "accessibility": "an accessibility review",
+                "performance": "a performance review"}
+BADGES = {
+    "real_service": ("Used the real service",
+                     "A real call to the service was recorded, and a wrong reply from it made the check fail."),
+    "catches_breaks": ("Tests catch breaks",
+                       "Factory broke the code on purpose in small ways, and the check failed on at least "
+                       "8 of every 10 of those breaks."),
+    "not_sandboxed": ("Not sandboxed",
+                      "The checks ran on this computer, not sealed off from it, so code made to fool them "
+                      "still could."),
+    "same_user": ("Same user", "The project's code ran as your own user, so it could reach your files."),
+    "separate_user": ("Separate user", "The project's code ran as a separate user with fewer rights than yours."),
+}
+BADGE_ORDER = ("real_service", "catches_breaks", "needs_review", "not_sandboxed", "same_user", "separate_user")
+MODE_LABELS = {"normal": "Normal run", "code_break": "Break by Factory", "wrong_reply": "Wrong reply",
+               "unavailable": "Service down", "unrelated": "Control run"}
+GOAL_MODES = ("normal", "code_break", "wrong_reply", "unavailable", "unrelated")
+# The word guide for goals, shown with the other words on the dashboard and checked by the tests.
+GOAL_WORDS = [
+    ("Goal", "Something the finished work must do. Each goal has its own contract."),
+    ("Contract", "What the goal claims, how Factory checks it and what result must be seen. You approve it "
+                 "before building, and an agent cannot change it."),
+    ("Passed its contract", "Factory ran the check itself, and every run matched the contract. It is not "
+                            "a promise about cases the contract does not cover."),
+    ("Failed", "Factory ran the check itself, and a run did not match the contract. The goal says which."),
+    ("Couldn't tell", "Factory could not reach a verdict, for example because a service was down or a time "
+                      "limit ran out. It counts as neither a pass nor a fail."),
+    ("Not checked for real", "You chose not to check this goal for real yet, and gave a reason. It is never "
+                             "counted as passed."),
+    ("Not checked yet", "Factory has not run this goal's check yet."),
+    ("Used the real service", BADGES["real_service"][1]),
+    ("Tests catch breaks", BADGES["catches_breaks"][1]),
+    ("Not sandboxed", BADGES["not_sandboxed"][1]),
+    ("Same user", BADGES["same_user"][1]),
+    ("Needs review", "A pass does not cover this goal on its own. A person, or a security, accessibility "
+                     "or speed review, still has to look."),
+    ("Normal run", "Factory runs the check on the work as it was built. It must pass."),
+    ("Break by Factory", "Factory changes one small thing in the code on purpose. A good check notices and "
+                         "fails: the break is caught. If the check still passes, the break survived."),
+    ("Thrown out", "A break that stopped the code from building or starting. It says nothing about the "
+                   "check, so it is not counted."),
+    ("Wrong reply", "Factory lets the outside service answer with a reply of the right shape but the wrong "
+                    "meaning. The contract says whether the check must fail."),
+    ("Service down", "Factory makes the outside service unavailable on purpose. The contract says what must "
+                     "happen then."),
+    ("Control run", "Factory makes a harmless change, one extra comment line. The check must still pass, "
+                    "so a check that fails on everything is not mistaken for a good one."),
+    ("Evidence", "The files Factory saved from each run: what the check printed, the test report and a "
+                 "sealed list of everything recorded. Agents cannot write them."),
+]
+WHAT_A_PASS_MEANS = ("A pass means Factory ran the check itself, on this computer, and saw what the "
+                     "contract asks for. It does not cover cases the contract leaves out, and code made "
+                     "to fool the check could still do so.")
+_EVIDENCE_NAME_RE = re.compile(r"^evidence/([A-Za-z0-9._-]{1,120})/([A-Za-z0-9._-]{1,120})$")
+EVIDENCE_MAX_BYTES = 12 * 1024 * 1024
+_GOAL_ID_RE = re.compile(r"^G(\d+)\.(\d+)$")
+
+
+def _record_key_readonly(build_dir):
+    """The build's record key, or None. Unlike _record_key it never makes one: views only read."""
+    try:
+        data = (Path(build_dir) / "record.key").read_bytes()
+    except OSError:
+        return None
+    return data or None
+
+
+def sealed_lines_readonly(build_dir):
+    """(lines whose seal holds, count of goal lines that are not sealed or whose seal does not hold).
+
+    Read only. Without a record key nothing can be trusted, so every goal line counts as unsealed."""
+    try:
+        raw = (Path(build_dir) / "trace.jsonl").read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return [], 0
+    key = _record_key_readonly(build_dir)
+    trusted, untrusted = [], 0
+    previous = ""
+    for text in raw.splitlines():
+        if not text.strip():
+            continue
+        try:
+            line = json.loads(text)
+        except ValueError:
+            continue
+        if not isinstance(line, dict):
+            continue
+        seal = line.pop("seal", None)
+        ok = False
+        if isinstance(seal, str) and key:
+            ok = hmac.compare_digest(seal, _seal_of(key, previous, line))
+        if isinstance(seal, str):
+            previous = seal
+        if ok:
+            trusted.append(line)
+        elif line.get("kind") in GOAL_LINE_KINDS:
+            untrusted += 1
+    return trusted, untrusted
+
+
+def _manifest_hmac(key, manifest):
+    body = {k: v for k, v in manifest.items() if k != "hmac"}
+    data = json.dumps(body, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return hmac.new(key, data, hashlib.sha256).hexdigest()
+
+
+def _inside_evidence(build_dir, rel):
+    """The evidence file `rel` (evidence/<run id>/<name>) as a path, or None when the name or any
+    part of the way to it is not a plain folder or file inside the build's evidence folder."""
+    if not isinstance(rel, str) or not _EVIDENCE_NAME_RE.match(rel):
+        return None
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    build_dir = Path(build_dir)
+    try:
+        base = os.path.realpath(str(build_dir / "evidence"))
+        here = build_dir
+        for index, part in enumerate(parts):
+            here = here / part
+            info = os.lstat(str(here))
+            if os.path.islink(str(here)):
+                return None
+            want_dir = index < len(parts) - 1
+            if want_dir and not os.path.isdir(str(here)):
+                return None
+        if not os.path.isfile(str(here)):
+            return None
+        real = os.path.realpath(str(here))
+    except OSError:
+        return None
+    if not real.startswith(base + os.sep):
+        return None
+    return here
+
+
+def read_manifest_readonly(build_dir, rel, expected_hmac=None, key=None):
+    """(manifest dict or None, problem or None). The seal must hold with the build's record key and,
+    when given, match the seal named on the record line."""
+    path = _inside_evidence(build_dir, rel)
+    if path is None or Path(rel).name != "manifest.json":
+        return None, "missing"
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, "missing"
+    if not isinstance(manifest, dict):
+        return None, "missing"
+    key = key if key is not None else _record_key_readonly(build_dir)
+    if not key or not isinstance(manifest.get("hmac"), str):
+        return None, "seal"
+    if not hmac.compare_digest(manifest["hmac"], _manifest_hmac(key, manifest)):
+        return None, "seal"
+    if expected_hmac is not None and manifest["hmac"] != expected_hmac:
+        return None, "seal"
+    return manifest, None
+
+
+def _manifest_file_hashes(manifest):
+    out = {}
+    for step in manifest.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        for stream in ("stdout", "stderr"):
+            name = step.get(stream + "_file")
+            if isinstance(name, str):
+                out[name] = step.get(stream + "_sha256")
+    junit = manifest.get("junit") if isinstance(manifest.get("junit"), dict) else {}
+    if isinstance(junit.get("file"), str):
+        out[junit["file"]] = junit.get("sha256")
+    return out
+
+
+def evidence_bytes(build_dir, rel):
+    """(status, bytes or plain message) for the dashboard: an evidence file of a sealed run, read only.
+
+    Served only when the file is named by the sealed manifest of a run on the sealed record (or is
+    that manifest), sits inside the build's evidence folder with no link on the way, and still has
+    the fingerprint the manifest recorded."""
+    path = _inside_evidence(build_dir, rel)
+    if path is None:
+        return 404, "Not found."
+    trusted, _bad = sealed_lines_readonly(build_dir)
+    key = _record_key_readonly(build_dir)
+    wanted_hash, known = None, False
+    for line in trusted:
+        if line.get("kind") != "contract_run" or not isinstance(line.get("manifest"), str):
+            continue
+        manifest, problem = read_manifest_readonly(build_dir, line["manifest"], line.get("manifest_hmac"), key)
+        if manifest is None:
+            continue
+        if rel == line["manifest"]:
+            known = True
+            break
+        hashes = _manifest_file_hashes(manifest)
+        if rel in hashes:
+            known, wanted_hash = True, hashes[rel]
+            break
+    if not known:
+        return 404, "Not found."
+    try:
+        if os.path.getsize(str(path)) > EVIDENCE_MAX_BYTES:
+            return 413, "This file is too large to show here. It is in the build folder: %s" % rel
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as stream:
+            data = stream.read(EVIDENCE_MAX_BYTES + 1)
+    except OSError:
+        return 404, "Not found."
+    if wanted_hash is not None and hashlib.sha256(data).hexdigest() != wanted_hash:
+        return 409, ("Factory will not show this file: it was changed after the run was sealed, so it is "
+                     "no longer the evidence that was recorded.")
+    return 200, data
+
+
+def _goal_key(goal):
+    match = _GOAL_ID_RE.match(goal or "")
+    return (0, int(match.group(1)), int(match.group(2)), "") if match else (1, 0, 0, str(goal))
+
+
+def _result_of(value):
+    text = re.sub(r"[\s-]+", "_", str(value or "").strip().lower().replace("'", ""))
+    return _RESULT_ALIASES.get(text)
+
+
+def _badge_key(item):
+    """(key, review kind or None) for one recorded badge, or (None, None) when it is not a known badge."""
+    if isinstance(item, dict):
+        item = item.get("label") or item.get("key") or item.get("name")
+    if not isinstance(item, str):
+        return None, None
+    text = re.sub(r"[\s_-]+", " ", item.strip().lower())
+    for key, (label, _tip) in BADGES.items():
+        if text == label.lower() or text == key.replace("_", " "):
+            return key, None
+    if text.startswith("separate user"):
+        return "separate_user", None
+    if text in ("used real service", "real call recorded"):
+        return "real_service", None
+    if text in ("catches breaks", "mutation sensitive"):
+        return "catches_breaks", None
+    match = re.match(r"^needs (?:a )?review:? *(person|security|accessibility|performance)$", text)
+    if match:
+        return "needs_review", match.group(1)
+    return None, None
+
+
+def _badge(key, kind=None, behind=None):
+    if key == "needs_review":
+        label = "Needs review: %s" % kind
+        tip = ("A pass here does not cover this. A person still has to look and judge it." if kind == "person"
+               else "A pass here does not cover this. %s still has to be done." % REVIEW_WORDS[kind].capitalize())
+        return {"key": key, "kind": kind, "label": label, "tip": tip, "behind": behind}
+    label, tip = BADGES[key]
+    return {"key": key, "label": label, "tip": tip, "behind": behind}
+
+
+def _services_of(contract):
+    subject = contract.get("subject") if isinstance(contract, dict) else None
+    services = subject.get("services") if isinstance(subject, dict) else None
+    return [s for s in services if isinstance(s, str)] if isinstance(services, list) else []
+
+
+def couldnt_tell_plain(reason, services=()):
+    """A plain reason (no trailing period) for a run or a goal that could not reach a verdict."""
+    text = str(reason or "").lower()
+    named = [s for s in services if isinstance(s, str) and re.match(r"^[a-z][a-z ]{0,30}$", s.lower())]
+    which = "the %s service" % named[0] if len(named) == 1 else "an outside service"
+    if re.search(r"rate.?limit|429|call limit|limit (?:was )?reached|too many", text):
+        return "%s's call limit was reached" % which
+    if re.search(r"upstream|service .*(?:down|unavailable|busy)|\b50[234]\b|gateway", text):
+        return "%s was down" % which
+    if "time limit" in text or "timed out" in text:
+        return "the check ran past its time limit"
+    if "never became ready" in text or "before it was ready" in text:
+        return "the app never got ready to be checked"
+    if "skipped" in text:
+        return "a test was skipped, and a skipped test shows nothing"
+    if "no tests" in text or "zero tests" in text:
+        return "the check ran no tests"
+    if "install step" in text or "build step" in text or "setup step" in text:
+        return "the project could not be installed or built for the run"
+    if "confirm" in text:
+        return "the separate confirmation could not run"
+    if "report" in text:
+        return "the check left no test report Factory could use"
+    if "exception" in text or "error" in text:
+        return "the check stopped with an error before it could judge"
+    if "commit" in text and "not found" in text:
+        return "the work to check could not be found"
+    if "contract" in text:
+        return "the contract is not whole"
+    return "something on this computer kept the run from reaching a verdict"
+
+
+def _expected(mode, faults):
+    if mode == "normal" or mode == "unrelated":
+        return "pass"
+    value = faults.get(mode) if isinstance(faults, dict) else None
+    if value in ("fail", "pass", "n/a"):
+        return value
+    return "fail"
+
+
+def _run_view(line, manifest, problem, faults, services, now_e):
+    mode = line.get("mode") if line.get("mode") in GOAL_MODES else "normal"
+    outcome = line.get("outcome") if line.get("outcome") in ("pass", "fail", "couldnt_tell") else "couldnt_tell"
+    expected = _expected(mode, faults)
+    raw = line.get("reason") if isinstance(line.get("reason"), str) else ""
+    why = couldnt_tell_plain(raw, services)
+    tone = "warn"
+    if mode == "normal":
+        if outcome == "pass":
+            short, tone, text = "Passed", "ok", "The check saw what the contract asks for."
+        elif outcome == "fail":
+            short, tone, text = "Did not pass", "bad", "The check did not see what the contract asks for."
+        else:
+            short, text = "Couldn't tell", "Factory could not reach a verdict because %s." % why
+    elif mode == "code_break":
+        if outcome == "fail":
+            short, tone, text = ("Caught", "ok", "Factory broke the code on purpose, and the check failed, "
+                                                 "as it should.")
+        elif outcome == "pass":
+            short, tone, text = ("Survived", "bad", "Factory broke the code on purpose, but the check still "
+                                                    "passed.")
+        else:
+            short, tone, text = ("Thrown out", "dim", "The break was thrown out because %s, so it says nothing "
+                                                      "about the check." % why)
+    elif mode == "unrelated":
+        if outcome == "pass":
+            short, tone, text = ("Still passed", "ok", "A harmless change was made on purpose, and the check "
+                                                       "still passed, as it should.")
+        elif outcome == "fail":
+            short, tone, text = ("Failed on a harmless change", "bad",
+                                 "A harmless change was made on purpose, and the check failed, so its other "
+                                 "failures do not show much.")
+        else:
+            short, text = "Couldn't tell", "Couldn't tell: %s." % why
+    else:
+        what = ("the service gave a wrong reply on purpose" if mode == "wrong_reply"
+                else "the service was made unavailable on purpose")
+        if outcome == "couldnt_tell":
+            short, text = "Couldn't tell", "Couldn't tell: %s." % why
+        elif expected == "n/a":
+            short, tone, text = "Not used", "dim", "This run is not used: the contract says it does not apply."
+        elif outcome == expected:
+            if outcome == "fail":
+                short = "Caught" if mode == "wrong_reply" else "As the contract asks"
+                text = "%s%s, and the check failed, as the contract asks." % (what[0].upper(), what[1:])
+            else:
+                short = "As the contract asks"
+                text = "%s%s, and the check still passed, as the contract asks." % (what[0].upper(), what[1:])
+            tone = "ok"
+        else:
+            if outcome == "pass":
+                short = "Missed" if mode == "wrong_reply" else "Not as the contract asks"
+                text = "%s%s, but the check still passed." % (what[0].upper(), what[1:])
+            else:
+                short = "Not as the contract asks"
+                text = ("%s%s, and the check failed, but the contract says it must still pass."
+                        % (what[0].upper(), what[1:]))
+            tone = "bad"
+    duration = line.get("duration_s")
+    view = {
+        "run_id": line.get("run_id") if isinstance(line.get("run_id"), str) else None,
+        "mode": mode, "mode_label": MODE_LABELS[mode], "outcome": outcome, "expected": expected,
+        "short": short, "tone": tone, "text": text,
+        "duration_label": plain_duration(duration) if _is_number(duration) else None,
+        "when": line.get("start") or line.get("ts"),
+        "raw_reason": redact_plain(raw)[:300] if raw else None,
+        "commit": line.get("commit") if isinstance(line.get("commit"), str) else None,
+        "manifest": line.get("manifest") if isinstance(line.get("manifest"), str) else None,
+        "evidence_ok": problem is None, "evidence": [], "break_detail": None, "calls": 0,
+    }
+    if manifest is not None:
+        mutation = manifest.get("mutation") if isinstance(manifest.get("mutation"), dict) else None
+        if mode in ("code_break", "unrelated") and mutation and isinstance(mutation.get("description"), str):
+            view["break_detail"] = redact_plain(mutation["description"])[:200]
+        for call in manifest.get("gateway_lines") or []:
+            if isinstance(call, dict) and call.get("upstream_called") and call.get("request_id"):
+                view["calls"] += 1
+        view["evidence"] = _evidence_list(manifest, line["manifest"])
+    return view
+
+
+_STEP_WORDS = {"check": "the check", "confirm": "the separate confirmation", "start": "the app",
+               "install": "the install step", "build": "the build step", "setup": "the setup step"}
+
+
+def _evidence_list(manifest, manifest_rel):
+    out = [{"label": "Sealed record of this run", "file": manifest_rel}]
+    steps = [s for s in manifest.get("steps") or [] if isinstance(s, dict)]
+    by_name = {}
+    for step in steps:
+        by_name.setdefault(step.get("name"), step)
+    junit = manifest.get("junit") if isinstance(manifest.get("junit"), dict) else {}
+    check = by_name.get("check")
+    if check and isinstance(check.get("stdout_file"), str):
+        out.append({"label": "What the check printed", "file": check["stdout_file"],
+                    "empty": check.get("stdout_sha256") == _EMPTY_SHA})
+    if check and isinstance(check.get("stderr_file"), str) and check.get("stderr_sha256") != _EMPTY_SHA:
+        out.append({"label": "What the check printed as errors", "file": check["stderr_file"]})
+    if isinstance(junit.get("file"), str):
+        out.append({"label": "The test report", "file": junit["file"]})
+    confirm = by_name.get("confirm")
+    if confirm and isinstance(confirm.get("stdout_file"), str):
+        out.append({"label": "What the separate confirmation printed", "file": confirm["stdout_file"]})
+    for name in ("install", "build", "setup", "start"):
+        step = by_name.get(name)
+        if not step:
+            continue
+        for stream in ("stdout", "stderr"):
+            if isinstance(step.get(stream + "_file"), str) and step.get(stream + "_sha256") != _EMPTY_SHA:
+                out.append({"label": "What %s printed%s" % (_STEP_WORDS[name], " as errors" if stream == "stderr" else ""),
+                            "file": step[stream + "_file"]})
+    return [item for item in out if not item.get("empty")]
+
+
+_EMPTY_SHA = hashlib.sha256(b"").hexdigest()
+
+
+def _review_kind(contract, result_line):
+    kind = contract.get("kind_of_review") if isinstance(contract, dict) else None
+    if kind in REVIEW_WORDS:
+        return kind
+    for item in (result_line or {}).get("badges") or []:
+        key, found = _badge_key(item)
+        if key == "needs_review":
+            return found
+    return None
+
+
+def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, waiver, build_dir, key, now_e,
+               notes):
+    """One goal as the board shows it. `notes` collects (kind, plain sentence) for what does not add up."""
+    latest = results[-1] if results else None
+    # the runs of the latest round: named by the result, else those since the result before it
+    if latest and isinstance(latest.get("run_ids"), list) and latest["run_ids"]:
+        wanted = set(x for x in latest["run_ids"] if isinstance(x, str))
+        round_runs = [r for r in runs if r.get("run_id") in wanted]
+    elif latest:
+        before = results[-2] if len(results) > 1 else None
+        start_e = to_epoch(before.get("ts")) if before else None
+        end_e = to_epoch(latest.get("ts"))
+        round_runs = [r for r in runs if (start_e is None or (to_epoch(r.get("ts")) or 0) > start_e)
+                      and (end_e is None or (to_epoch(r.get("ts")) or 0) <= end_e)]
+    else:
+        round_runs = list(runs)
+    earlier = len(runs) - len(round_runs)
+    faults = contract.get("faults") if isinstance(contract, dict) else {}
+    services = _services_of(contract)
+    views = []
+    for line in round_runs:
+        manifest, problem = (None, "missing")
+        if isinstance(line.get("manifest"), str):
+            manifest, problem = read_manifest_readonly(build_dir, line["manifest"], line.get("manifest_hmac"), key)
+        if problem == "seal":
+            notes.append(("seal", "The saved evidence of one run was changed after it was sealed, so it is not "
+                                  "shown."))
+        views.append(_run_view(line, manifest, problem, faults, services, now_e))
+    order = {mode: index for index, mode in enumerate(GOAL_MODES)}
+    views.sort(key=lambda v: (order[v["mode"]], v["when"] or ""))
+
+    # the result: what Factory recorded, checked against the runs
+    result = None
+    reasons = []
+    if latest is not None:
+        result = _result_of(latest.get("result"))
+    if result is None and waiver is not None:
+        result = "not_checked"
+    if result is None:
+        result = "undecided" if runs else "not_yet"
+    normal = [v for v in views if v["mode"] == "normal"]
+    if result == "passed" and not any(v["outcome"] == "pass" for v in normal):
+        notes.append(("result", "The record says this goal passed its contract, but no normal run of it "
+                                "passed, so it is shown as couldn't tell."))
+        result = "couldnt_tell"
+        reasons.append("the recorded result does not match the recorded runs")
+    if latest is not None and result == "couldnt_tell":
+        # a plain reason Factory wrote for the owner is used as given; any other reason is put in plain words
+        own = latest.get("reason_plain")
+        if isinstance(own, str) and own.strip() and not plain_check(own) and len(own) <= 200:
+            reasons.append(own.strip().rstrip("."))
+        given = latest.get("reasons") if isinstance(latest.get("reasons"), list) else []
+        if isinstance(latest.get("reason"), str):
+            given = [latest["reason"]] + given
+        for text in given:
+            if isinstance(text, str) and text.strip():
+                plain = couldnt_tell_plain(text, services)
+                if plain not in reasons:
+                    reasons.append(plain)
+    if result == "couldnt_tell":
+        for view in views:
+            if view["outcome"] == "couldnt_tell" and view["mode"] != "code_break":
+                plain = couldnt_tell_plain(view["raw_reason"], services)
+                if plain not in reasons:
+                    reasons.append(plain)
+        if not reasons:
+            reasons.append("Factory did not write down why")
+
+    # badges: recorded ones, only when the runs back them; Not sandboxed always
+    badges = []
+    claimed = []
+    for item in (latest or {}).get("badges") or []:
+        bkey, kind = _badge_key(item)
+        if bkey and (bkey, kind) not in claimed:
+            claimed.append((bkey, kind))
+    breaks = [v for v in views if v["mode"] == "code_break"]
+    caught = sum(1 for v in breaks if v["outcome"] == "fail")
+    survived = sum(1 for v in breaks if v["outcome"] == "pass")
+    thrown = sum(1 for v in breaks if v["outcome"] == "couldnt_tell")
+    wrong = [v for v in views if v["mode"] == "wrong_reply"]
+    calls = sum(v["calls"] for v in normal)
+    if result == "passed":
+        for bkey, kind in claimed:
+            if bkey == "real_service":
+                if calls and any(v["outcome"] == "fail" for v in wrong):
+                    badges.append(_badge("real_service", behind=(
+                        "%s with the service's own request id in the normal runs. With a wrong reply on "
+                        "purpose, the check failed." % _count_phrase(calls, "%d real call was recorded",
+                                                                       "%d real calls were recorded"))))
+                else:
+                    notes.append(("badge", "The record gives this goal the badge Used the real service, but its "
+                                           "runs do not show a recorded real call and a caught wrong reply, so "
+                                           "the badge is not shown."))
+            elif bkey == "catches_breaks":
+                valid = caught + survived
+                if valid >= 3 and caught * 10 >= valid * 8:
+                    extra = (" %s thrown out because the code did not build or start." % (
+                        _count_phrase(thrown, "%d more was", "%d more were"))) if thrown else ""
+                    badges.append(_badge("catches_breaks", behind="The check caught %d of %d breaks.%s" % (
+                        caught, valid, extra)))
+                else:
+                    notes.append(("badge", "The record gives this goal the badge Tests catch breaks, but its runs "
+                                           "show %d of %d breaks caught, so the badge is not shown." % (caught, valid)))
+    review = _review_kind(contract, latest)
+    if review:
+        badges.append(_badge("needs_review", review))
+    labels = set()
+    for line in round_runs or runs:
+        for label in line.get("labels") or []:
+            if isinstance(label, str):
+                labels.add(label)
+    if runs:
+        badges.append(_badge("not_sandboxed"))
+        if any(label.startswith("Separate user") for label in labels):
+            badges.append(_badge("separate_user"))
+        elif runs or "same_user" in [b for b, _k in claimed]:
+            badges.append(_badge("same_user"))
+    badges.sort(key=lambda b: BADGE_ORDER.index(b["key"]))
+
+    # plain words for the result
+    if result == "passed":
+        text = "Factory ran the check itself, and every run matched the contract."
+    elif result == "failed":
+        bad = [v for v in views if v["tone"] == "bad"]
+        given = latest.get("reason_plain") if latest and isinstance(latest.get("reason_plain"), str) else ""
+        if given and not plain_check(given) and len(given) <= 200:
+            text = given
+        elif bad:
+            first = bad[0]
+            text = "Factory ran the check itself, and a run did not match the contract. %s" % first["text"]
+        else:
+            text = "Factory ran the check itself, and a run did not match the contract."
+    elif result == "couldnt_tell":
+        text = "Factory could not reach a verdict, so this counts as neither a pass nor a fail."
+    elif result == "not_checked":
+        text = "You chose not to check this goal for real yet, so it is never counted as passed."
+    elif result == "undecided":
+        text = "Factory has run %s for this goal but has not written a result yet." % _count_phrase(
+            len(runs), "%d check", "%d checks")
+    else:
+        text = "Factory has not run this goal's check yet."
+
+    # approval of the contract that was checked
+    approval = {"state": "not_approved", "text": "You have not approved this goal's contract yet."}
+    decision = approvals[-1] if approvals else None
+    checked_hash = None
+    for line in reversed(round_runs or runs):
+        if isinstance(line.get("contract_sha256"), str):
+            checked_hash = line["contract_sha256"]
+            break
+    if decision is not None:
+        if decision.get("decision") == "waived":
+            approval = {"state": "waived", "text": "You marked this goal as not checked for real."}
+        elif checked_hash and decision.get("hash") and checked_hash != decision.get("hash"):
+            approval = {"state": "changed", "text": "The contract that was checked is not the one you approved."}
+            notes.append(("contract", approval["text"]))
+        else:
+            approval = {"state": "approved", "text": "You approved this contract before it was checked."
+                        if checked_hash else "You approved this contract."}
+        approval["when"] = decision.get("ts")
+
+    counts = {"normal": {"passed": sum(1 for v in normal if v["outcome"] == "pass"), "total": len(normal)},
+              "breaks": {"caught": caught, "survived": survived, "thrown_out": thrown},
+              "runs": len(views), "earlier": earlier}
+    count_lines = []
+    if normal:
+        count_lines.append("Normal runs: %d of %d passed." % (counts["normal"]["passed"], len(normal)))
+    if breaks:
+        valid = caught + survived
+        tail = ""
+        if survived:
+            tail += ", %d survived" % survived
+        if thrown:
+            tail += ", %d thrown out" % thrown
+        count_lines.append("Breaks by Factory: %d of %d caught%s." % (caught, valid, tail) if valid else
+                           "Breaks by Factory: all %d thrown out, so none could be judged." % thrown)
+    claim = contract.get("claim") if isinstance(contract, dict) and isinstance(contract.get("claim"), str) else None
+    if claim is None and latest and isinstance(latest.get("claim"), str):
+        claim = latest["claim"]
+    not_claimed = contract.get("not_claimed") if isinstance(contract, dict) else None
+    return {
+        "id": goal, "claim": redact_plain(claim)[:400] if claim else None,
+        "not_claimed": redact_plain(not_claimed)[:400] if isinstance(not_claimed, str) else None,
+        "claim_from": contract_from, "piece": piece,
+        "result": result, "result_label": GOAL_RESULT_LABELS[result], "result_text": text,
+        "reasons": reasons[:4], "badges": badges, "approval": approval,
+        "waiver": waiver, "runs": views, "counts": counts, "count_lines": count_lines,
+        "earlier_runs": earlier, "review": review,
+        "recorded_badges": [item if isinstance(item, str) else str(item) for item in (latest or {}).get("badges") or []],
+        "result_raw": latest.get("result") if latest else None,
+        "notes": [text for _kind, text in notes],
+    }
+
+
+def _contract_from_plan_file(path, goal, cache):
+    if not isinstance(path, str) or not path.endswith(".json"):
+        return None
+    if path not in cache:
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        cache[path] = data if isinstance(data, dict) else None
+    data = cache[path]
+    items = data.get("contracts") if isinstance(data, dict) else None
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict) and item.get("goal") == goal:
+            return item
+    return None
+
+
+def goals_board(build_dir, plan_pieces=None, now_e=None):
+    """Everything the board shows about goals: one entry per goal, the honest summary and warnings.
+
+    Read only. Returns {"items": [...], "summary": {...} or None, "warnings": [...], "words": [...],
+    "pass_means": text}."""
+    build_dir = Path(build_dir)
+    trusted, untrusted = sealed_lines_readonly(build_dir)
+    key = _record_key_readonly(build_dir)
+    warnings = []
+    if untrusted:
+        warnings.append(_count_phrase(untrusted, "%d line about goals in the record is not sealed or was changed, "
+                                                 "so it is not shown",
+                                      "%d lines about goals in the record are not sealed or were changed, so "
+                                      "they are not shown"))
+    runs, results, approvals, approval_files = {}, {}, {}, {}
+    for line in trusted:
+        kind = line.get("kind")
+        if kind == "contract_run" and isinstance(line.get("goal"), str):
+            runs.setdefault(line["goal"], []).append(line)
+        elif kind == GOAL_RESULT_KIND and isinstance(line.get("goal"), str):
+            results.setdefault(line["goal"], []).append(line)
+        elif kind == "contract_approval" and isinstance(line.get("contracts"), dict):
+            for goal, digest in line["contracts"].items():
+                if isinstance(goal, str) and line.get("decision") in ("approved", "waived"):
+                    approvals.setdefault(goal, []).append({"decision": line.get("decision"), "hash": digest,
+                                                           "ts": line.get("ts"), "reason": line.get("reason"),
+                                                           "plan_file": line.get("plan_file")})
+    piece_of = {}
+    for piece in plan_pieces or []:
+        for goal in piece.get("goals") or []:
+            if isinstance(goal, str):
+                piece_of.setdefault(goal, piece.get("id"))
+    goals = set(runs) | set(results) | set(approvals)
+    goals |= {g for g in piece_of} if (runs or results or approvals) else set()
+    items = []
+    cache = {}
+    note_counts = {}
+    for goal in sorted(goals, key=_goal_key):
+        contract, source = None, None
+        for line in reversed(runs.get(goal, [])):
+            if isinstance(line.get("manifest"), str):
+                manifest, _problem = read_manifest_readonly(build_dir, line["manifest"], line.get("manifest_hmac"), key)
+                if manifest and isinstance(manifest.get("contract"), dict):
+                    contract, source = manifest["contract"], "run"
+                    break
+        if contract is None:
+            for decision in reversed(approvals.get(goal, [])):
+                found = _contract_from_plan_file(decision.get("plan_file"), goal, cache)
+                if found is not None:
+                    contract, source = found, "plan"
+                    break
+        decisions = approvals.get(goal, [])
+        waiver = None
+        if decisions and decisions[-1]["decision"] == "waived":
+            waiver = {"reason": redact_plain(str(decisions[-1].get("reason") or ""))[:300] or None,
+                      "when": decisions[-1].get("ts")}
+        latest = results.get(goal, [None])[-1]
+        if waiver is None and latest is not None and _result_of(latest.get("result")) == "not_checked":
+            waiver = {"reason": redact_plain(str(latest.get("reason") or ""))[:300] or None, "when": latest.get("ts")}
+        piece = latest.get("piece") if latest is not None and isinstance(latest.get("piece"), str) else piece_of.get(goal)
+        notes = []
+        items.append(_goal_view(goal, runs.get(goal, []), results.get(goal, []), decisions, contract, source,
+                                piece, waiver, build_dir, key, now_e, notes))
+        for kind, _text in notes:
+            note_counts[kind] = note_counts.get(kind, set()) | {goal}
+    names = {p.get("id"): p.get("name") for p in plan_pieces or [] if isinstance(p, dict)}
+    for item in items:
+        item["piece_name"] = names.get(item["piece"]) if item["piece"] else None
+    for kind, (one, many) in _NOTE_WARNINGS:
+        if note_counts.get(kind):
+            warnings.append(_count_phrase(len(note_counts[kind]), one, many))
+    return {"items": items, "summary": goals_summary(items) if items else None, "warnings": warnings,
+            "words": [{"word": w, "meaning": m} for w, m in GOAL_WORDS], "pass_means": WHAT_A_PASS_MEANS}
+
+
+_NOTE_WARNINGS = (
+    ("badge", ("%d goal has a badge on the record that its runs do not back, so that badge is not shown. "
+               "Open the goals to read why.",
+               "%d goals have a badge on the record that their runs do not back, so those badges are not "
+               "shown. Open the goals to read why.")),
+    ("result", ("%d goal is recorded as passed although no normal run of it passed, so it is shown as "
+                "couldn't tell.",
+                "%d goals are recorded as passed although no normal run of them passed, so they are shown as "
+                "couldn't tell.")),
+    ("seal", ("%d goal has saved evidence that was changed after it was sealed, so that evidence is not shown.",
+              "%d goals have saved evidence that was changed after it was sealed, so that evidence is not "
+              "shown.")),
+    ("contract", ("%d goal was checked with a contract that is not the one you approved.",
+                  "%d goals were checked with a contract that is not the one you approved.")),
+)
+
+
+def goals_summary(items):
+    """The honest build-level line: counts of each result, the reasons, and what was not sealed off.
+
+    Returns {"headline", "parts": [{"text", "owner_words"}], "text", counts}. Each part passes the
+    plain-words check on its own; owner_words is the owner's own reason, shown as given."""
+    total = len(items)
+    by = {key: [i for i in items if i["result"] == key] for key in
+          ("passed", "failed", "couldnt_tell", "not_checked", "undecided", "not_yet")}
+    passed = len(by["passed"])
+    if total == 1:
+        headline = "%d of 1 goal passed its contract." % passed
+    else:
+        headline = "%d of %d goals passed their contracts." % (passed, total)
+    parts = []
+    if by["failed"]:
+        count = len(by["failed"])
+        if count == 1:
+            parts.append({"kind": "failed", "text": "%d of %d failed: %s" % (
+                count, total, _first_sentence_lower(by["failed"][0])), "owner_words": None})
+        else:
+            parts.append({"kind": "failed", "text": "%d of %d failed. Open the goals to see which run did not "
+                                                    "match." % (count, total), "owner_words": None})
+    if by["couldnt_tell"]:
+        reasons = []
+        for item in by["couldnt_tell"]:
+            for reason in item["reasons"][:1]:
+                if reason not in reasons:
+                    reasons.append(reason)
+        parts.append({"kind": "couldnt_tell", "text": "%d of %d couldn't tell: %s." % (
+            len(by["couldnt_tell"]), total, "; ".join(reasons[:2])), "owner_words": None})
+    if by["not_checked"]:
+        count = len(by["not_checked"])
+        given = [i["waiver"]["reason"] for i in by["not_checked"] if i.get("waiver") and i["waiver"].get("reason")]
+        parts.append({"kind": "not_checked", "text": "%d of %d not checked for real, by your choice%s" % (
+            count, total, ":" if given else "."), "owner_words": "; ".join(given[:2]) if given else None})
+    waiting = len(by["undecided"]) + len(by["not_yet"])
+    if waiting:
+        parts.append({"kind": "waiting", "text": "%d of %d not checked yet." % (waiting, total), "owner_words": None})
+    reviews = [i for i in items if i.get("review")]
+    if reviews:
+        kinds = []
+        for item in reviews:
+            word = REVIEW_WORDS[item["review"]]
+            if word not in kinds:
+                kinds.append(word)
+        parts.append({"kind": "review", "text": "%d of %d still %s %s: a pass does not cover that." % (
+            len(reviews), total, "needs" if len(reviews) == 1 else "need", " or ".join(kinds)), "owner_words": None})
+    any_runs = any(i["runs"] or i["earlier_runs"] for i in items)
+    separate = any(b["key"] == "separate_user" for i in items for b in i["badges"])
+    if any_runs and not separate:
+        tail = "Not sandboxed: the checks ran on this computer, as your own user."
+    elif any_runs:
+        tail = "Not sandboxed: the checks ran on this computer."
+    else:
+        tail = "Not sandboxed."
+    parts.append({"kind": "sandbox", "text": tail, "owner_words": None})
+    pieces = [headline]
+    for part in parts:
+        pieces.append(part["text"] + (" " + part["owner_words"].rstrip(".") + "." if part["owner_words"] else ""))
+    return {"headline": headline, "parts": parts, "text": " ".join(pieces), "total": total,
+            "passed": passed, "failed": len(by["failed"]), "couldnt_tell": len(by["couldnt_tell"]),
+            "not_checked": len(by["not_checked"]), "waiting": waiting}
+
+
+def _first_sentence_lower(item):
+    bad = [r for r in item["runs"] if r["tone"] == "bad"]
+    if bad:
+        text = bad[0]["text"]
+    else:
+        text = "a run did not match the contract."
+    text = text.rstrip(".") + "."
+    return text[0].lower() + text[1:]
+
+
 def board(build_dir, now_value=None, cfg=None):
     """Everything the status command, the dashboard and the browser tests show (SPEC 5.1)."""
     build_dir = Path(build_dir)
@@ -4166,6 +5013,14 @@ def board(build_dir, now_value=None, cfg=None):
     plan_out, piece_names, plan_warnings = _plan_board(
         build_dir, spans, states, labels, per_span, quiet_map, waiting_nodes, now_e, allowed)
     warnings.extend(plan_warnings)
+    raw_plan, _unreadable = read_plan(build_dir)
+    goals = goals_board(build_dir, (raw_plan or {}).get("pieces") or [], now_e)
+    warnings.extend(goals["warnings"])
+    if plan_out and goals["items"]:
+        for piece in plan_out.get("pieces") or []:
+            mine = [g["id"] for g in goals["items"] if g["piece"] == piece.get("id")]
+            if mine:
+                piece["goals"] = mine
     stop_plain = {}
     if isinstance(raw_stops, list):
         for item in raw_stops:
@@ -4209,6 +5064,7 @@ def board(build_dir, now_value=None, cfg=None):
         "owner": owner,
         "plan": plan_out,
         "deviations": _deviation_counts(build_dir),
+        "goals": goals,
         "generated": now_text,
     }
 

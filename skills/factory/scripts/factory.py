@@ -871,6 +871,9 @@ def render_status(data):
         nearest = min(upcoming, key=lambda stop: stop["mins_left"])
         head.append("%s in %s" % (nearest["label"], lib.words_for_duration(nearest["mins_left"] * 60)))
     lines = ["   ".join(head)]
+    goals = data.get("goals") or {}
+    if goals.get("summary"):
+        lines.append("GOALS  " + goals["summary"]["text"])
     for warning in data["warnings"]:
         lines.append("WARNING " + warning)
     waiting = data["waiting_on_you"]
@@ -900,6 +903,11 @@ def render_status(data):
         for row in rows:
             cells = [row[i].ljust(widths[i]) for i in range(6)] + [row[6]]
             lines.append("  " + "   ".join(cells).rstrip())
+    if goals.get("items"):
+        lines += ["", "GOAL RESULTS (checked by Factory itself)"]
+        for item in goals["items"]:
+            lines.extend(goal_status_lines(item))
+        lines.append("  " + goals["pass_means"])
     evals = data.get("evals") or []
     if evals:
         rows = [(item["name"], "%d of %d right (%d%%)" % (
@@ -910,6 +918,28 @@ def render_status(data):
         for row in rows:
             lines.append("  " + "   ".join([row[i].ljust(widths[i]) for i in range(3)] + [row[3]]).rstrip())
     return "\n".join(lines)
+
+
+def goal_status_lines(item):
+    """One goal for the terminal: id, result in plain words, badges, then the claim."""
+    result = item["result_label"]
+    if item["result"] == "couldnt_tell" and item["reasons"]:
+        result += ": " + "; ".join(item["reasons"][:2])
+    elif item["result"] == "not_checked" and (item.get("waiver") or {}).get("reason"):
+        result += ": " + item["waiver"]["reason"]
+    elif item["result"] == "failed":
+        bad = [run for run in item["runs"] if run["tone"] == "bad"]
+        if bad:
+            result += ": " + bad[0]["text"][0].lower() + bad[0]["text"][1:]
+    badges = ", ".join(badge["label"] for badge in item["badges"])
+    out = ["  %s  %s%s" % (item["id"], result, "   " + badges if badges else "")]
+    if item.get("claim"):
+        out.append("        Claim: %s" % item["claim"])
+    for line in item["count_lines"]:
+        out.append("        " + line)
+    for note in item.get("notes") or []:
+        out.append("        Note: " + note)
+    return out
 
 
 def cmd_status(argv):
@@ -1092,6 +1122,9 @@ def cmd_finish(argv):
         record = {"status": "done", "end": end, "plain": plain, "plain_source": source,
                   "leftovers": [{"id": ident, "kind": known[ident], "reason": reason}
                                 for ident, reason in leftovers]}
+        summary = (board_data.get("goals") or {}).get("summary")
+        if summary:
+            record["goals_summary"] = summary["text"]
         features = [span for span in spans if span.get("kind") == "feature"]
         if features:
             tx.add(dict(record, span_id=features[-1]["span_id"]))
@@ -1103,6 +1136,8 @@ def cmd_finish(argv):
         print(notice, file=sys.stderr)
     print("Finished %s/%s." % (build.project, build.id) if not leftovers else
           "Finished %s/%s. Left open: %d, reasons recorded." % (build.project, build.id, len(leftovers)))
+    if summary:
+        print("Goals: " + summary["text"])
     return lib.EXIT.OK
 
 
