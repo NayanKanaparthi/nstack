@@ -23,6 +23,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 VERSION = "0.1.0"
@@ -1659,6 +1660,7 @@ KNOWN_KEYS = PROJECT_ONLY_KEYS + ("roles", "vendors", "runners", "public_roots",
                                   "preflight", "plain_words_ok")
 KNOWN_KEYS += ("limits",)
 KNOWN_KEYS += ("install_cmd", "run_as")  # the clean runner (runner.py)
+KNOWN_KEYS += ("services",)
 
 DEFAULT_TIMERS = {
     "wake_s": 480, "quiet_s": 600, "stale_s": 1800, "node_timebox_s": 2400,
@@ -1985,6 +1987,124 @@ def _check_layer(raw, label, is_project, base_dir, effective_notify):
         for key, value in timers.items():
             if not _is_number(value) or value < 0:
                 bad('"timers.%s" must be a number of seconds (0 or more)' % key)
+
+    if "services" in raw:
+        _check_services(raw["services"], bad, base_dir)
+
+
+SERVICE_FIELDS = ("upstream", "base_url_env", "key", "key_header", "key_prefix", "request_id_header", "usage",
+                  "limit", "pinned_certificate", "ca_file", "timeout_s", "wrong_keep", "note")
+SERVICE_USAGE_STYLES = ("openai", "anthropic")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+
+
+def _check_services(services, bad, base_dir):
+    """The "services" block: outside services the gateway carries (build SPEC section 3).
+
+    A key value never belongs in the settings: only where to read it (an environment variable, or a
+    file outside the project). Messages never repeat a value that could be a key.
+    """
+    if not isinstance(services, dict):
+        bad('"services" must be an object with one entry per outside service')
+    env_names = {}
+    key_envs = set()
+    project_root = Path(base_dir).resolve() if base_dir else None
+    for name, entry in services.items():
+        if not valid_name(name) or len(name) > 60:
+            bad('"services" has a service name that is not allowed; use letters, digits, dot, dash and '
+                'underscore only')
+        where = "services.%s" % name
+        if not isinstance(entry, dict):
+            bad('"%s" must be an object' % where)
+        for field in entry:
+            if field not in SERVICE_FIELDS:
+                bad('"%s.%s" is not a known field (known: %s). A key never goes in the settings: use "key": '
+                    '{"from_env": "NAME"} or {"from_file": "path outside the project"}'
+                    % (where, field if valid_name(field) else "?", ", ".join(SERVICE_FIELDS)))
+        upstream = entry.get("upstream")
+        parts = urllib.parse.urlsplit(upstream) if isinstance(upstream, str) else None
+        if not parts or not parts.scheme or not parts.netloc or "\n" in upstream:
+            bad('"%s.upstream" must be a full address such as https://api.example.com' % where)
+        scheme = parts.scheme.lower()
+        try:
+            host = (parts.hostname or "").lower()
+        except ValueError:
+            host = ""
+        if scheme == "http" and host not in ("127.0.0.1", "localhost", "::1"):
+            bad('"%s.upstream" uses plain http to another computer, so the key would travel unencrypted. '
+                'Use https.' % where)
+        pinned = entry.get("pinned_certificate")
+        if pinned is not None and not isinstance(pinned, (bool, str)):
+            bad('"%s.pinned_certificate" must be true, false or a short note' % where)
+        routed = scheme in ("http", "https") and not pinned
+        env_name = entry.get("base_url_env")
+        if env_name is None and routed:
+            bad('"%s.base_url_env" is missing: name the environment variable that gives the project the '
+                'gateway address' % where)
+        if env_name is not None:
+            if not isinstance(env_name, str) or not _ENV_NAME_RE.match(env_name):
+                bad('"%s.base_url_env" must be an environment variable name (letters, digits and underscore)'
+                    % where)
+            if env_name in env_names:
+                bad('"%s.base_url_env" is %s, which the service "%s" already uses'
+                    % (where, env_name, env_names[env_name]))
+            env_names[env_name] = name
+        if "key" in entry:
+            key = entry["key"]
+            sources = [field for field in ("from_env", "from_file") if isinstance(key, dict) and field in key]
+            if (not isinstance(key, dict) or len(sources) != 1 or set(key) != set(sources)
+                    or not isinstance(key[sources[0]], str) or not key[sources[0]].strip()):
+                bad('"%s.key" must name exactly one place to read the key: {"from_env": "NAME"} or '
+                    '{"from_file": "path outside the project"}. The key itself never goes in the settings'
+                    % where)
+            if sources[0] == "from_env":
+                if not _ENV_NAME_RE.match(key["from_env"]):
+                    bad('"%s.key.from_env" must be an environment variable name' % where)
+                key_envs.add(key["from_env"])
+            else:
+                target = Path(os.path.expanduser(key["from_file"]))
+                if not target.is_absolute():
+                    target = Path(base_dir or ".") / target
+                target = Path(os.path.abspath(str(target)))
+                resolved = target.resolve() if target.exists() else target
+                for root in filter(None, (project_root, Path(os.path.abspath(str(base_dir))) if base_dir else None)):
+                    if resolved == root or root in resolved.parents or root in target.parents:
+                        bad('"%s.key.from_file" must point outside the project folder, so project code never '
+                            'reads the key' % where)
+        for field in ("key_header", "request_id_header"):
+            value = entry.get(field)
+            if value is not None and (not isinstance(value, str) or not _HEADER_NAME_RE.match(value)):
+                bad('"%s.%s" must be a header name' % (where, field))
+        prefix = entry.get("key_prefix")
+        if prefix is not None and (not isinstance(prefix, str) or "\n" in prefix or "\r" in prefix
+                                   or len(prefix) > 40):
+            bad('"%s.key_prefix" must be a short text such as "Bearer "' % where)
+        usage = entry.get("usage")
+        if usage is not None and usage not in SERVICE_USAGE_STYLES:
+            bad('"%s.usage" must be one of: %s (or null)' % (where, ", ".join(SERVICE_USAGE_STYLES)))
+        if "limit" in entry:
+            limit = entry["limit"]
+            if not isinstance(limit, dict):
+                bad('"%s.limit" must be an object such as {"calls": 40}' % where)
+            for field, value in limit.items():
+                if field not in ("calls", "tokens"):
+                    bad('"%s.limit.%s" is not known (use calls and tokens)' % (where, field))
+                if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                    bad('"%s.limit.%s" must be a whole number, 1 or more' % (where, field))
+        ca_file = entry.get("ca_file")
+        if ca_file is not None and (not isinstance(ca_file, str) or not ca_file.strip()):
+            bad('"%s.ca_file" must be a file path' % where)
+        if "timeout_s" in entry and not _is_positive_number(entry["timeout_s"]):
+            bad('"%s.timeout_s" must be a positive number' % where)
+        keep = entry.get("wrong_keep")
+        if keep is not None and (not isinstance(keep, list) or not all(isinstance(k, str) for k in keep)):
+            bad('"%s.wrong_keep" must be a list of field names' % where)
+        if "note" in entry and not isinstance(entry["note"], str):
+            bad('"%s.note" must be a text' % where)
+    for env_name, name in env_names.items():
+        if env_name in key_envs:
+            bad('"services.%s.base_url_env" is %s, the same variable a key is read from' % (name, env_name))
 
 
 OUTSIDE_ROLES = ("plan-reviewer", "test-writer", "stuck-diagnosis", "final-reviewer", "public-reviewer")
