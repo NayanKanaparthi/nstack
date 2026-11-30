@@ -321,3 +321,19 @@ class OldBuilds(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _test_top_card_names_the_unsettled_goals(self):
+        """The fixture build has a failed goal, a goal Factory couldn't judge and one not checked yet. The top card
+        must not say "Nothing needs you" (found on the screenshot: it did, under a failed goal)."""
+        calm = (self.board.get("owner") or {}).get("calm") or {}
+        self.assertEqual(calm.get("title"), "Not every goal passed its contract")
+        self.assertEqual(calm.get("tone"), "stalled")
+        self.assertIn("1 failed", calm.get("text", ""))
+        self.assertIn("could not be judged", calm.get("text", ""))
+        self.assertIn("not checked yet", calm.get("text", ""))
+        self.assertFalse(lib.plain_check(calm["title"], ()))
+        self.assertFalse(lib.plain_check(calm["text"], ()))
+
+
+GoalBoard.test_top_card_names_the_unsettled_goals = _test_top_card_names_the_unsettled_goals

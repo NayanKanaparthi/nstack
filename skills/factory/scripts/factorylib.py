@@ -5032,6 +5032,19 @@ def board(build_dir, now_value=None, cfg=None):
     owner = _owner_board(plan_out, owner_items, meta, state, state_label, feature_closed, work_last,
                          started, elapsed_total, now_e, allowed, stop_plain,
                          running_any=running_any, quiet_s=timers["quiet_s"], stale=work_stale)
+    # The top card never says "nothing needs you" while a goal failed, could not be judged, or was never
+    # checked: the pieces may be done, but the work is not shown to do what its contracts ask.
+    unsettled = [g for g in goals["items"] if g.get("result") in ("failed", "couldnt_tell", "not_yet")]
+    if unsettled and isinstance(owner, dict) and owner.get("calm") is not None:
+        parts = []
+        for key, word in (("failed", "failed"), ("couldnt_tell", "could not be judged"),
+                          ("not_yet", "not checked yet")):
+            n = sum(1 for g in unsettled if g.get("result") == key)
+            if n:
+                parts.append("%d %s" % (n, word))
+        owner["calm"] = {"title": "Not every goal passed its contract", "tone": "stalled",
+                         "text": "Of the goals, %s. Open the goals to see why." % ", ".join(parts),
+                         "hint": "Ask Claude what to do next, for example: try the failed goals again."}
     deadline_names = {item["label"] for item in stops}
     shown_phase = phase_label(current_phase)
     if state == "done":

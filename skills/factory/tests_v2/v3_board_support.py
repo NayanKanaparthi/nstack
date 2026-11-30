@@ -201,7 +201,8 @@ def make_goal_build(root, home=None, project="toy", build_id="b1", lines=None, t
         lib.write_plan(folder, plan)
     env = sup.base_env(home, "%s/%s" % (project, build_id))
     done = sup.factory(repo, env, "contracts", "approve", "--by", "owner", "--note",
-                       "Read all six contracts and agree.", "--plan", str(plan_folder))
+                       "Read all six contracts and agree.", "--plan", str(plan_folder),
+                       "--call-limit", "40")
     if done.returncode != 0:
         raise AssertionError("approve failed: %s%s" % (done.stdout, done.stderr))
     done = sup.factory(repo, env, "contracts", "waive", "G2.2", "--reason",
