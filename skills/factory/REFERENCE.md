@@ -15,7 +15,7 @@ Version 0.1.0.
 - Catches gaps: a check compares the calls that were planned with the calls that were logged. [enforced by code]
 - Asks plain questions at the gates, and notifies you only through channels you configured. The gate command refuses ids and questions over 300 characters. [enforced by code] The one sentence why and the five question limit are asked of the agents. [on trust]
 - Computes bottlenecks and a short report card from the log, with no model call.
-- Shows the board in a terminal (`factory status`) or in your browser (`factory dashboard`), and closes a build with `factory finish`.
+- Shows the board in a terminal (`factory status`) or in your browser (`factory dashboard`), and closes a build with `factory finish`. Once Factory has checked goals against their contracts, all three show one honest line about them first (see "Goal results on the board").
 
 Rule labels. Every rule the docs state is marked `[enforced by code]` (a named test in this kit fails if the rule breaks) or `[on trust]` (an instruction to the agents that no code checks). The table and the list under Known limits name each one.
 
@@ -23,7 +23,7 @@ Project specifics (tests, eval metrics, release steps, optional rules file) live
 
 ## What ships in this release: the engine
 
-Until now the kit only logged what the orchestrator did. This release adds an engine that runs the plan itself. Everything in this list was built piece by piece, checked by a separate model, merged, and the full test suite was green. The label on each line says how it is kept; the tests that prove each one are listed under "Rules the engine enforces" in Known limits.
+Until now the kit only logged what the orchestrator did. This release adds an engine that runs the plan itself. Everything in this list was built piece by piece, checked by a separate model, merged, and the full test suite was green. The label on each line says how it is kept; the tests that check each one are listed under "Rules the engine enforces" in Known limits.
 
 - **The driver.** `factory.py drive` reads the plan, finds the pieces that are ready, starts them side by side up to a hard limit of three helpers, and runs build, check, fix rounds on each piece until its written pass tests pass or a stop rule fires. Pieces that depend on others wait for them. A single driver never runs more than three at once, and `factory run` refuses a fourth live helper. [enforced by code] That several drivers on one machine together stay at three is [on trust].
 - **Each piece gets its own copy** of the project, and may change only the files the plan gives it. A change outside them sends the round back.
@@ -117,9 +117,32 @@ A project that calls an outside service (a model provider or any web API) can de
 
 Known limits of the gateway: nothing on this computer stops project code from calling a service directly instead of through the given address; a streamed reply, or one that is not JSON, is passed through unchanged in the "wrong reply" runs, and that run counts as "couldn't tell"; the changed sentence used in those runs comes from a short list in the kit.
 
+## Goal results on the board
+
+Factory checks each goal against its contract itself (see the contract and runner commands). The board, `factory status`, `factory finish` and the dashboard then show, per goal, what Factory recorded, in plain words. They read only three kinds of record lines, and only lines whose seal holds [enforced by code]:
+
+- `contract_approval`: your yes, or your waiver with its reason, per goal, with the fingerprint of the contract you approved.
+- `contract_run`: one real run of a goal's check: the mode (normal, a break by Factory, a wrong reply, the service down, or the harmless control change), the outcome (pass, fail, couldn't tell), the reason, and the sealed evidence list (`evidence/<run id>/manifest.json` in the build folder).
+- `goal_result`: Factory's verdict for one goal: `goal`, `result` (`passed`, `failed`, `couldnt_tell` or `not_checked`), `badges` (labels such as "Used the real service"), `counts`, and optionally `piece`, `run_ids` (the runs this result covers), `reason`, `reason_plain` (a reason already in plain words) and `reasons`. The engine writes these lines; the board only reads them.
+
+What a person sees for each goal: the claim from the contract that was run (from the sealed evidence, not from a file that may have changed since), the result, the badges with one line each on what stands behind them, every run of the latest round in plain words, links to the files saved from each run, the reason for "Couldn't tell", your reason for "Not checked for real", and whether the contract that was checked is the one you approved.
+
+The board checks what it is told against the runs, and says so in plain words when they do not agree [enforced by code]:
+
+- A badge on the record is shown only when the runs back it. **Used the real service** needs a recorded real call with the service's own request id in the normal runs and a wrong-reply run that failed. **Tests catch breaks** needs at least 3 breaks that could be judged, with at least 8 of every 10 caught (breaks that stopped the code from building or starting are thrown out, not counted). Otherwise the badge is not shown and the goal carries a note.
+- A goal recorded as passed with no passing normal run is shown as "Couldn't tell".
+- A run whose saved evidence was changed after it was sealed shows no evidence, with a note.
+- **Not sandboxed** is on every goal that ran, and **Same user** on every goal whose runs used your own user account. **Needs review: <kind>** stays on a goal whose contract asks for a person, security, accessibility or performance review, also after a pass.
+
+The honest line counts each result out of the whole, gives the first reason for each "Couldn't tell", repeats your reason for each waiver, counts goals still waiting for a review, and always ends with "Not sandboxed". For example: "2 of 6 goals passed their contracts. 1 of 6 failed: the check did not see what the contract asks for. 1 of 6 couldn't tell: the model service was down. 1 of 6 not checked for real, by your choice: No test account for payments yet. 1 of 6 not checked yet. Not sandboxed: the checks ran on this computer, as your own user." `factory status` prints it as its second line and lists each goal under "GOAL RESULTS"; `factory finish` prints it after "Finished" and saves it on the closing record line as `goals_summary`. No board string uses the word "proven".
+
+What a pass means, and what it does not, in short (the README has the full version): a pass means Factory itself ran the contract's check on the exact work and every run matched the contract. It does not mean the goal holds in cases the contract leaves out, that the contract asks for the right thing, that the code is safe (runs are not sandboxed), that a real service was used (unless the badge says so), or that a person reviewed it. The red team's honest label for a pass is "Factory-observed contract pass; real call recorded; mutation-sensitive; not isolated."
+
 ## Dashboard
 
 `factory dashboard` opens the board in your browser: what needs you first, one plain sentence about where the build is, the plan as stages, and a card for every piece. Select a card to see what each attempt did. It reads the same logs as `factory status`, from the Factory home (`$FACTORY_HOME`, or `~/.factory`), and it updates by itself while agents work: every 3 seconds while a build is moving, every 10 seconds when it is quiet (both numbers are the author's picks). Leave it open next to your session.
+
+When a build has goal results, a panel under the build's status line gives the honest line about them, and a "Pieces / Goals" switch above the plan opens the Goals view: one card per goal with its claim, result, badges (point at a badge, or move to it with the keyboard, to read what stands behind it), and the reason for "Couldn't tell" or your reason for "Not checked for real". Select a goal to see every run and the files saved from it; select a piece to see the goals it must meet. The word guide gains a "Words about goals" group. The files open as plain text from `/api/evidence`, which serves only a file named by a sealed run on the sealed record, from inside that build's `evidence` folder, with no link on the way, and only while the file still has the fingerprint recorded when the run was sealed. A changed file is refused with a plain sentence. [enforced by code]
 
 It runs on this computer only (`127.0.0.1`), changes nothing, and cannot answer a question for you: decisions still happen in your Claude Code session. Ids, models and raw notes stay hidden until you turn on `Show technical details` in a panel. The first time you open it in a browser tab it plays a short intro (about 3 seconds, the author's pick); click or press any key to skip it. To play it again, select the name at the top of the page. It does not play when your system asks for reduced motion.
 
@@ -326,7 +349,7 @@ Known limits of the contract gate, written down: runs are on this computer as yo
 ## Known limits
 
 1. An in-session sub-agent beyond the first tries seeded from the plan is on record only if the orchestrator logs it. The check cannot know an agent existed if both the log call and the add call were forgotten.
-2. Built and proven on one machine, running macOS.
+2. Built and tested on one machine, running macOS.
 3. The sleep check and the desktop notification are macOS only. On other systems they report `not checked` or count as not delivered.
 4. Preflight cannot read remaining credit. It sends a real one-line request and reports whether the model answered.
 5. In-session sub-agents are logged by two short commands, not by a hook. `factory check` is what catches a missed one.
@@ -341,14 +364,22 @@ Known limits of the contract gate, written down: runs are on this computer as yo
    - When the project has no working fast-test command, the tests line shows a bare exit 127 instead of saying so plainly.
    - Restarting the driver on a stop nobody has answered asks the question again and writes another stop line.
    - Locking is done by the engine. `factory lock` only lists the locks recorded for a build (piece, file, short hash). It is read-only and changes nothing.
+   - The goals board is built ahead of the engine that writes `goal_result` lines; it reads the shape described under "Goal results on the board". A service's request id shows that a call happened, not that the reply was used. Factory's own wrong reply is a simulation of a bad answer, not a real fault of the service. The board shows the runs of the latest result only (earlier runs are counted).
    - The dashboard test for the default port fails when that port is busy, and a few older tests can fail under heavy machine load. Run them again on a quiet machine.
 
 ### Rules the code enforces
 
 Each row is a rule marked `[enforced by code]` in these docs. The second column is the name of a test in `tests/` that passes today and would fail if the rule broke.
 
-| Rule | Test that proves it |
+| Rule | Test that checks it |
 |---|---|
+| The board reads only goal lines whose seal holds. | `test_a_changed_run_line_is_not_shown` |
+| The board and the dashboard never make a record key. | `test_the_board_never_makes_a_record_key` |
+| A badge on the record is shown only when the runs back it. | `test_used_the_real_service_is_shown_only_with_the_calls_and_the_caught_wrong_reply_behind_it` |
+| A recorded pass with no passing normal run is shown as couldn't tell. | `test_a_pass_with_no_passing_normal_run_is_shown_as_couldnt_tell` |
+| The dashboard serves evidence only for files a sealed run names, from inside the build's evidence folder. | `test_evidence_is_served_only_for_files_a_sealed_run_names` |
+| Evidence that was changed after its run, or reached through a link, is refused. | `test_evidence_refuses_unlisted_files_links_and_files_changed_after_the_run` |
+| Every goal string on the board passes the plain-words check and never says proven. | `test_every_string_a_person_sees_passes_the_plain_words_check_and_never_says_proven` |
 | An outside role (plan reviewer, test writer, stuck diagnosis, final reviewer) cannot name a model from the maker's company, in its own settings or in its fallback list. | `test_T_TN_14_outside_roles_cannot_fall_back_to_maker_company` |
 | `factory finish` refuses while a question, a call or a piece is still open, and writes nothing when it refuses. | `test_T_TN_08_finish_refuses_questions_calls_and_pieces_atomically` |
 | A build is shown as "Finished" only after `factory finish`, never because all pieces are done. | `test_T_TN_05_all_done_is_not_finished_without_marker` |

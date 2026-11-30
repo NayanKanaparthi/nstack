@@ -18,29 +18,48 @@ Factory takes the process out of the prompt and puts it in code:
 - **"Done" is defined before any code exists**, as checks with one clear right answer, so there is no arguing about it later.
 - **Checking is independent.** The checks are written by a test writer from a different AI company than the builder, run by Factory itself, and judged by a separate checker: a different model, in its own session, that never built the work.
 - **It runs the project for you.** It works out what can run in parallel and what has to wait, picks the right model for each job, retries with the reasons when something fails, and only pulls you in when a decision is really yours.
-- **Every step leaves proof** you can read later: what was checked, what passed, which model did it, who decided.
+- **Every step leaves a record** you can read later: what was checked, what passed, which model did it, who decided, and the files Factory saved from each run.
 - **Built for people with and without deep coding experience.** You talk to it in plain language; it handles the commands.
 
 ## What "tested" means here
 
-Every goal in the plan comes with its proof: a check with one clear right answer, agreed before any code is written. Depending on what you are building, that can be:
+Every goal in the plan gets a **contract**, agreed before any code is written and approved by you: what the goal claims, what is not claimed, what Factory does, what result must be seen, and how it is judged. Factory runs the contract's check itself. Depending on what you are building, the check can be:
 
-| Kind of check | Example |
-|---|---|
-| What a user can do | "Signing in with the right email and password opens the dashboard; a wrong password shows an error." |
-| What a command or script produces | "Exporting creates a file with these columns, one row per order." |
-| A page, checked in a real browser | "The settings page shows the new switch, and the choice is still there after a reload." |
-| Quality of an AI feature (evals) | "On these 50 questions with known answers, at least 90 percent are right, each in under 2 seconds." |
-| Nothing else broke | Your project's existing tests all still pass. |
-| A second pair of eyes | A separate checker model reads the work against the goals and looks for what tests can miss, such as a shortcut that passes the check without doing the real work. When work keeps failing, a model from another company is brought in for a fresh diagnosis. |
+| Kind of check | Example | What stands behind a pass, and what does not |
+|---|---|---|
+| What a user can do | "Signing in with the right email and password opens the dashboard; a wrong password shows an error." | The check named in the contract, run by Factory in a fresh copy of the work. Factory does not look inside the check: it is as real as the command it runs. |
+| What a command or script produces | "Exporting creates a file with these columns, one row per order." | The same. A separate confirmation command can read the result again on its own, for example count the rows in the file. |
+| A page in a browser, when the check opens one | "The settings page shows the new switch, and the choice is still there after a reload." | Factory does not open a browser itself. A page is checked in a real browser only when the contract's check is a browser script. The badge **Tests catch breaks** shows the check noticed small breaks Factory made in the page's code. |
+| A feature that calls an outside service, such as an AI model | "A summary of the order comes back in under 5 seconds and names every item." | The badge **Used the real service** appears only when Factory's gateway recorded a real call with the service's own request id, and a wrong reply from it made the check fail. Without the badge, nothing shows the real service was used. |
+| Quality of an AI feature (evals) | "On these 50 questions with known answers, at least 90 percent are right, each in under 2 seconds." | Each example is run by the kit and scored by a fixed formula, with no model doing the scoring. |
+| Nothing else broke | Your project's existing tests all still pass. | The project's own tests, run after approved work is combined. |
+| A second pair of eyes | A separate checker model reads the work against the goals and looks for what tests can miss, such as a shortcut that passes the check without doing the real work. When work keeps failing, a model from another company is brought in for a fresh diagnosis. | A model's reading, not a check: it can miss things, and it never turns a result into a pass. |
 
-Anything that can be run and gives a clear pass or fail can be a check: unit tests, end to end tests, a browser script, an eval, a command and its output.
+Anything that can be run and gives a clear pass or fail can be a check: unit tests, end to end tests, a browser script, an eval, a command and its output. It writes its results in the common test report format most test tools can write.
 
 How Factory keeps the checks honest:
 
 - The checks are written by a separate test writer and **locked before building starts**. If a builder changes or deletes one, that part stops.
-- **Factory runs the checks itself** and reads the results. A builder saying "everything passes" counts for nothing.
-- A check that runs but does not clearly prove a goal is **not counted as a pass**; Factory stops and asks you instead.
+- **Factory runs the checks itself**, in a fresh copy with fresh data, and reads the test report. A builder saying "everything passes" counts for nothing.
+- A check that skips a test, runs no tests, stops with an error, or runs past its time limit is **"Couldn't tell"**, never a pass.
+- **Factory breaks the code on purpose** in small ways and runs the check again. A good check fails on those breaks; a check that still passes does not test the behaviour, and the goal does not get the badge **Tests catch breaks**.
+- **A harmless change must still pass**, so a check that fails on everything is not mistaken for a good one.
+
+## What a pass means, and what it does not
+
+Each goal ends with one of four results: **Passed its contract**, **Failed**, **Couldn't tell** (a service was down or a time limit ran out; it counts as neither), or **Not checked for real** (you chose this, with a reason; it is never counted as passed). Badges say what stands behind a pass: **Used the real service**, **Tests catch breaks**, **Not sandboxed**, **Same user**, and **Needs review** when a person or a security, accessibility or speed review still has to look.
+
+A pass means: Factory itself, not an agent, ran the check named in the contract you approved, on the exact work, and every run matched the contract. The dashboard shows each run in plain words with the files Factory saved from it.
+
+A pass does not mean:
+
+- **That the goal holds in every case.** A few runs on one computer show what they show. Cases the contract leaves out are not covered.
+- **That the contract asks for the right thing.** A contract that asks for the wrong thing passes the wrong thing. That is why you approve every contract before building starts.
+- **That the code is safe.** The runs are not sandboxed and run as your own user. Code made to notice Factory and behave well only under test could still fool it, and could reach your files.
+- **That a real service was used**, unless the goal has the badge Used the real service. Even then, a request id shows a call happened, not that every part of the reply was used.
+- **That a person looked at it.** Goals that need a person, or a security, accessibility or speed review, say so and keep that label after a pass.
+
+An outside red team reviewed this design and gave the exact honest label for a pass: "Factory-observed contract pass; real call recorded; mutation-sensitive; not isolated." On the dashboard that reads: Passed its contract, Used the real service, Tests catch breaks, Not sandboxed. Factory never shows the word "proven" for a goal, and every build ends with one honest line, for example: "2 of 6 goals passed their contracts. 1 of 6 couldn't tell: the model service was down. 1 of 6 not checked for real, by your choice: no test account for payments. Not sandboxed: the checks ran on this computer, as your own user." 
 
 ## How you use it
 
@@ -57,7 +76,7 @@ What happens next:
 3. **Only when it needs you.** If a piece is stuck (it ran out of tries, out of time, or stopped improving), Factory stops that piece and asks you one plain question. Everything else keeps going.
 4. **Release.** Finished work joins your project only after the whole project's tests pass. Anything you release waits for your yes on that exact work.
 
-To watch it work, ask: "open the factory dashboard". You see what needs you, where the build is, and every piece with what each try did.
+To watch it work, ask: "open the factory dashboard". You see what needs you, where the build is, every piece with what each try did, and, once Factory has checked goals, one honest line about them and a Goals view with every run and the files saved from it.
 
 You rarely type a command. Claude runs them for you. They are all listed in [REFERENCE.md](REFERENCE.md) if you want to run them by hand.
 
@@ -66,7 +85,7 @@ You rarely type a command. Claude runs them for you. They are all listed in [REF
 1. **Install** nstack in a Claude Code session (two commands, see [Part of nstack](#part-of-nstack)).
 2. **Open your project** in Claude Code. It should be a git project with at least one test you can run.
 3. **Set it up.** Say: "Set up the factory for this project." Claude creates the settings file, picks your models and runs a readiness check. If something is missing, it tells you what in plain words. If you only have Claude Code, say so; there is a setup for that.
-4. **Ask for something small first.** Say: "Use the factory to add <one small feature>." Read the plan it shows you (the goals and how each one will be proven) and say yes or ask for changes.
+4. **Ask for something small first.** Say: "Use the factory to add <one small feature>." Read the plan it shows you (the goals and the contract that says how each one will be checked) and say yes or ask for changes.
 5. **Watch it.** Say: "open the factory dashboard". It shows what needs you, how far along the build is, and every piece being built.
 6. **Answer when asked.** If a piece gets stuck, Factory asks one plain question. Answer it in your Claude Code chat, for example "give it more tries" or "stop it".
 
@@ -82,7 +101,13 @@ Good to know:
 |---|---|
 | Build | One request you gave Factory, from plan to finish. |
 | Goal | Something the finished work must do, written in plain words. |
-| Pass test | The check that proves a goal, with one clear right answer. |
+| Pass test | The check a goal's contract names, with one clear right answer. Factory runs it itself. |
+| Contract | What a goal claims and does not claim, how Factory checks it and what result must be seen. You approve it; agents cannot change it. |
+| Passed its contract | Factory ran the check itself and every run matched the contract. Not a promise about cases the contract leaves out. |
+| Couldn't tell | Factory could not reach a verdict, for example because a service was down. Counts as neither a pass nor a fail. |
+| Not checked for real | You chose not to check a goal for real yet, with a reason. Never counted as passed. |
+| Badges | Used the real service, Tests catch breaks, Not sandboxed, Same user, Needs review. Each says in one line what stands behind a pass; the dashboard shows that line when you point at it. |
+| Evidence | The files Factory saved from each run: what the check printed, the test report and a sealed list of everything recorded. Agents cannot write them. |
 | Piece | One part of the work, small enough for one builder. Pieces that do not depend on each other run side by side. |
 | Try | One go at a piece: build, run the tests, review. A failed try goes back with the reasons. |
 | Test writer | The AI that writes the tests first. It comes from a different company than the builder. |
@@ -104,6 +129,7 @@ Good to know:
 | Independent work runs side by side | Faster builds without overloading your machine or your accounts | Factory reads the plan, starts every piece that is ready, and never runs more than three helpers at once. Each piece works in its own copy of the project. |
 | Your main project is never broken by a piece | What you have keeps working | Approved work is first combined in a trial copy and the full test suite runs there. Only if it passes does the work join your project. |
 | The right model for each job | Quality where it counts, low cost where it does not | Each role picks the most capable model that answers. The test writer and outside reviewers always come from a different company than the builder. Free or data-keeping models run text only, on tools whose text-only mode is verified. Misspelled or missing settings are refused, never guessed. |
+| Every goal's result shows what stands behind it | You can see what was checked for real and what was not, without reading code | The dashboard, `factory status` and `factory finish` read only sealed record lines. A badge shows only when the recorded runs back it, saved files are shown only while their fingerprint is unchanged, and every summary says the runs were not sandboxed. |
 | A record you can trust | You can audit what really happened, not what an agent says happened | Every step is recorded: which model really ran, what was checked, who decided what. Each line carries a fingerprint of the line before it, like links in a chain. If anyone edits or slips in a line later, the check names the exact spot where the chain breaks. |
 | Releases wait for your yes on the exact work | Nothing ships that you did not approve, or that was not tested | A release step refuses unless the tests passed on that exact work and your yes was for that exact work. |
 | Plan versus reality | You see if anything was skipped or added | One report lists what the plan expected but never happened, what happened without being planned, and every departure from the rules. |

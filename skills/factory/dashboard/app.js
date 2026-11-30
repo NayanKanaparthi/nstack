@@ -58,8 +58,9 @@
     menuOpen: false,
     legendOpen: false,
     folds: {},          // open state of folded stages, by key
-    drawer: null,       // {kind: 'piece'|'activity', id}
-    drawerKey: ''
+    drawer: null,       // {kind: 'piece'|'activity'|'goal', id}
+    drawerKey: '',
+    view: 'plan'        // 'plan' or 'goals' (the goals view shows only when the build has goals)
   };
   var el = {};
 
@@ -256,6 +257,7 @@
     st.menuOpen = false;
     var same = key === st.selected && !!st.board;
     st.chosen = key;
+    st.view = 'plan';
     try { history.replaceState(null, '', '?build=' + encodeURIComponent(key)); } catch (e) { /* keep going */ }
     if (same) { setMenu(false); return; }
     st.nextAt = 0;
@@ -360,6 +362,11 @@
     rows(LEGEND);
     box.appendChild(label(fx(h('div', 'fx2-lg-h', 'Words in the build list'), 'legend-group')));
     rows(BUILD_WORDS);
+    var gw = goalWords();
+    if (gw.length) {
+      box.appendChild(label(fx(h('div', 'fx2-lg-h', 'Words about goals'), 'legend-group')));
+      rows(gw);
+    }
     d.appendChild(box);
     return d;
   }
@@ -421,6 +428,289 @@
       box.appendChild(stageNode(s, byId, inFold));
     });
     return box;
+  }
+
+  /* ---------- goals: what Factory checked itself ---------- */
+  function goalsOf(board) { return obj(obj(board).goals); }
+  function goalItems() { return arr(goalsOf(st.board).items); }
+  function hasGoals() { return goalItems().length > 0; }
+  function goalWords() {
+    if (!hasGoals()) return [];
+    return arr(goalsOf(st.board).words).map(function (w) { return [str(w.word, ''), str(w.meaning, '')]; });
+  }
+  function findGoal(id) {
+    var list = goalItems();
+    for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+    return null;
+  }
+  var RESULT_TONE = {passed: 'ok', failed: 'bad', couldnt_tell: 'warn', not_checked: 'dim', undecided: 'dim', not_yet: 'dim'};
+
+  function evidenceHref(file) {
+    return '/api/evidence?build=' + encodeURIComponent(st.selected || '') + '&file=' + encodeURIComponent(file);
+  }
+
+  function setView(view) {
+    st.view = view === 'goals' && hasGoals() ? 'goals' : 'plan';
+    try {
+      var q = '?build=' + encodeURIComponent(st.selected || st.chosen || '') + (st.view === 'goals' ? '&view=goals' : '');
+      if (st.selected || st.chosen) history.replaceState(null, '', q);
+    } catch (e) { /* keep going */ }
+    render(true);
+    var tab = el.data.querySelector('[data-fx="view-' + (st.view === 'goals' ? 'goals' : 'pieces') + '"]');
+    if (tab) tab.focus();
+  }
+
+  function viewSwitch() {
+    var box = fx(h('div', 'fx2-views'), 'views');
+    attr(box, 'role', 'tablist');
+    [['plan', 'pieces', 'Pieces'], ['goals', 'goals', 'Goals']].forEach(function (v) {
+      var b = fx(label(h('button', 'fx2-view' + (st.view === v[0] ? ' fx2-view-on' : ''), v[2])), 'view-' + v[1]);
+      b.type = 'button';
+      attr(b, 'role', 'tab');
+      attr(b, 'aria-selected', st.view === v[0] ? 'true' : 'false');
+      b.addEventListener('click', function () { if (st.view !== v[0]) setView(v[0]); });
+      box.appendChild(b);
+    });
+    return box;
+  }
+
+  function badgeChip(b, withTip) {
+    var chip = fx(h('span', 'fx2-badge fx2-badge-' + str(b.key, 'x').replace(/_/g, '')), 'badge');
+    attr(chip, 'data-badge', str(b.key, ''));
+    chip.appendChild(label(h('span', 'fx2-badge-l', str(b.label, ''))));
+    if (withTip) {
+      attr(chip, 'tabindex', '0');
+      attr(chip, 'title', str(b.label, '') + ': ' + str(b.tip, ''));
+      attr(chip, 'aria-label', str(b.label, '') + ': ' + str(b.tip, ''));
+      chip.appendChild(plain(fx(h('span', 'fx2-tip', str(b.tip, '')), 'badge-tip')));
+    }
+    return chip;
+  }
+
+  function badgesRow(g, withTip) {
+    var list = arr(g.badges);
+    if (!list.length) return null;
+    var row = fx(h('div', 'fx2-badges'), 'badges');
+    list.forEach(function (b) { row.appendChild(badgeChip(b, withTip)); });
+    return row;
+  }
+
+  function resultLine(g, cls) {
+    var tone = RESULT_TONE[str(g.result, '')] || 'dim';
+    var line = fx(h('div', (cls || 'fx2-gres') + ' fx2-gres-' + tone), 'goal-result');
+    attr(line, 'data-result', str(g.result, ''));
+    line.appendChild(label(h('span', '', str(g.result_label, 'No result yet'))));
+    return line;
+  }
+
+  function claimNode(g, cls) {
+    if (str(g.claim, '')) return exempt(fx(h('div', cls, g.claim), 'goal-claim'), 'contract-claim');
+    return plain(fx(h('div', cls + ' fx2-dimtext', 'The claim is not in the record.'), 'goal-claim'));
+  }
+
+  function proofPanel(board) {
+    var goals = goalsOf(board), sum = obj(goals.summary);
+    if (!str(sum.headline, '')) return null;
+    var p = fx(h('section', 'fx2-mat fx2-proof'), 'proof-summary');
+    add(p, label(h('div', 'fx2-proof-k', 'What Factory checked itself')),
+        plain(fx(h('div', 'fx2-proof-h', sum.headline), 'proof-headline')));
+    var list = h('ul', 'fx2-proof-l');
+    arr(sum.parts).forEach(function (part) {
+      var li = fx(h('li', 'fx2-pp-' + str(part.kind, 'x').replace(/_/g, '')), 'proof-part');
+      attr(li, 'data-kind', str(part.kind, ''));
+      li.appendChild(plain(h('span', '', str(part.text, ''))));
+      if (str(part.owner_words, '')) {
+        li.appendChild(document.createTextNode(' '));
+        li.appendChild(exempt(fx(h('span', 'fx2-owner', part.owner_words), 'owner-words'), 'owner-reason'));
+      }
+      list.appendChild(li);
+    });
+    p.appendChild(list);
+    if (st.view !== 'goals') {
+      var open = fx(label(h('button', 'fx2-pill fx2-proof-b', 'See each goal')), 'proof-open');
+      open.type = 'button';
+      open.addEventListener('click', function () { setView('goals'); });
+      p.appendChild(open);
+    }
+    return p;
+  }
+
+  function goalCard(g) {
+    var c = fx(h('div', 'fx2-mat fx2-gc'), 'goal');
+    attr(c, 'data-goal', str(g.id, ''));
+    attr(c, 'data-result', str(g.result, ''));
+    attr(c, 'role', 'button');
+    attr(c, 'tabindex', '0');
+    var top = h('div', 'fx2-gc-top');
+    top.appendChild(resultLine(g));
+    if (str(g.piece_name, '')) top.appendChild(label(h('span', 'fx2-gc-piece', 'Piece: ' + g.piece_name)));
+    add(c, top, claimNode(g, 'fx2-gc-claim'), badgesRow(g, true),
+        plain(fx(h('div', 'fx2-gc-text', str(g.result_text, '')), 'goal-text')));
+    if (g.result === 'couldnt_tell' && arr(g.reasons).length) {
+      c.appendChild(plain(fx(h('div', 'fx2-gc-why', 'Why: ' + arr(g.reasons).join('; ') + '.'), 'goal-why')));
+    }
+    if (g.result === 'not_checked' && str(obj(g.waiver).reason, '')) {
+      var w = fx(h('div', 'fx2-gc-why'), 'goal-waiver');
+      add(w, label(h('span', '', 'Your reason: ')), exempt(h('span', 'fx2-owner', g.waiver.reason), 'owner-reason'));
+      c.appendChild(w);
+    }
+    arr(g.count_lines).forEach(function (line) { c.appendChild(plain(h('div', 'fx2-gc-count', line))); });
+    arr(g.notes).forEach(function (n) { c.appendChild(plain(fx(h('div', 'fx2-gc-note', n), 'goal-note'))); });
+    c.appendChild(label(h('div', 'fx2-after', arr(g.runs).length ? 'Select to see every run and its evidence.' :
+      'Select to see the contract.')));
+    c.addEventListener('click', function (ev) {
+      if (ev.target && ev.target.closest && ev.target.closest('a')) return;
+      openDrawer('goal', g.id);
+    });
+    c.addEventListener('keydown', function (ev) {
+      if (ev.target !== c) return;
+      if (ev.key === 'Enter' || ev.key === ' ' || ev.key === 'Spacebar') { ev.preventDefault(); openDrawer('goal', g.id); }
+    });
+    return c;
+  }
+
+  function goalsBlock(board) {
+    var goals = goalsOf(board);
+    var box = fx(h('section', 'fx2-plan fx2-goals'), 'goals-view');
+    var ph = h('div', 'fx2-plan-h');
+    add(ph, h('div', 'fx2-h2', 'Goals'), legendBlock());
+    add(box, ph, plain(fx(h('div', 'fx2-sub', str(goals.pass_means, '')), 'pass-means')));
+    var list = h('div', 'fx2-glist');
+    goalItems().forEach(function (g) { list.appendChild(goalCard(g)); });
+    box.appendChild(list);
+    return box;
+  }
+
+  function runBlock(r) {
+    var b = fx(h('div', 'fx2-run'), 'goal-run');
+    attr(b, 'data-mode', str(r.mode, ''));
+    attr(b, 'data-outcome', str(r.outcome, ''));
+    var top = h('div', 'fx2-run-a');
+    add(top, label(h('b', '', str(r.mode_label, 'Run'))),
+        label(fx(h('span', 'fx2-res fx2-rt-' + str(r.tone, 'dim'), str(r.short, '')), 'run-short')));
+    b.appendChild(top);
+    b.appendChild(plain(fx(h('div', 'fx2-run-t', str(r.text, '')), 'run-text')));
+    if (str(r.break_detail, '')) {
+      var bd = h('div', 'fx2-run-d');
+      add(bd, label(h('span', 'fx2-run-dl', 'What Factory changed: ')),
+          exempt(fx(h('span', 'fx2-mono', r.break_detail), 'break-detail'), 'break-detail'));
+      b.appendChild(bd);
+    }
+    if (str(r.duration_label, '')) b.appendChild(label(h('div', 'fx2-run-m', 'Took ' + r.duration_label)));
+    if (r.evidence_ok === false) {
+      b.appendChild(plain(fx(h('div', 'fx2-gc-note', 'The saved evidence of this run was changed after it was sealed, so it is not shown.'), 'evidence-broken')));
+    }
+    var ev = arr(r.evidence);
+    if (ev.length) {
+      var links = fx(h('div', 'fx2-evs'), 'evidence');
+      var main = ev.slice(0, 3), more = ev.slice(3);
+      main.forEach(function (e) { links.appendChild(evidenceLink(e)); });
+      if (more.length) {
+        var d = fx(h('details', 'fx2-evmore'), 'evidence-more');
+        d.appendChild(label(h('summary', '', 'Other files from this run (' + more.length + ')')));
+        var inner = h('div', 'fx2-evs');
+        more.forEach(function (e) { inner.appendChild(evidenceLink(e)); });
+        d.appendChild(inner);
+        links.appendChild(d);
+      }
+      b.appendChild(links);
+    }
+    b.appendChild(techLine('run: ' + str(r.run_id, '(none)') + ' · mode: ' + str(r.mode, '') + ' · outcome: ' +
+      str(r.outcome, '') + ' · expected: ' + str(r.expected, '')));
+    if (str(r.raw_reason, '')) b.appendChild(techLine('reason on the record: ' + r.raw_reason));
+    if (str(r.commit, '')) b.appendChild(techLine('commit: ' + r.commit));
+    return b;
+  }
+
+  /* A link only for a plain evidence name, always under the fixed /api/evidence address (never a link
+     taken from the record as it is). The server checks the name again before it answers. */
+  var EVIDENCE_NAME = /^evidence\/[A-Za-z0-9._-]{1,120}\/[A-Za-z0-9._-]{1,120}$/;
+  function evidenceLink(e) {
+    var file = str(e.file, '');
+    if (!EVIDENCE_NAME.test(file)) return label(h('span', 'fx2-ev', str(e.label, 'Evidence')));
+    var a = fx(label(h('a', 'fx2-ev', str(e.label, 'Evidence'))), 'evidence-link');
+    a.href = evidenceHref(file);
+    attr(a, 'target', '_blank');
+    attr(a, 'rel', 'noopener noreferrer');
+    attr(a, 'data-file', str(e.file, ''));
+    return a;
+  }
+
+  /* Everything about one goal: used in the goal drawer and, per goal, in the piece drawer. */
+  function goalDetail(g, parent) {
+    if (g.result === 'couldnt_tell' && arr(g.reasons).length) {
+      parent.appendChild(h('div', 'fx2-sec', "Why Factory couldn't tell"));
+      arr(g.reasons).forEach(function (r) {
+        parent.appendChild(plain(fx(h('div', 'fx2-mean', r.charAt(0).toUpperCase() + r.slice(1) + '.'), 'goal-why')));
+      });
+    }
+    if (g.result === 'not_checked') {
+      parent.appendChild(h('div', 'fx2-sec', 'Your reason'));
+      var reason = str(obj(g.waiver).reason, '');
+      parent.appendChild(reason ? exempt(fx(h('div', 'fx2-mean fx2-owner', reason), 'goal-waiver'), 'owner-reason') :
+        plain(h('div', 'fx2-mean', 'No reason was written down.')));
+    }
+    var badges = arr(g.badges);
+    if (badges.length) {
+      parent.appendChild(h('div', 'fx2-sec', 'What stands behind it'));
+      badges.forEach(function (b) {
+        var row = fx(h('div', 'fx2-bwhy'), 'badge-row');
+        row.appendChild(badgeChip(b, false));
+        row.appendChild(plain(fx(h('div', 'fx2-bwhy-t', str(b.tip, '')), 'badge-tip')));
+        if (str(b.behind, '')) row.appendChild(plain(fx(h('div', 'fx2-bwhy-b', b.behind), 'badge-behind')));
+        parent.appendChild(row);
+      });
+    }
+    if (str(g.not_claimed, '')) {
+      parent.appendChild(h('div', 'fx2-sec', 'Not claimed'));
+      parent.appendChild(exempt(fx(h('div', 'fx2-mean', g.not_claimed), 'goal-not-claimed'), 'contract-claim'));
+    }
+    parent.appendChild(h('div', 'fx2-sec', 'The contract'));
+    parent.appendChild(plain(fx(h('div', 'fx2-mean', str(obj(g.approval).text, '')), 'goal-approval')));
+    arr(g.count_lines).forEach(function (line) { parent.appendChild(plain(h('div', 'fx2-mean', line))); });
+    arr(g.notes).forEach(function (n) { parent.appendChild(plain(fx(h('div', 'fx2-gc-note', n), 'goal-note'))); });
+    var runs = arr(g.runs);
+    parent.appendChild(h('div', 'fx2-sec', runs.length ? 'Every run, with its evidence' : 'Runs'));
+    if (!runs.length) parent.appendChild(plain(h('div', 'fx2-mean', 'Factory has not run this check.')));
+    runs.forEach(function (r) { parent.appendChild(runBlock(r)); });
+    if (num(g.earlier_runs)) {
+      parent.appendChild(plain(h('div', 'fx2-mean', 'Earlier runs not shown: ' + g.earlier_runs + '. They came before this result.')));
+    }
+    parent.appendChild(techLine('goal: ' + str(g.id, '') + ' · result on the record: ' + str(g.result_raw, '(none)') +
+      ' · badges on the record: ' + (arr(g.recorded_badges).join(', ') || '(none)') + ' · claim from: ' + str(g.claim_from, '(none)')));
+  }
+
+  function fillGoalDrawer(g) {
+    attr(el.drawer, 'data-goal', g.id);
+    add(el.dhead, label(h('div', 'fx2-kick', 'Goal')), exempt(h('h2', '', str(g.claim, 'The claim is not in the record.')), 'contract-claim'));
+    var wrap = h('div', 'fx2-dst');
+    wrap.appendChild(resultLine(g, 'fx2-gres fx2-gres-big'));
+    el.dhead.appendChild(wrap);
+    el.dhead.appendChild(plain(fx(h('div', 'fx2-mean', str(g.result_text, '')), 'goal-text')));
+    if (str(g.piece_name, '')) el.dhead.appendChild(label(h('div', 'fx2-mean', 'Piece: ' + g.piece_name)));
+    goalDetail(g, el.dbody);
+  }
+
+  function pieceGoals(p) {
+    var ids = arr(p.goals);
+    var list = ids.map(findGoal).filter(function (g) { return !!g; });
+    if (!list.length) return;
+    el.dbody.appendChild(h('div', 'fx2-sec fx2-sec-big', 'Goals this piece must meet'));
+    list.forEach(function (g) {
+      var box = fx(h('div', 'fx2-pgoal'), 'piece-goal');
+      attr(box, 'data-goal', g.id);
+      add(box, resultLine(g), claimNode(g, 'fx2-pgoal-claim'), plain(fx(h('div', 'fx2-mean', str(g.result_text, '')), 'goal-text')));
+      goalDetail(g, box);
+      el.dbody.appendChild(box);
+    });
+  }
+
+  function pieceGoalLine(p) {
+    var list = arr(p.goals).map(findGoal).filter(function (g) { return !!g; });
+    if (!list.length) return null;
+    var passed = list.filter(function (g) { return g.result === 'passed'; }).length;
+    var text = 'Goals: ' + passed + ' of ' + list.length + (list.length === 1 ? ' passed its contract' : ' passed their contracts');
+    return label(fx(h('div', 'fx2-pgl' + (passed === list.length ? ' fx2-pgl-ok' : ''), text), 'piece-goals'));
   }
 
   function planBlock(board) {
@@ -516,7 +806,7 @@
     attr(c, 'tabindex', '0');
     add(c, stateLine(p, 'fx2-st'),
         label(h('div', 'fx2-nm', str(p.name, 'A piece without a plain name'))),
-        plain(h('div', 'fx2-ds', str(p.purpose, ''))));
+        plain(h('div', 'fx2-ds', str(p.purpose, ''))), pieceGoalLine(p));
     var now = str(p.now, '');
     if (state === 'waiting') {
       if (now) c.appendChild(plain(h('div', 'fx2-after', now)));
@@ -616,6 +906,7 @@
       el.dbody.appendChild(h('div', 'fx2-sec', 'What happened, in order'));
       calls.forEach(function (c) { el.dbody.appendChild(callBlock(c)); });
     }
+    pieceGoals(p);
   }
 
   function fillActivityDrawer() {
@@ -638,15 +929,19 @@
 
   function renderDrawer() {
     if (!st.drawer) return;
-    var key = JSON.stringify([st.drawer, st.drawer.kind === 'piece' ? findPiece(st.drawer.id) :
-      arr(obj(st.board).recent).slice(0, 15)]);
+    var piece = st.drawer.kind === 'piece' ? findPiece(st.drawer.id) : null;
+    var key = JSON.stringify([st.drawer, st.drawer.kind === 'piece' ? [piece, arr(piece && piece.goals).map(findGoal)] :
+      (st.drawer.kind === 'goal' ? findGoal(st.drawer.id) : arr(obj(st.board).recent).slice(0, 15))]);
     if (key === st.drawerKey) return;
-    if (st.drawer.kind === 'piece' && !findPiece(st.drawer.id)) { closeDrawer(true); return; }
+    if (st.drawer.kind === 'piece' && !piece) { closeDrawer(true); return; }
+    if (st.drawer.kind === 'goal' && !findGoal(st.drawer.id)) { closeDrawer(true); return; }
     st.drawerKey = key;
     clear(el.dhead);
     clear(el.dbody);
+    el.drawer.removeAttribute('data-goal');
     if (st.drawer.kind === 'activity') fillActivityDrawer();
-    else fillPieceDrawer(findPiece(st.drawer.id));
+    else if (st.drawer.kind === 'goal') fillGoalDrawer(findGoal(st.drawer.id));
+    else fillPieceDrawer(piece);
   }
 
   function openDrawer(kind, id) {
@@ -669,6 +964,7 @@
     st.drawerKey = '';
     el.drawer.setAttribute('aria-hidden', 'true');
     el.drawer.removeAttribute('data-piece');
+    el.drawer.removeAttribute('data-goal');
     el.drawer.classList.remove('fx2-open');
     el.scrim.classList.remove('fx2-open');
     if (was && !quiet) focusOpener(was);
@@ -679,6 +975,9 @@
     if (was.kind === 'piece') {
       var cards = document.querySelectorAll('[data-fx="piece"]');
       for (var i = 0; i < cards.length; i++) if (cards[i].getAttribute('data-piece') === was.id) target = cards[i];
+    } else if (was.kind === 'goal') {
+      var goals = document.querySelectorAll('[data-fx="goal"]');
+      for (var j = 0; j < goals.length; j++) if (goals[j].getAttribute('data-goal') === was.id) target = goals[j];
     } else {
       target = document.querySelector('[data-fx="activity"]');
     }
@@ -702,6 +1001,8 @@
         if (active && active.getAttribute && active.getAttribute('data-fx') === 'piece' && el.data.contains(active)) {
           keep = active.getAttribute('data-piece');
         }
+        var keepGoal = (active && active.getAttribute && active.getAttribute('data-fx') === 'goal' && el.data.contains(active)) ?
+          active.getAttribute('data-goal') : null;
         var owner = obj(b.owner);
         var frag = document.createDocumentFragment();
         frag.appendChild(header());
@@ -709,13 +1010,21 @@
         if (owner.needs_you === true && arr(owner.items).length) needsPanels(owner).forEach(function (n) { frag.appendChild(n); });
         else if (b.owner) frag.appendChild(calmPanel(owner));
         if (b.owner) frag.appendChild(statusBlock(owner));
+        if (!hasGoals()) st.view = 'plan';
+        var proof = proofPanel(b);
+        if (proof) frag.appendChild(proof);
         frag.appendChild(el.warn);
-        frag.appendChild(planBlock(b));
+        if (hasGoals()) frag.appendChild(viewSwitch());
+        frag.appendChild(st.view === 'goals' ? goalsBlock(b) : planBlock(b));
         clear(el.data);
         el.data.appendChild(frag);
         if (keep !== null) {
           var cards = el.data.querySelectorAll('[data-fx="piece"]');
           for (var i = 0; i < cards.length; i++) if (cards[i].getAttribute('data-piece') === keep) cards[i].focus();
+        }
+        if (keepGoal !== null) {
+          var gcards = el.data.querySelectorAll('[data-fx="goal"]');
+          for (var k = 0; k < gcards.length; k++) if (gcards[k].getAttribute('data-goal') === keepGoal) gcards[k].focus();
         }
         renderDrawer();
       }
@@ -736,6 +1045,8 @@
   function footer() {
     if (!el.foot) return;
     el.foot.style.display = st.board && !st.empty ? '' : 'none';
+    el.footMsg.textContent = st.view === 'goals' ? 'Select any goal to see every run and its evidence.' :
+      'Select any piece to see what each try did and why.';
     if (!st.goodAt) { el.footAge.textContent = ''; return; }
     var s = Math.max(0, Math.round((Date.now() - st.goodAt) / 1000));
     el.footAge.textContent = 'Updated ' + s + ' s ago';
@@ -837,8 +1148,10 @@
 
   function buildFromUrl() {
     try {
-      var q = new URLSearchParams(location.search).get('build');
+      var params = new URLSearchParams(location.search);
+      var q = params.get('build');
       if (q && validBuild(q)) st.chosen = q;
+      if (params.get('view') === 'goals') st.view = 'goals';
     } catch (e) { /* no URL state: follow the most recent build */ }
   }
 

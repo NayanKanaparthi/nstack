@@ -9,6 +9,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PAGE_FIXTURE = HERE.parent / "page" / "make_page_fixtures.py"
+GOALS_SUPPORT = HERE.parents[2] / "tests_v2" / "v3_board_support.py"
 
 
 def load_page_fixtures():
@@ -67,6 +68,49 @@ def make(home):
     })
 
 
+def load_goal_support():
+    spec = importlib.util.spec_from_file_location("dashboard_goal_support", str(GOALS_SUPPORT))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _call(span, start, end, actor, piece, model, plain, verdict=None):
+    begin = {"v": 1, "span_id": span, "ts": start, "start": start, "kind": "agent_call", "actor": actor,
+             "call": "%s.%s.1" % (piece, actor), "node": piece, "model": model, "status": "running", "iteration": 1}
+    close = {"v": 1, "span_id": span, "ts": end, "end": end, "status": "done", "plain": plain,
+             "plain_source": "agent"}
+    if verdict:
+        close["verdict"] = verdict
+    return [begin, close]
+
+
+def goal_lines():
+    """A finished build of three pieces (item list, summary and payment, counting again)."""
+    lines = [{"v": 1, "span_id": "f1", "ts": "2026-01-10T14:00:00Z", "start": "2026-01-10T14:00:00Z",
+              "kind": "feature", "actor": "orchestrator", "status": "running"}]
+    for piece, (start, mid, end), name in (("P1", ("14:00", "14:10", "14:15"), "the item list"),
+                                          ("P2", ("14:15", "14:30", "14:40"), "the summary and payment"),
+                                          ("P3", ("14:15", "14:25", "14:35"), "the counting")):
+        day = "2026-01-10T%s:00Z"
+        lines += _call(piece.lower() + "m1", day % start, day % mid, "maker", piece, "sonnet-5-5",
+                       "Built %s. A checker reads it next." % name)
+        lines += _call(piece.lower() + "c1", day % mid, day % end, "checker", piece, "fable-5-2",
+                       "The checker approved %s. This piece is finished." % name, verdict="approved")
+    lines.append({"v": 1, "span_id": "f1", "ts": "2026-01-10T15:00:00Z", "end": "2026-01-10T15:00:00Z",
+                  "status": "done", "plain": "The build was marked finished."})
+    return lines
+
+
+def make_goals(home):
+    """A separate home with one build whose goals were checked by Factory for real (real runs)."""
+    support = load_goal_support()
+    work = home.parent / (home.name + "-work")
+    work.mkdir(exist_ok=True)
+    support.make_goal_build(work, home=home, project="toy", build_id="pg-goals", lines=goal_lines(),
+                            title="Item list with checked goals")
+
+
 def main(argv):
     if len(argv) != 2:
         print("usage: make_dashboard_fixtures.py HOME", file=sys.stderr)
@@ -79,6 +123,9 @@ def main(argv):
     make(home)
     empty = home.parent / (home.name + "-empty")
     empty.mkdir(exist_ok=True)
+    goals = home.parent / (home.name + "-goals")
+    goals.mkdir(exist_ok=True)
+    make_goals(goals)
     print(str(home))
     print(str(empty))
     return 0

@@ -2,10 +2,11 @@
 
 Started by `factory dashboard` (scripts/factory.py loads this file by path and calls run()).
 Python 3.9, standard library only. Importing this module does nothing: no bind, no thread, no
-print, no file access. The server answers GET and HEAD, serves five fixed files and one JSON
-endpoint, and never writes anything anywhere.
+print, no file access. The server answers GET and HEAD, serves five fixed files, one JSON
+endpoint and the saved evidence of a build's sealed runs (as plain text, only files a sealed run names,
+only from inside that build's evidence folder), and never writes anything anywhere.
 
-Public names: api(query), bind(start_port, tries=20), Handler, run(...), ROUTES, NoFreePort.
+Public names: api(query), evidence(query), bind(start_port, tries=20), Handler, run(...), ROUTES, NoFreePort.
 """
 import errno
 import http.server
@@ -66,7 +67,10 @@ ROUTES = {
     "/mark.svg": ("file", "mark.svg", SVG),
     "/favicon.ico": ("empty", None, None),
     "/api/factory": ("api", None, JSON_TYPE),
+    "/api/evidence": ("evidence", None, TEXT),
 }
+# Evidence is shown as plain text in a page that may run nothing at all.
+EVIDENCE_HEADERS = (("Content-Security-Policy", "sandbox"), ("Content-Disposition", "inline"))
 
 _lock = threading.Lock()
 _cache = {}  # key -> (signature, stamp, result)
@@ -233,6 +237,39 @@ def api(query=""):
         return _error(MSG_INTERNAL)
 
 
+def evidence(query=""):
+    """Answer GET /api/evidence?build=project/id&file=evidence/<run id>/<name>.
+
+    Returns (status, content type, body bytes, extra headers). Only a file named by a sealed run on
+    the build's sealed record is served, from inside that build's evidence folder, and only while it
+    still has the fingerprint recorded when the run was sealed (see factorylib.evidence_bytes).
+    It never raises."""
+    not_found = (404, TEXT, b"Not found.", ())
+    try:
+        if len(query or "") > MAX_QUERY:
+            return not_found
+        params = parse_qs(query or "", keep_blank_values=True)
+        wanted = (params.get("build") or [None])[0]
+        rel = (params.get("file") or [None])[0]
+        if not wanted or not rel or not BUILD_RE.fullmatch(wanted) or any(p in (".", "..") for p in wanted.split("/")):
+            return not_found
+        lib = _kit()
+        if lib is None:
+            return not_found
+        with _EnvScope():
+            project, build = wanted.split("/", 1)
+            build_dir = lib.runs_root(lib.home()) / project / build
+            if not (build_dir / "trace.jsonl").is_file():
+                return not_found
+            status, body = lib.evidence_bytes(build_dir, rel)
+        if status != 200:
+            text = body if isinstance(body, str) else "Not found."
+            return status, TEXT, text.encode("utf-8"), EVIDENCE_HEADERS
+        return 200, TEXT, body, EVIDENCE_HEADERS
+    except Exception:
+        return not_found
+
+
 def _json_bytes(payload):
     """JSON text with no angle bracket and no ampersand: they leave as escape codes."""
     try:
@@ -302,34 +339,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return host.strip().lower() in ("%s:%d" % (LOOPBACK, port), "localhost:%d" % port)
 
     def _resolve(self):
-        """(status, content type, body) for a GET or HEAD. Never raises."""
+        """(status, content type, body, extra headers) for a GET or HEAD. Never raises."""
         if not self._host_ok():
-            return 403, TEXT, b"Forbidden."
+            return 403, TEXT, b"Forbidden.", ()
         path, _sep, query = self.path.partition("?")
         route = ROUTES.get(path)
         if route is None:
-            return 404, TEXT, b"Not found."
+            return 404, TEXT, b"Not found.", ()
         kind, filename, content_type = route
         if kind == "empty":
-            return 204, None, b""
+            return 204, None, b"", ()
+        if kind == "evidence":
+            return evidence(query)
         if kind == "api":
             try:
                 status, payload = api(query)
-                return status, content_type, _json_bytes(payload)
+                return status, content_type, _json_bytes(payload), ()
             except Exception:
                 body = _json_bytes({"ok": False, "error": MSG_INTERNAL})
-                return 200, content_type, body
+                return 200, content_type, body, ()
         try:
-            return 200, content_type, (HERE / filename).read_bytes()
+            return 200, content_type, (HERE / filename).read_bytes(), ()
         except Exception:
-            return 404, TEXT, b"Not found."
+            return 404, TEXT, b"Not found.", ()
 
     def _answer(self, head):
         try:
-            status, content_type, body = self._resolve()
+            status, content_type, body, extra = self._resolve()
         except Exception:
-            status, content_type, body = 404, TEXT, b"Not found."
-        self._send(status, content_type, body, head)
+            status, content_type, body, extra = 404, TEXT, b"Not found.", ()
+        self._send(status, content_type, body, head, extra)
 
     def do_GET(self):
         self._answer(False)
