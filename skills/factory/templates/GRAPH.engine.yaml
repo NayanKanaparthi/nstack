@@ -11,6 +11,9 @@
 # belongs to exactly one piece, and has one contract in CONTRACTS.json next to this
 # file (start from templates/CONTRACTS.json). factory new --from-graph refuses a plan
 # folder without CONTRACTS.json.
+# check_cmd runs the piece's tests. Best: it writes a JUnit XML report to $FACTORY_RESULTS
+# (any language; see REFERENCE.md, "Test results in any language") and every test name holds
+# its goal id. Without a report, Python unittest result lines ("... ok") are read instead.
 # tests_by, maker and checker are role names from the roles block of factory.json.
 # Numbers below (rounds, minutes) are example picks. Change them for your project.
 

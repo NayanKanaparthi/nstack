@@ -73,7 +73,7 @@ You need a git project, one main agent tool signed in, and ideally a second comp
    - Under `runners`, each runner needs a `text_only_cmd` and `"text_only_verified": true` only if you have confirmed that command cannot edit files or run commands. A free or data-keeping model is refused on a runner without it.
    - Optional, for research: a `researcher` role (a paid runner you trust; the example uses Claude, and its Codex runner also carries a `research_cmd` with live search if you point the role there), a `research_cmd` on that runner that allows only web search and web reading, `"research_verified": true` once you have confirmed that, and a `research` block: `in_build` (true runs research when a goal fails twice; false turns it off), `stack` (your declared tech stack in plain words, sent with every question) and `timeout_s`. Copy the shape from `factory.example.json`.
    - Check it: `factory.py roles check` and `factory preflight`. Two different files are read here. The engine takes roles and models from `factory.json`. Preflight checks the runners in the machine file (`machine.example.json` shows the shape), so it may warn that it ignores the `models` list. That warning is expected and does not mean the engine ignores it.
-2. **The plan.** Put `GOALS.md` and `GRAPH.yaml` in your plan folder (start from `templates/GRAPH.engine.yaml` and `templates/GOALS.engine.md`; the older `GRAPH.yaml` and `GOALS.md` templates are for the hand-run process and lack the engine fields). In `GOALS.md`, each criterion is a row of an `Id | In plain words | Proof` table. The id must look like `G<number>.<number>`, for example `G1.1`; other shapes such as `AC1` or `GQ.1` are rejected. In `GRAPH.yaml`, each piece lists `depends_on`, `owns_files`, `test_files`, `criteria` (ids from `GOALS.md`), `check_cmd` (the command whose result lines show which criteria pass), `max_rounds`, `max_minutes`, `no_progress_rounds`, and the roles `tests_by`, `maker` and `checker`. Every criterion belongs to exactly one piece, and two pieces that can run at the same time may not own the same file. A list can be written on one line like `[a.py, b.py]` or one item per line, each starting with a dash, and `owns_files` must name at least one file. In the Proof column, name the file and the function the test should use, so the test writer and the builder agree on where the code lives. Check it: `factory.py graph check` (add a plan folder or a `GRAPH.yaml` path to check a plan somewhere else). It runs the same checks as `factory new --from-graph`.
+2. **The plan.** Put `GOALS.md` and `GRAPH.yaml` in your plan folder (start from `templates/GRAPH.engine.yaml` and `templates/GOALS.engine.md`; the older `GRAPH.yaml` and `GOALS.md` templates are for the hand-run process and lack the engine fields). In `GOALS.md`, each criterion is a row of an `Id | In plain words | Proof` table. The id must look like `G<number>.<number>`, for example `G1.1`; other shapes such as `AC1` or `GQ.1` are rejected. In `GRAPH.yaml`, each piece lists `depends_on`, `owns_files`, `test_files`, `criteria` (ids from `GOALS.md`), `check_cmd` (the command that runs the piece's tests: it writes a JUnit XML report to `$FACTORY_RESULTS`, in any language, or prints Python unittest result lines; see "Test results in any language"), `max_rounds`, `max_minutes`, `no_progress_rounds`, and the roles `tests_by`, `maker` and `checker`. Every criterion belongs to exactly one piece, and two pieces that can run at the same time may not own the same file. A list can be written on one line like `[a.py, b.py]` or one item per line, each starting with a dash, and `owns_files` must name at least one file. In the Proof column, name the file and the function the test should use, so the test writer and the builder agree on where the code lives. Check it: `factory.py graph check` (add a plan folder or a `GRAPH.yaml` path to check a plan somewhere else). It runs the same checks as `factory new --from-graph`.
    Next to them goes `CONTRACTS.json`: one acceptance contract per goal (start from `templates/CONTRACTS.json`), saying what is claimed, which real thing is checked, the command Factory runs, what must be seen, how it is judged, and what must happen when Factory breaks the code or a service on purpose. Check it with `factory contracts check`, have it attacked with `factory contracts review` (see "Contracts" below).
 3. **Start the build.** `factory new <build-id> --title "..." --from-graph <plan folder>/GRAPH.yaml`. It refuses a plan folder without `CONTRACTS.json`. [enforced by code] Then approve the contracts yourself: `factory contracts approve --by owner --note "what you read" --call-limit N` (the call limit is needed when a contract uses an outside service). Only after `factory new` can you run `factory.py next --json` to see which pieces are ready, running or waiting (before it, there is no build selected and the command exits 3).
 4. **Run it.** `factory.py drive` runs in the foreground and prints one plain line when it ends. It ends with exit 0 when every piece is done, 3 when everything left is waiting for you, and 4 when you ran `factory.py stop --driver`. `factory.py start` runs the same driver in the background. Watch with `factory status`, `factory.py loop` or `factory dashboard`.
@@ -314,6 +314,56 @@ On the engine path the model picker chooses. With `factory.py run --role <role>`
 Commands: `init`, `new`, `phase`, `log`, `run`, `step`, `wait`, `gate`, `check`, `status`, `dashboard`, `finish`, `preflight`, `trace-report`, `report-card`. Run any of them with `--help`.
 
 Numbers in this kit (3 plan review rounds, 5 questions per gate, a 480 second wait, summary lengths) are the author's choices, not rules of nature. Most are settings you can change in `factory.json`.
+
+## Test results in any language
+
+Each piece's own check (`check_cmd` in `GRAPH.yaml`) runs in the piece's copy with `FACTORY_RESULTS` set to a fresh file path outside the copy. When the check writes a JUnit XML report there, Factory reads it strictly (the same reader as the contract runner) and decides each goal from it [enforced by code]:
+
+- A test belongs to a goal when the goal id, for example `G1.2` (or `G1_2`), is in the test's name or its class name. Put the id in every test's own name.
+- A goal passes only when at least one test names it and every test that names it passed.
+- A failed test or a test that stopped with an error fails its goal. A skipped test, or no test at all for a goal, leaves the goal not passed.
+- A report that cannot be read (empty, not XML, too big, a link) passes nothing and says why. A report whose tests name no goal stops the piece, as with result lines that name no goal; a test file that cannot load yet (before the build, the code it tests does not exist) does not count as such a test.
+- When the check writes no report, the older way still works: Python unittest result lines such as `test_G1_1_adds ... ok`. Existing plans keep working unchanged.
+
+The reports are kept in the build folder under `results/<piece>/`. How to write the report, per tool (put the goal id in each test name):
+
+| Tool | `check_cmd` |
+|---|---|
+| pytest | `python3 -m pytest -q tests/test_export.py --junitxml "$FACTORY_RESULTS"` |
+| Python unittest | unittest has no JUnit writer of its own. Use a small runner script that records each test's outcome and writes the report when `FACTORY_RESULTS` is set (the tests in `tests_v2/test_s2_anylang.py` hold a 40 line example), or keep `python3 -m unittest -v`, whose result lines still work. |
+| node:test (Node 20 or newer) | `node --test --test-reporter=junit --test-reporter-destination="$FACTORY_RESULTS" --test-reporter=spec --test-reporter-destination=stdout "test/*.test.js"` |
+| Jest | `JEST_JUNIT_OUTPUT_FILE="$FACTORY_RESULTS" npx jest --ci --reporters=default --reporters=jest-junit` (the `jest-junit` package must be in your dev dependencies, installed by `install_cmd`) |
+| Vitest | `npx vitest run --reporter=default --reporter=junit --outputFile.junit="$FACTORY_RESULTS"` |
+| Playwright | `PLAYWRIGHT_JUNIT_OUTPUT_FILE="$FACTORY_RESULTS" npx playwright test --reporter=list,junit` |
+| Go | `go test -v ./... 2>&1 \| go-junit-report -set-exit-code > "$FACTORY_RESULTS"` (`go-junit-report` must be installed; Go test names cannot hold a dot, so write `Test_G1_2_Export` or a subtest `t.Run("G1.2 export", ...)`, both of which match `G1.2`; `TestG1_2` does not, because the id must not follow a letter or digit) |
+
+In plain words: the check runs your tests the way you always do, and also saves a short standard results file that most test tools can write. Factory reads that file instead of guessing from the screen output, so it works for any language. Tested with Python unittest and node:test; the other rows follow each tool's own documentation and were not run here.
+
+## Installed packages in every copy
+
+Each piece works in its own copy of the project, and a new copy has no installed packages (no `node_modules`, no virtual environment). Set `install_cmd` in `factory.json`, the same setting the contract runner uses, and Factory runs it [enforced by code]:
+
+- in each new piece copy, before the test writer and the tests-first check, with a time limit (default 900 seconds);
+- again in that copy when its package files change (for example after it takes another piece's new dependency);
+- in the trial copy where approved work is combined, before the fast tests.
+
+```json
+"install_cmd": {"cmd": "npm ci --no-audit --no-fund", "timeout_s": 600}
+```
+
+A plain string works too: `"install_cmd": "npm ci"`. A failed install, or one past its time limit, stops the piece before any helper runs, with the reason on the record (the command, its exit code and its last line) and one plain question to you. A failed install in the trial copy fails the fast tests, so nothing joins your project. Each install is one `command` line on the record, with its time.
+
+What the install adds is never taken as the piece's work: folders and files it creates or changes that git does not ignore (for example `node_modules/` or `.venv/`) are left out of the piece's changed files and never merged. Still, add them to `.gitignore`. Prefer commands that do not rewrite your lock file (`npm ci` rather than `npm install`).
+
+Speed, optional: an install per copy costs time. Use your package manager's shared download cache, for example `npm ci --prefer-offline --cache "$HOME/.npm"` or `pip install --cache-dir "$HOME/.cache/pip" -r requirements.txt`, so each copy installs from local files. Contract runs give each run a fresh `HOME`, so name the cache folder in full there. For Python, a virtual environment inside the copy works: `"install_cmd": "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt"`, with `check_cmd` running `.venv/bin/python`.
+
+## Up-to-date copies
+
+A piece never works on old code [enforced by code]:
+
+- A new copy starts from your project's latest integrated commit at the moment the piece starts (after its dependencies merged), including your own commits made since the build started.
+- Before the tests-first check and before every round, Factory brings the copy up to that commit when it has moved (another piece merged, or you committed a fix). It fast-forwards the copy, or merges when the copy has saved commits of its own. The piece's own unsaved changes stay.
+- When another piece finished work on a file this piece also changed, the copy cannot take that work without overwriting something. The piece stops before its next round, the record names the files, and you get one plain question: combine the changes by hand in its copy (in the build folder under `work/<piece>`), then give it more tries, or stop it.
 
 ## Contracts: a goal counts only when Factory checked it
 
