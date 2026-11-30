@@ -1,0 +1,864 @@
+#!/usr/bin/env python3
+"""The clean runner (Factory v3, SPEC sections 2 and 4): Factory runs a goal's check itself.
+
+For one run it makes a fresh git worktree of the exact candidate commit, gives it a fresh HOME, TMPDIR,
+data folder and port, installs, builds, sets up, starts the app in the background and waits until it is
+ready, runs the contract's check with a time limit, runs the independent confirmation, stops only the
+processes it started (by their own process group), then writes a sealed evidence manifest into the build
+folder (outside the copy) and one `contract_run` line on the record.
+
+Functions Phase B calls:
+    run_contract(contract, candidate_commit, mode, env_extra, mutation=None, *, repo, build_dir, ...)
+    read_junit(path), classify(exit_code, report, timed_out=False, infra=None)
+    seal_manifest(build_dir, manifest), verify_manifest(build_dir, manifest_path)
+    check_run_as(user)
+
+Known limits, said plainly in every result: the run is on this computer and not sealed off against
+harmful code; a process that leaves its process group (setsid, a daemon) is not stopped; without
+run_as the project runs as the same user as Factory.
+Python 3.9, standard library only.
+"""
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import factorylib as lib  # noqa: E402
+
+OUTCOMES = ("pass", "fail", "couldnt_tell")
+OUTCOME_PLAIN = {"pass": "Passed its contract", "fail": "Failed", "couldnt_tell": "Couldn't tell"}
+MODES = ("normal", "code_break", "wrong_reply", "unavailable", "unrelated")
+ISOLATION_NOTE = "Local run on this computer. Not sealed off against harmful code."
+JUNIT_MAX_BYTES = 10 * 1024 * 1024
+LOG_KEEP_BYTES = 2 * 1024 * 1024
+DEFAULT_TIMEOUTS = {"install": 900, "build": 600, "setup": 300, "ready": 60, "check": 600, "confirm": 120}
+STOP_GRACE_S = 2.0
+NEVER_PORTS = (4242, 7878)
+ENV_KEEP = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "USER", "LOGNAME", "SHELL", "TZ")
+LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb",
+             "package.json", "requirements.txt", "Pipfile.lock", "poetry.lock", "uv.lock", "pyproject.toml",
+             "go.mod", "go.sum", "Cargo.lock", "Gemfile.lock", "composer.lock")
+RUN_AS_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
+SUDO = "/usr/bin/sudo"
+
+
+class RunProblem(Exception):
+    """Something kept the run from reaching a verdict: the result is couldn't tell, with this reason."""
+
+
+# ---------------------------------------------------------------------------
+# reading JUnit XML (SPEC 2)
+# ---------------------------------------------------------------------------
+
+_NODE_FAILTYPE_RE = re.compile(r"failureType:\s*'(\w+)'")
+_CAUSE_RE = re.compile(r"cause:\s*([A-Za-z_$][\w$.]*)")
+_CLASS_PREFIX_RE = re.compile(r"^\s*([A-Za-z_][\w.]*?(?:Error|Exception|Failure|Interrupt|Exit))\b")
+_TAIL_RE = re.compile(r":\d+:\s*([A-Za-z_][\w.]*)\s*$")
+_TYPE_WORDS = ("testcodefailure", "failure", "failed", "error", "fail", "")
+_GENERIC = ("Error", "Exception", "Failure")
+
+
+def _tag(elem):
+    return elem.tag.rsplit("}", 1)[-1] if isinstance(elem.tag, str) else ""
+
+
+def _exception_class(elem):
+    kind = (elem.get("type") or "").strip()
+    if (kind and re.match(r"^[A-Za-z_][\w.]*$", kind) and kind.lower() not in _TYPE_WORDS
+            and not kind.startswith("pytest.")):
+        return kind
+    body = elem.text or ""
+    match = _CAUSE_RE.search(body)
+    if match:
+        return match.group(1)
+    match = _CLASS_PREFIX_RE.match(elem.get("message") or "")
+    if match:
+        return match.group(1)
+    lines = [line for line in body.splitlines() if line.strip()]
+    match = _TAIL_RE.search(lines[-1]) if lines else None
+    return match.group(1) if match else None
+
+
+def _failure_outcome(elem):
+    """A <failure> is a failed assertion, unless it names a non-assertion exception (then an error)."""
+    found = _NODE_FAILTYPE_RE.search(elem.text or "")
+    if found and found.group(1) == "subtestsFailed":
+        return "aggregate"  # node's parent test: its subtests are counted on their own
+    if found and found.group(1) != "testCodeFailure":
+        return "error"  # hook failures, time-outs, cancelled or uncaught errors
+    name = _exception_class(elem)
+    if not name:
+        return "failed"
+    short = name.rsplit(".", 1)[-1]
+    if "assert" in short.lower() or short in _GENERIC or short in ("ComparisonFailure", "ExpectationFailed"):
+        return "failed"
+    if re.search(r"(Error|Exception|Interrupt|Exit)$", short):
+        return "error"
+    return "failed"
+
+
+def _int_attr(elem, name):
+    try:
+        return int(float(elem.get(name)))
+    except (TypeError, ValueError):
+        return None
+
+
+def read_junit(path):
+    """Read one JUnit XML report strictly. Counts come from the listed test cases, never from totals.
+
+    Returns {"readable", "problem", "tests", "failures", "errors", "skipped", "passed", "cases", "sha256"}.
+    Unreadable: missing, a link, not a plain file, empty, over JUNIT_MAX_BYTES, declares a DOCTYPE or
+    entities, not XML, trailing content, a root other than testsuites or testsuite, or totals that claim
+    more tests or more failures than the cases show."""
+    out = {"readable": False, "problem": None, "tests": 0, "failures": 0, "errors": 0, "skipped": 0,
+           "passed": 0, "cases": [], "sha256": None}
+
+    def refuse(text):
+        out["problem"] = text
+        return out
+
+    path = Path(path)
+    try:
+        info = os.lstat(str(path))
+    except OSError:
+        return refuse("the check wrote no report where Factory asked (FACTORY_RESULTS)")
+    if stat.S_ISLNK(info.st_mode):
+        return refuse("the report is a link to another file, not a report the check wrote")
+    if not stat.S_ISREG(info.st_mode):
+        return refuse("the report is not a plain file")
+    if info.st_size > JUNIT_MAX_BYTES:
+        return refuse("the report is larger than %d MB" % (JUNIT_MAX_BYTES // (1024 * 1024)))
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as stream:
+            data = stream.read(JUNIT_MAX_BYTES + 1)
+    except OSError:
+        return refuse("the report could not be read")
+    out["sha256"] = hashlib.sha256(data).hexdigest()
+    if len(data) > JUNIT_MAX_BYTES:
+        return refuse("the report is larger than %d MB" % (JUNIT_MAX_BYTES // (1024 * 1024)))
+    if not data.strip():
+        return refuse("the report is empty")
+    upper = data.upper()
+    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+        return refuse("the report declares its own document type or entities, which a test report never needs")
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as exc:
+        return refuse("the report is not valid XML (%s)" % exc)
+    if _tag(root) not in ("testsuites", "testsuite"):
+        return refuse("the report's top element is <%s>, not <testsuites> or <testsuite>" % _tag(root))
+    for case in root.iter():
+        if _tag(case) != "testcase":
+            continue
+        outcome, detail = "passed", None
+        for child in case:
+            tag = _tag(child)
+            if tag == "failure":
+                outcome, detail = _failure_outcome(child), child
+                if outcome in ("failed", "error"):
+                    break
+            elif tag == "error":
+                outcome, detail = "error", child
+                break
+            elif tag == "skipped" and outcome == "passed":
+                outcome, detail = "skipped", child
+        if outcome == "aggregate":
+            continue
+        out["cases"].append({"name": case.get("name") or "", "classname": case.get("classname") or "",
+                             "outcome": outcome,
+                             "message": ((detail.get("message") if detail is not None else None) or "")[:300]})
+    counted = {"failed": 0, "error": 0, "skipped": 0, "passed": 0}
+    for case in out["cases"]:
+        counted[case["outcome"]] += 1
+    out.update(tests=len(out["cases"]), failures=counted["failed"], errors=counted["error"],
+               skipped=counted["skipped"], passed=counted["passed"])
+    suites = [root] if _tag(root) == "testsuite" else []
+    suites += [s for s in root.iter() if _tag(s) == "testsuite" and s is not root]
+    for suite in suites:
+        cases = [c for c in suite.iter() if _tag(c) == "testcase"]
+        bad = [c for c in cases if any(_tag(x) in ("failure", "error") for x in c)]
+        claimed_tests = _int_attr(suite, "tests")
+        claimed_bad = sum(_int_attr(suite, name) or 0 for name in ("failures", "errors"))
+        if claimed_tests is not None and claimed_tests > len(cases) and cases:
+            return refuse("the report claims %d tests in a suite but lists %d" % (claimed_tests, len(cases)))
+        if claimed_bad > len(bad):
+            return refuse("the report claims %d failed tests in a suite but lists %d" % (claimed_bad, len(bad)))
+    out["readable"] = True
+    return out
+
+
+def _names(report, outcome, limit=3):
+    names = [c["name"] for c in report["cases"] if c["outcome"] == outcome][:limit]
+    return ", ".join(names)
+
+
+def _n(count, one, many):
+    return "%d %s" % (count, one if count == 1 else many)
+
+
+def classify(exit_code, report, timed_out=False, infra=None):
+    """(outcome, plain reason) for one check run, per SPEC section 2.
+
+    pass: a readable report, at least one test, no failures, errors or skips, and exit 0.
+    fail: at least one failed assertion, and a non-zero exit.
+    couldnt_tell: everything else (infrastructure trouble, time limit, missing or unreadable report,
+    zero tests, errors only, skips, or an exit code that disagrees with the report)."""
+    if infra:
+        return "couldnt_tell", "Couldn't tell: %s." % str(infra).rstrip(".")
+    if timed_out:
+        return "couldnt_tell", "Couldn't tell: the check ran past its time limit and was stopped."
+    if not report or not report.get("readable"):
+        return "couldnt_tell", "Couldn't tell: the check's report could not be used (%s)." % (
+            (report or {}).get("problem") or "no report")
+    if report["tests"] == 0:
+        return "couldnt_tell", "Couldn't tell: the report lists no tests, so nothing was checked."
+    if report["failures"]:
+        if exit_code == 0:
+            return "couldnt_tell", ("Couldn't tell: the report shows %s but the check command said it "
+                                    "succeeded (exit 0)." % _n(report["failures"], "failed test", "failed tests"))
+        return "fail", "%s of %d failed: %s." % (_n(report["failures"], "test", "tests"), report["tests"],
+                                                 _names(report, "failed"))
+    if report["errors"]:
+        return "couldnt_tell", ("Couldn't tell: %s stopped with an error (an exception, not a failed "
+                                "assertion), so the check never reached its judgement: %s." % (
+                                    _n(report["errors"], "test", "tests"), _names(report, "error")))
+    if report["skipped"]:
+        return "couldnt_tell", ("Couldn't tell: %s skipped, and a skipped test proves nothing: %s." % (
+            _n(report["skipped"], "test was", "tests were"), _names(report, "skipped")))
+    if exit_code != 0:
+        return "couldnt_tell", ("Couldn't tell: every test in the report passed, but the check command "
+                                "ended with exit %s." % exit_code)
+    if report["tests"] == 1:
+        return "pass", "The one test passed."
+    return "pass", "All %d tests passed." % report["tests"]
+
+
+# ---------------------------------------------------------------------------
+# the sealed manifest
+# ---------------------------------------------------------------------------
+
+def _sha_file(path):
+    digest = hashlib.sha256()
+    with open(str(path), "rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _manifest_body(manifest):
+    body = {k: v for k, v in manifest.items() if k != "hmac"}
+    return json.dumps(body, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+
+
+def seal_manifest(build_dir, manifest):
+    """HMAC-SHA256 of the manifest (without its own hmac field) with the build's record key."""
+    key = lib._record_key(build_dir)
+    if not key:
+        raise RunProblem("the build's record key could not be read, so the evidence cannot be sealed")
+    return hmac.new(key, _manifest_body(manifest), hashlib.sha256).hexdigest()
+
+
+def _manifest_files(manifest):
+    files = []
+    for step in manifest.get("steps") or []:
+        for stream in ("stdout", "stderr"):
+            if step.get(stream + "_file"):
+                files.append((step[stream + "_file"], step.get(stream + "_sha256"), "%s %s" % (step.get("name"), stream)))
+    junit = manifest.get("junit") or {}
+    if junit.get("file"):
+        files.append((junit["file"], junit.get("sha256"), "junit report"))
+    return files
+
+
+def verify_manifest(build_dir, manifest_path):
+    """(ok, problems): the seal holds, every stored evidence file is unchanged, and the record agrees."""
+    build_dir = Path(build_dir)
+    path = Path(manifest_path)
+    if not path.is_absolute():
+        path = build_dir / path
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, ["the manifest %s could not be read" % manifest_path]
+    problems = []
+    try:
+        expected = seal_manifest(build_dir, manifest)
+    except RunProblem as exc:
+        return False, [str(exc)]
+    if not isinstance(manifest.get("hmac"), str) or not hmac.compare_digest(manifest["hmac"], expected):
+        problems.append("the manifest was changed after it was sealed")
+    for relative, digest, what in _manifest_files(manifest):
+        target = build_dir / relative
+        try:
+            actual = _sha_file(target)
+        except OSError:
+            problems.append("%s (%s) is missing" % (relative, what))
+            continue
+        if actual != digest:
+            problems.append("%s (%s) was changed after the run" % (relative, what))
+    for line in lib._trusted_lines(build_dir):
+        if line.get("kind") == "contract_run" and line.get("run_id") == manifest.get("run_id"):
+            if line.get("manifest_hmac") != manifest.get("hmac"):
+                problems.append("the record names a different seal for run %s" % manifest.get("run_id"))
+    return not problems, problems
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+def _git(repo, *args, timeout=120):
+    return subprocess.run(["git", "-C", str(repo)] + list(args), capture_output=True, text=True, timeout=timeout)
+
+
+def free_port():
+    """A free port on 127.0.0.1 (never 4242 or 7878)."""
+    for _ in range(100):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        finally:
+            sock.close()
+        if port not in NEVER_PORTS:
+            return port
+    raise RunProblem("no free port was found on this computer")
+
+
+def check_run_as(user):
+    """(ok, plain message): can Factory run commands as `user` with `sudo -n -u` (no password)?"""
+    if not isinstance(user, str) or not RUN_AS_RE.match(user):
+        return False, ("the run_as setting %s is not a user name (letters, digits, dot, dash and "
+                       "underscore, starting with a letter)" % json.dumps(user))
+    try:
+        done = subprocess.run([SUDO, "-n", "-u", user, "--", "/usr/bin/true"], capture_output=True, text=True,
+                              timeout=20, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, ("Factory could not run the project as the user %s: sudo could not be started (%s). "
+                       "Set it up, or remove run_as from the settings." % (user, exc))
+    if done.returncode != 0:
+        said = (done.stderr or done.stdout or "").strip().splitlines()
+        return False, ("Factory could not run the project as the user %s: running commands as that user "
+                       "without a password is not set up (sudo -n -u %s said: %s). Set it up, or remove "
+                       "run_as from the settings." % (user, user, said[0] if said else "exit %d" % done.returncode))
+    return True, "Factory can run the project as the user %s." % user
+
+
+def _cmd_and_timeout(value, default):
+    if isinstance(value, dict):
+        timeout = value.get("timeout_s")
+        return value.get("cmd"), timeout if isinstance(timeout, (int, float)) and timeout > 0 else default
+    return value, default
+
+
+def _substitute(text, values):
+    if not isinstance(text, str):
+        return text
+    for name, value in values.items():
+        text = text.replace("${%s}" % name, value).replace("$%s" % name, value)
+    return text
+
+
+def _alive_group(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+# ---------------------------------------------------------------------------
+# one run
+# ---------------------------------------------------------------------------
+
+class _Run(object):
+    def __init__(self, contract, mode, env_extra, repo, build_dir, settings, work_root, run_id):
+        self.contract = contract
+        self.goal = contract.get("goal") if isinstance(contract, dict) else None
+        self.mode = mode
+        self.env_extra = dict(env_extra or {})
+        self.repo = Path(repo)
+        self.build_dir = Path(build_dir)
+        self.settings = settings if isinstance(settings, dict) else {}
+        self.work_root = work_root
+        self.run_id = run_id or "run-%s-%s" % (time.strftime("%Y%m%dT%H%M%S", time.gmtime()), secrets.token_hex(4))
+        self.fresh = secrets.token_hex(12)
+        self.run_as = self.settings.get("run_as") or None
+        self.root = None
+        self.copy = None
+        self.steps = []
+        self.processes = []
+        self.started = time.time()
+        self.started_ts = lib.now()
+        self.evidence = self.build_dir / "evidence" / self.run_id
+        self.evidence_rel = "evidence/%s" % self.run_id
+        self.commit = None
+        self.tree = None
+        self.tested_tree = None
+        self.mutation = None
+        self.lockfiles = {}
+        self.port = None
+        self.ready = None
+        self.check_exit = None
+        self.timed_out = False
+        self.report = None
+        self.junit = {}
+        self.confirm = None
+        self.outcome = None
+        self.reason = None
+        self.background = []
+
+    # -- folders and environment -------------------------------------------
+
+    def make_folders(self):
+        self.root = Path(tempfile.mkdtemp(prefix="factory-run-", dir=str(self.work_root) if self.work_root else None))
+        for name in ("home", "tmp", "data", "logs"):
+            (self.root / name).mkdir()
+        results = self.root / ("results-" + secrets.token_hex(6))
+        results.mkdir()
+        self.results = results / "junit.xml"
+        self.copy = self.root / "copy"
+
+    def open_up_for_run_as(self):
+        os.chmod(str(self.root), 0o711)
+        for name in ("home", "tmp", "data", self.results.parent.name):
+            os.chmod(str(self.root / name), 0o777)
+        for folder, dirs, files in os.walk(str(self.copy)):
+            os.chmod(folder, 0o777)
+            for name in files:
+                target = os.path.join(folder, name)
+                if not os.path.islink(target):
+                    os.chmod(target, os.stat(target).st_mode | 0o666)
+
+    def env(self, results=False):
+        env = {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
+        env.setdefault("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        for key, value in self.env_extra.items():
+            env[str(key)] = str(value)
+        tmp = str(self.root / "tmp")
+        env.update({"HOME": str(self.root / "home"), "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp,
+                    "FACTORY_RUN_ID": self.run_id, "FACTORY_FRESH": self.fresh,
+                    "FACTORY_PORT": str(self.port), "FACTORY_DATA": str(self.root / "data")})
+        if results:
+            env["FACTORY_RESULTS"] = str(self.results)
+        return env
+
+    def argv(self, cmd, env):
+        """(argv, environment for Popen). With run_as: sudo -n -u <user> env -i K=V ... /bin/sh -c cmd."""
+        inner = ["/bin/sh", "-c", cmd] if isinstance(cmd, str) else list(cmd)
+        if not self.run_as:
+            return inner, env
+        pairs = ["%s=%s" % (k, v) for k, v in sorted(env.items())]
+        return [SUDO, "-n", "-u", self.run_as, "--", "/usr/bin/env", "-i"] + pairs + inner, {
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+
+    # -- processes ---------------------------------------------------------
+
+    def stop(self, proc, grace=STOP_GRACE_S):
+        """Stop a process group this run started: TERM, then KILL. Never anything else."""
+        pgid = proc.pid
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(pgid, sig)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                if self.run_as:
+                    subprocess.run([SUDO, "-n", "-u", self.run_as, "--", "/bin/kill", "-%d" % sig, "--",
+                                    "-%d" % pgid], capture_output=True, timeout=10)
+            end = time.time() + grace
+            while time.time() < end:
+                proc.poll()
+                if not _alive_group(pgid):
+                    break
+                time.sleep(0.05)
+            else:
+                continue
+            break
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def launch(self, name, cmd, env):
+        argv, popen_env = self.argv(cmd, env)
+        out = open(str(self.root / "logs" / (name + ".out")), "wb")
+        err = open(str(self.root / "logs" / (name + ".err")), "wb")
+        try:
+            proc = subprocess.Popen(argv, cwd=str(self.copy), env=popen_env, stdin=subprocess.DEVNULL,
+                                    stdout=out, stderr=err, start_new_session=True)
+        except OSError as exc:
+            out.close()
+            err.close()
+            raise RunProblem("the %s command could not be started (%s)" % (name, exc))
+        out.close()
+        err.close()
+        self.processes.append({"step": name, "pid": proc.pid, "pgid": proc.pid})
+        return proc
+
+    def step(self, name, cmd, timeout, results=False):
+        """Run one command to its end (or its time limit) in its own process group. Returns the step."""
+        began = time.time()
+        proc = self.launch(name, cmd, self.env(results=results))
+        timed_out = False
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        self.stop(proc)  # also ends anything the command left running in its group
+        item = {"name": name, "cmd": cmd, "exit_code": proc.returncode, "timed_out": timed_out,
+                "time_limit_s": timeout, "duration_s": round(time.time() - began, 3)}
+        self.steps.append(item)
+        return item
+
+    def must_pass(self, name, cmd, timeout, what):
+        item = self.step(name, cmd, timeout)
+        if item["timed_out"]:
+            raise RunProblem("the %s ran past its time limit of %s seconds" % (what, timeout))
+        if item["exit_code"] != 0:
+            raise RunProblem("the %s failed (exit %s)" % (what, item["exit_code"]))
+        return item
+
+    # -- the run -----------------------------------------------------------
+
+    def resolve_commit(self, candidate):
+        done = _git(self.repo, "rev-parse", "--verify", "--quiet", "%s^{commit}" % candidate)
+        if done.returncode != 0 or not done.stdout.strip():
+            raise RunProblem("the commit %s was not found in the project" % candidate)
+        self.commit = done.stdout.strip()
+        self.tree = _git(self.repo, "rev-parse", "%s^{tree}" % self.commit).stdout.strip()
+
+    def make_copy(self):
+        done = _git(self.repo, "worktree", "add", "--detach", str(self.copy), self.commit)
+        if done.returncode != 0:
+            raise RunProblem("Factory could not make a fresh copy of commit %s (%s)" % (
+                self.commit[:12], (done.stderr or "").strip()[:200]))
+        head = _git(self.copy, "rev-parse", "HEAD").stdout.strip()
+        if head != self.commit:
+            raise RunProblem("the fresh copy is on %s, not on the commit asked for" % head[:12])
+
+    def apply_mutation(self, mutation):
+        base = self.copy.resolve()
+        if callable(mutation):
+            info = mutation(self.copy) or {}
+            self.mutation = dict(info) if isinstance(info, dict) else {"description": str(info)}
+        elif isinstance(mutation, dict):
+            files = mutation.get("files")
+            if not isinstance(files, dict) or not files:
+                raise RunProblem("the break names no files to change")
+            fingerprints = {}
+            for relative, text in files.items():
+                target = (base / str(relative)).resolve()
+                if (os.path.isabs(str(relative)) or base not in target.parents or not target.is_file()
+                        or not isinstance(text, str)):
+                    raise RunProblem("the break may change only existing files inside the copy (%s)" % relative)
+            for relative, text in files.items():
+                (base / str(relative)).resolve().write_text(text, encoding="utf-8")
+                fingerprints[str(relative)] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            self.mutation = {k: mutation[k] for k in ("description", "file", "line", "operator") if k in mutation}
+            self.mutation["files"] = fingerprints
+        else:
+            raise RunProblem("a break must be a dict of files or a function")
+        _git(self.copy, "add", "-A")
+        self.tested_tree = _git(self.copy, "write-tree").stdout.strip() or None
+
+    def fingerprint_inputs(self):
+        for name in LOCKFILES:
+            target = self.copy / name
+            if target.is_file():
+                self.lockfiles[name] = _sha_file(target)
+        for target in sorted(self.copy.glob("requirements*.txt")):
+            self.lockfiles.setdefault(target.name, _sha_file(target))
+        settings_file = self.copy / "factory.json"
+        self.settings_print = {
+            "factory.json": _sha_file(settings_file) if settings_file.is_file() else None,
+            "install_cmd": self.settings.get("install_cmd"), "run_as": self.run_as}
+
+    def wait_ready(self, proc, ready):
+        timeout = ready.get("timeout_s") if isinstance(ready.get("timeout_s"), (int, float)) else DEFAULT_TIMEOUTS["ready"]
+        values = {"FACTORY_PORT": str(self.port), "FACTORY_RUN_ID": self.run_id}
+        url = _substitute(ready.get("url"), values)
+        cmd = ready.get("cmd")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        began = time.time()
+        end = began + timeout
+        tries = 0
+        while time.time() < end:
+            if proc.poll() is not None:
+                self.ready = {"ready": False, "waited_s": round(time.time() - began, 3), "tries": tries}
+                raise RunProblem("the app stopped before it was ready (exit %s)" % proc.returncode)
+            tries += 1
+            ok = False
+            if url:
+                try:
+                    with opener.open(url, timeout=max(0.2, min(2.0, end - time.time()))) as reply:
+                        ok = 200 <= reply.status < 400
+                except (urllib.error.URLError, OSError, ValueError):
+                    ok = False
+            elif cmd:
+                argv, popen_env = self.argv(cmd, self.env())
+                try:
+                    probe = subprocess.Popen(argv, cwd=str(self.copy), env=popen_env, stdin=subprocess.DEVNULL,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                             start_new_session=True)
+                    try:
+                        ok = probe.wait(timeout=max(0.5, min(10.0, end - time.time()))) == 0
+                    except subprocess.TimeoutExpired:
+                        ok = False
+                    self.stop(probe, grace=0.5)
+                except OSError:
+                    ok = False
+            if ok and proc.poll() is None:
+                self.ready = {"ready": True, "waited_s": round(time.time() - began, 3), "tries": tries}
+                return
+            time.sleep(0.1)
+        self.ready = {"ready": False, "waited_s": round(time.time() - began, 3), "tries": tries}
+        raise RunProblem("the app never became ready within %s seconds (%s did not answer)" % (
+            timeout, url or "the readiness command"))
+
+    def run_check(self):
+        action = self.contract.get("action") or {}
+        timeout = action.get("timeout_s") if isinstance(action.get("timeout_s"), (int, float)) else DEFAULT_TIMEOUTS["check"]
+        item = self.step("check", action.get("check_cmd"), timeout, results=True)
+        self.check_exit = item["exit_code"]
+        self.timed_out = item["timed_out"]
+        self.report = read_junit(self.results)
+        self.junit = {k: self.report.get(k) for k in ("readable", "problem", "tests", "failures", "errors",
+                                                      "skipped", "passed", "sha256")}
+        self.junit["cases"] = self.report.get("cases", [])[:200]
+        self.junit["file"] = None
+
+    def run_confirm(self):
+        evidence = self.contract.get("evidence") or {}
+        cmd = evidence.get("confirm_cmd")
+        if not cmd:
+            return None
+        timeout = evidence.get("timeout_s") if isinstance(evidence.get("timeout_s"), (int, float)) else DEFAULT_TIMEOUTS["confirm"]
+        item = self.step("confirm", cmd, timeout)
+        try:
+            output = (self.root / "logs" / "confirm.out").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            output = ""
+        expected = _substitute(evidence.get("confirm_expect"), {"FACTORY_FRESH": self.fresh,
+                                                                "FACTORY_RUN_ID": self.run_id})
+        expected = (expected or "").strip()
+        self.confirm = {"cmd": cmd, "exit_code": item["exit_code"], "timed_out": item["timed_out"],
+                        "output": lib.redact(output[:2000]), "expected": expected,
+                        "matched": item["exit_code"] == 0 and not item["timed_out"] and output == expected}
+        return self.confirm
+
+    def execute(self, candidate, mutation, infra_check):
+        from contracts import check_one
+        problems = check_one(self.contract) if isinstance(self.contract, dict) else ["the contract is not an object"]
+        if problems:
+            raise RunProblem("the contract is not whole: %s" % " | ".join(problems))
+        if self.mode not in MODES:
+            raise RunProblem("the mode %s is not one of %s" % (json.dumps(self.mode), ", ".join(MODES)))
+        if self.run_as:
+            ok, message = check_run_as(self.run_as)
+            if not ok:
+                raise RunProblem(message)
+        self.resolve_commit(candidate)
+        self.make_copy()
+        self.tested_tree = self.tree
+        if mutation is not None:
+            self.apply_mutation(mutation)
+        self.fingerprint_inputs()
+        self.port = free_port()
+        if self.run_as:
+            self.open_up_for_run_as()
+        subject = self.contract.get("subject") or {}
+        install, install_t = _cmd_and_timeout(self.settings.get("install_cmd"), DEFAULT_TIMEOUTS["install"])
+        if install:
+            self.must_pass("install", install, install_t, "install step")
+        if subject.get("build_cmd"):
+            self.must_pass("build", subject["build_cmd"], subject.get("build_timeout_s") or DEFAULT_TIMEOUTS["build"],
+                           "build step")
+        state = self.contract.get("start_state") or {}
+        if state.get("setup_cmd"):
+            self.must_pass("setup", state["setup_cmd"], state.get("timeout_s") or DEFAULT_TIMEOUTS["setup"],
+                           "setup step")
+        if subject.get("start_cmd"):
+            began = time.time()
+            proc = self.launch("start", subject["start_cmd"], self.env())
+            self.background.append((proc, began))
+            self.wait_ready(proc, subject.get("ready") or {})
+        self.run_check()
+        infra = infra_check(self.run_id) if callable(infra_check) else None
+        outcome, reason = classify(self.check_exit, self.report, timed_out=self.timed_out, infra=infra)
+        if outcome in ("pass", "fail"):
+            confirm = self.run_confirm()
+            if confirm is not None and outcome == "pass":
+                if confirm["timed_out"] or confirm["exit_code"] != 0:
+                    outcome, reason = "couldnt_tell", ("Couldn't tell: the check passed, but the independent "
+                                                       "confirm command failed (exit %s%s)." % (
+                                                           confirm["exit_code"],
+                                                           ", time limit" if confirm["timed_out"] else ""))
+                elif not confirm["matched"]:
+                    outcome, reason = "fail", ("The check passed, but the independent confirmation printed %s "
+                                               "and the contract expects %s." % (
+                                                   json.dumps(confirm["output"][:200]), json.dumps(confirm["expected"])))
+        self.outcome, self.reason = outcome, reason
+
+    # -- after the run -----------------------------------------------------
+
+    def stop_background(self):
+        for proc, began in self.background:
+            self.stop(proc)
+            self.steps.append({"name": "start", "cmd": (self.contract.get("subject") or {}).get("start_cmd"),
+                               "exit_code": proc.returncode, "timed_out": False, "background": True,
+                               "duration_s": round(time.time() - began, 3)})
+        self.background = []
+
+    def keep_evidence(self):
+        """Copy logs and the report into the build folder (redacted logs, capped) and hash each file."""
+        self.evidence.mkdir(parents=True, exist_ok=False)
+        for item in self.steps:
+            for stream, suffix in (("stdout", "out"), ("stderr", "err")):
+                source = self.root / "logs" / ("%s.%s" % (item["name"], suffix)) if self.root else None
+                text = ""
+                if source is not None and source.is_file():
+                    with open(str(source), "rb") as handle:
+                        raw = handle.read(LOG_KEEP_BYTES + 1)
+                    text = raw[:LOG_KEEP_BYTES].decode("utf-8", "replace")
+                    if len(raw) > LOG_KEEP_BYTES:
+                        text += "\n[factory: output cut at %d bytes]\n" % LOG_KEEP_BYTES
+                name = "%s.%s.txt" % (item["name"], stream)
+                target = self.evidence / name
+                with open(str(target), "x", encoding="utf-8") as handle:
+                    handle.write(lib.redact(text))
+                item[stream + "_file"] = "%s/%s" % (self.evidence_rel, name)
+                item[stream + "_sha256"] = _sha_file(target)
+        if self.report is not None and self.report.get("readable") is not None and self.root is not None:
+            try:
+                info = os.lstat(str(self.results))
+                if stat.S_ISREG(info.st_mode) and info.st_size <= JUNIT_MAX_BYTES:
+                    target = self.evidence / "junit.xml"
+                    shutil.copyfile(str(self.results), str(target))
+                    self.junit["file"] = "%s/junit.xml" % self.evidence_rel
+                    self.junit["sha256"] = _sha_file(target)
+            except OSError:
+                pass
+
+    def manifest(self, gateway_lines):
+        from contracts import contract_hash
+        lines = []
+        if callable(gateway_lines):
+            try:
+                lines = list(gateway_lines(self.run_id) or [])
+            except Exception as exc:  # the gateway's own trouble is written down, never hidden
+                lines = [{"problem": "the gateway lines could not be read: %s" % exc}]
+        elif isinstance(gateway_lines, list):
+            lines = gateway_lines
+        action = self.contract.get("action") if isinstance(self.contract, dict) else {}
+        value = {
+            "v": 1, "run_id": self.run_id, "goal": self.goal, "mode": self.mode,
+            "contract_sha256": contract_hash(self.contract) if isinstance(self.contract, dict) else None,
+            "contract": self.contract, "check_cmd": (action or {}).get("check_cmd"),
+            "commit": self.commit, "source_tree": self.tree, "tested_tree": self.tested_tree,
+            "lockfiles": self.lockfiles, "settings": getattr(self, "settings_print", {
+                "install_cmd": self.settings.get("install_cmd"), "run_as": self.run_as}),
+            "mutation": self.mutation, "port": self.port, "fresh": self.fresh,
+            "services_env": {k: lib.redact(str(v)) for k, v in self.env_extra.items()},
+            "ready": self.ready, "steps": self.steps, "processes": self.processes, "junit": self.junit,
+            "confirm": self.confirm, "gateway_lines": json.loads(lib.redact(json.dumps(lines, default=str))),
+            "outcome": self.outcome, "reason": self.reason, "labels": self.labels(),
+            "isolation": ISOLATION_NOTE, "user": self.run_as or "same user",
+            "started": self.started_ts, "ended": lib.now(), "duration_s": round(time.time() - self.started, 3),
+        }
+        value["hmac"] = seal_manifest(self.build_dir, value)
+        target = self.evidence / "manifest.json"
+        with open(str(target), "x", encoding="utf-8") as handle:
+            handle.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
+        return value
+
+    def labels(self):
+        out = ["Not sandboxed"]
+        out.append("Separate user: %s" % self.run_as if self.run_as else "Same user")
+        return out
+
+    def cleanup(self, keep):
+        if self.copy is not None and self.copy.exists():
+            _git(self.repo, "worktree", "remove", "--force", str(self.copy))
+        _git(self.repo, "worktree", "prune")
+        if self.root is not None and not keep:
+            shutil.rmtree(str(self.root), ignore_errors=True)
+
+
+def run_contract(contract, candidate_commit, mode, env_extra, mutation=None, *, repo, build_dir, settings=None,
+                 work_root=None, record=True, keep=False, infra_check=None, gateway_lines=None, run_id=None):
+    """Run one goal's check for real, once, on one commit, and return the result.
+
+    contract: one contract from CONTRACTS.json. candidate_commit: any name git can resolve in `repo`.
+    mode: normal, code_break, wrong_reply, unavailable or unrelated (written down; the gateway mode and
+    the break are set by the caller). env_extra: extra environment for the project's commands, for
+    example each service's gateway address (never a key). mutation: None, {"description", "file",
+    "line", "files": {path: new text}} or a function(copy_folder) -> description dict.
+    infra_check(run_id): None, or a plain reason the run could not tell (service down, rate limited).
+    gateway_lines(run_id) or a list: the gateway's call lines, sealed into the manifest.
+    settings: the effective factory.json (install_cmd, run_as).
+
+    Returns {"run_id", "goal", "mode", "outcome" (pass | fail | couldnt_tell), "reason", "exit_code",
+    "timed_out", "duration_s", "junit", "confirm", "manifest" (path inside build_dir), "manifest_hmac",
+    "commit", "tree", "tested_tree", "labels", "approval", "fresh", "port"}."""
+    run = _Run(contract, mode, env_extra, repo, build_dir, settings, work_root, run_id)
+    try:
+        try:
+            run.make_folders()
+            run.execute(candidate_commit, mutation, infra_check)
+        except RunProblem as exc:
+            run.outcome, run.reason = "couldnt_tell", "Couldn't tell: %s." % str(exc).rstrip(".")
+        except (OSError, subprocess.SubprocessError) as exc:
+            run.outcome, run.reason = "couldnt_tell", "Couldn't tell: the run hit a problem on this computer (%s)." % exc
+        finally:
+            run.stop_background()
+        run.keep_evidence()
+        manifest = run.manifest(gateway_lines)
+    finally:
+        run.cleanup(keep)
+    approval = None
+    if isinstance(contract, dict):
+        try:
+            from contracts import approval_state
+            approval = approval_state(run.build_dir, [contract]).get(run.goal, {}).get("state")
+        except Exception:
+            approval = None
+    result = {"run_id": run.run_id, "goal": run.goal, "mode": run.mode, "outcome": run.outcome,
+              "reason": run.reason, "exit_code": run.check_exit, "timed_out": run.timed_out,
+              "duration_s": manifest["duration_s"], "junit": run.junit, "confirm": run.confirm,
+              "manifest": "%s/manifest.json" % run.evidence_rel, "manifest_hmac": manifest["hmac"],
+              "commit": run.commit, "tree": run.tree, "tested_tree": run.tested_tree,
+              "labels": manifest["labels"], "approval": approval, "fresh": run.fresh, "port": run.port}
+    if record:
+        fields = {"kind": "contract_run", "goal": run.goal, "mode": run.mode, "outcome": run.outcome,
+                  "reason": run.reason, "duration_s": manifest["duration_s"], "manifest": result["manifest"],
+                  "manifest_hmac": manifest["hmac"], "run_id": run.run_id, "commit": run.commit,
+                  "contract_sha256": manifest["contract_sha256"], "labels": manifest["labels"],
+                  "approval": approval, "start": run.started_ts}
+        if isinstance(run.check_exit, int):
+            fields["exit_code"] = run.check_exit
+        lib.append(run.build_dir, fields)
+    return result

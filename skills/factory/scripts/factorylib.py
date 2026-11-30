@@ -43,6 +43,9 @@ KINDS = ("feature", "phase", "node", "iteration", "agent_call", "command", "wait
 RECORD_KINDS = ("incident", "deviation", "verdict", "check", "tests_run", "test_lock", "drive_start",
                 "bootstrap_check", "roles_resolved", "notice", "notice_sent", "guard_block", "guard_proof")
 KINDS += RECORD_KINDS
+# Written only by the kit (contracts.py, runner.py). Kept out of KINDS on purpose, so
+# `factory log event --kind ...` can never write an approval or a run result by hand.
+CONTRACT_KINDS = ("contract_approval", "contract_run")
 STATUSES = ("running", "done", "failed", "stopped")
 CLOSED_STATUSES = ("done", "failed", "stopped")
 FAILURE_CLASSES = ("spec-ambiguity", "test-wrong", "impl-bug", "env-tooling", "flaky",
@@ -1655,6 +1658,7 @@ KNOWN_KEYS = PROJECT_ONLY_KEYS + ("roles", "vendors", "runners", "public_roots",
                                   "private_safe_prefixes", "probe_model", "private_patterns_file",
                                   "preflight", "plain_words_ok")
 KNOWN_KEYS += ("limits",)
+KNOWN_KEYS += ("install_cmd", "run_as")  # the clean runner (runner.py)
 
 DEFAULT_TIMERS = {
     "wake_s": 480, "quiet_s": 600, "stale_s": 1800, "node_timebox_s": 2400,

@@ -59,6 +59,7 @@ COMMAND_HELP = (
     ("rules", "list the rules the kit enforces"),
     ("guard", "block edits outside a piece's files"),
     ("bootstrap", "check the pieces built by hand: run-check, audit"),
+    ("contracts", "each goal's acceptance contract: check, show, approve, waive, run"),
 )
 # One fixed table from command to file. A part that is not built yet says so, and a file added
 # later is found without changing this file (G0.2).
@@ -66,7 +67,7 @@ SEAMS = {
     "graph": "sched", "next": "sched", "loop": "loopview", "reopen": "loop",
     "start": "drive", "drive": "drive", "stop": "drive", "tests": "workspace",
     "roles": "roles", "lock": "lock", "conform": "conform", "notice": "notices",
-    "rules": "rules", "guard": "guard", "bootstrap": "bootstrap",
+    "rules": "rules", "guard": "guard", "bootstrap": "bootstrap", "contracts": "contracts",
 }
 # Help for the engine commands, printed by factory itself: asking for help never runs a command.
 SEAM_HELP = {
@@ -97,6 +98,9 @@ SEAM_HELP = {
               "Check which model each role uses and that the settings are valid."),
     "bootstrap": ("factory bootstrap run-check <piece> --round N | audit [--before <piece>] | tests-first",
                   "Checks for pieces that were built by hand."),
+    "contracts": ("factory contracts check|show|approve|waive|run (see factory contracts help)",
+                  "Each goal's acceptance contract in CONTRACTS.json: check that it is whole, show it in plain "
+                  "words, approve or waive it (owner only), or run one goal's check for real on one commit."),
 }
 
 MODULES = {

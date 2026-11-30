@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""Acceptance contracts (Factory v3, SPEC section 1): `factory contracts check|show|approve|waive|run`.
+
+A contract says, per goal, what is done to which real thing, with what input, what must be seen and
+how it is judged. It lives in CONTRACTS.json in the plan folder, next to GOALS.md and GRAPH.yaml.
+The owner approves it; the approval line on the record holds the sha256 of each contract's canonical
+JSON, so a contract changed after approval is "changed" until the owner says yes again.
+
+Functions Phase B calls: load_contracts, check_contracts, contract_hash, approval_state, find_contract.
+Python 3.9, standard library only. Nothing here deletes or rewrites a file.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import factorylib as lib  # noqa: E402
+
+FILE_NAME = "CONTRACTS.json"
+GOAL_RE = re.compile(r"^G\d+\.\d+$")
+KINDS = ("web", "api", "cli", "library", "data", "ai", "other")
+FAULT_KEYS = ("code_break", "wrong_reply", "unavailable", "unrelated")
+FAULT_VALUES = ("fail", "pass", "n/a")
+REVIEW_KINDS = ("person", "security", "accessibility", "performance")
+KIND_WORDS = {"web": "a web app", "api": "a service with an API", "cli": "a command line tool",
+              "library": "a library", "data": "a data job", "ai": "a feature with an AI model inside",
+              "other": "something else"}
+# The nine fields of REVIEW 2 (identity is goal + version; approval lives on the record).
+REQUIRED = ("goal", "version", "claim", "not_claimed", "subject", "start_state", "action", "expect",
+            "judge", "faults", "evidence")
+OWNER = "owner"
+APPROVAL_KIND = "contract_approval"
+RUN_KIND = "contract_run"
+STATES_PLAIN = {
+    "approved": "Approved by the owner",
+    "not_approved": "Not approved yet",
+    "changed": "Changed after approval: needs the owner's yes again",
+    "waived": "Not checked for real (owner's reason: %s)",
+}
+_LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+
+
+class Problem(Exception):
+    """A plain refusal with an exit code."""
+
+    def __init__(self, message, code=lib.EXIT.USAGE):
+        Exception.__init__(self, message)
+        self.code = code
+
+
+# ---------------------------------------------------------------------------
+# weak judging (SPEC 1: no health-only or "no error"-only judging)
+# ---------------------------------------------------------------------------
+
+_WEAK_PATTERNS = [re.compile(p) for p in (
+    r"\bhealth\s*-?\s*checks?\b", r"\bhealthy\b", r"\bhealth\b", r"\bping(s|ed)?\b", r"\bpong\b",
+    r"\b(is|are)\s+(up|running|alive|reachable|available|listening|online)\b",
+    r"\b(up|running|alive|reachable|available|listening|online)\b",
+    r"\bresponds?\b", r"\bresponded\b", r"\bresponding\b", r"\banswers?\b", r"\banswered\b",
+    r"\bconnect(s|ed|ion|ions|ing)?\b", r"\breach(es|ed)?\b",
+    r"\b(http|status|code)\s*:?\s*[1-5]\d\d\b", r"\b[1-5]\d\d\b", r"\bok\b",
+    r"\bnon\s*-?\s*empty\b", r"\bnot\s+(be\s+)?(empty|null|none|blank|nil|undefined)\b", r"\bempty\b",
+    r"\b(is|are)\s+(defined|present|set)\b", r"\bexists?\b", r"\bsomething\b", r"\banything\b",
+    r"\bsome\s+(output|text|reply|response|result|data)\b", r"\bany\s+(output|text|reply|response|result|data)\b",
+    r"\bvalid\s+(json|xml|html|yaml)\b", r"\b(json|xml|html)\b", r"\bparses?\b",
+    r"\bno\s+(errors?|exceptions?|crash(es)?|failures?|problems?|warnings?)\b",
+    r"\bwithout\s+(an?\s+)?(errors?|exceptions?|crash(ing|es)?|failures?|failing|problems?)\b",
+    r"\berror\s*-?\s*free\b",
+    r"\b(does|did|do|will|should|must)\s*(n[o']?t|not)\s+(crash|throw|fail|error|break|raise)\w*\b",
+    r"\b(doesn't|didn't|don't|won't|never)\s+(crash|throw|fail|error|break|raise)\w*\b",
+    r"\bexit(s|ed)?\s+(with\s+)?(code\s+|status\s+)?0\b", r"\bexit\s+(code|status)\s+(is\s+)?0\b",
+    r"\bzero\s+exit\b",
+    r"\b(succeeds?|succeeded|success|successful(ly)?|passes|passed|works?|worked|working)\b",
+    r"\b(loads?|loaded|loading|starts?|started|boots?|booted|opens?|opened|runs?|ran)\b",
+    r"\b(returns?|returned|gives?|gave|gets?|got|sends?|sent)\s+(a\s+|an\s+)?(response|reply|result|answer)\b",
+)]
+_FILLER = set("""
+a an the it its this that these those is are be been being was were am and or but with without of to
+for on in at by from as into onto then than so too also just only simply should must will would can could
+may might does do did done has have had there here any all both each every some request requests response
+responses reply replies return returns returned result results app application service services server
+servers api apis endpoint endpoints page pages site website cli command commands tool tools program programs
+library job jobs model models thing things code codes status http https call calls called calling check checks
+checked checking test tests tested testing judge judged judging how we see seen shown shows show properly
+correctly fine well good exact exactly log logs console output stdout stderr body message messages get got
+gives given expected expect expects when after before while if true false yes no not one zero ok via using
+use used way query queries row rows its they them their our you your made make makes established
+""".split())
+
+
+def weak_text(text):
+    """True when a judging sentence only says the thing responded, connected, returned 200, is not
+    empty, worked or had no error: nothing is left once those phrases and filler words are taken out."""
+    if not isinstance(text, str):
+        return True
+    rest = text.lower()
+    for pattern in _WEAK_PATTERNS:
+        rest = pattern.sub(" ", rest)
+    words = [w for w in re.findall(r"[a-z][a-z'_-]*", rest) if len(w) >= 3 and w not in _FILLER]
+    return not words
+
+
+# ---------------------------------------------------------------------------
+# the file
+# ---------------------------------------------------------------------------
+
+def canonical(contract):
+    return json.dumps(contract, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def contract_hash(contract):
+    """sha256 of the contract's canonical JSON: what an approval is for."""
+    return hashlib.sha256(canonical(contract).encode("utf-8")).hexdigest()
+
+
+def plan_folder(cwd, where=None):
+    """The plan folder: `where` (a folder or a CONTRACTS.json path), else plan_dir from factory.json."""
+    cwd = Path(cwd)
+    if where:
+        target = Path(where)
+        if not target.is_absolute():
+            target = cwd / target
+        return target.parent if target.suffix.lower() == ".json" else target
+    cfg = lib.lenient_config(cwd)
+    plan_dir = cfg.get("plan_dir") if isinstance(cfg, dict) else None
+    return cwd / plan_dir if isinstance(plan_dir, str) and plan_dir else cwd
+
+
+def load_contracts(path):
+    """The parsed CONTRACTS.json (a dict). Raises Problem (exit 1) when missing or not valid JSON."""
+    path = Path(path)
+    if path.is_dir():
+        path = path / FILE_NAME
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        raise Problem("the contract file %s was not found in %s" % (FILE_NAME, path.parent), lib.EXIT.NO)
+    try:
+        return json.loads(text, object_pairs_hook=lib._no_repeated_keys)
+    except ValueError as exc:
+        raise Problem("%s is not valid JSON (%s)" % (FILE_NAME, exc), lib.EXIT.NO)
+
+
+def contract_list(data):
+    items = data.get("contracts") if isinstance(data, dict) else None
+    return [c for c in items if isinstance(c, dict)] if isinstance(items, list) else []
+
+
+def find_contract(data_or_list, goal):
+    items = data_or_list if isinstance(data_or_list, list) else contract_list(data_or_list)
+    for item in items:
+        if item.get("goal") == goal:
+            return item
+    return None
+
+
+def _sched():
+    """The kit's plan reader (scripts/sched.py), never the standard library module of the same name."""
+    import importlib.util
+    loaded = sys.modules.get("sched")
+    if loaded is not None and hasattr(loaded, "parse_pieces"):
+        return loaded
+    spec = importlib.util.spec_from_file_location("factory_sched", str(SCRIPT_DIR / "sched.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def plan_criteria(folder):
+    """Every criterion id the plan's GRAPH.yaml gives a piece, or None when there is no GRAPH.yaml."""
+    sched = _sched()
+    try:
+        text = (Path(folder) / "GRAPH.yaml").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    found = []
+    for piece in sched.parse_pieces(text):
+        for crit in piece["lists"].get("criteria") or []:
+            if crit not in found:
+                found.append(crit)
+    return found
+
+
+def _is_pos(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def _text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _cmd(value):
+    return _text(value) or (isinstance(value, list) and bool(value) and all(isinstance(x, str) for x in value))
+
+
+def check_one(contract):
+    """Plain problems with one contract (an empty list when it is whole)."""
+    goal = contract.get("goal") if isinstance(contract, dict) else None
+    name = goal if isinstance(goal, str) and goal else "a contract with no goal"
+    out = []
+
+    def bad(text):
+        out.append("%s: %s" % (name, text))
+
+    if not isinstance(contract, dict):
+        return ["a contract must be an object"]
+    for field in REQUIRED:
+        if field not in contract:
+            bad('"%s" is missing' % field)
+    if "kind_of_review" not in contract:
+        bad('"kind_of_review" is missing (null, or one of %s)' % ", ".join(REVIEW_KINDS))
+    if out:
+        return out
+    if not isinstance(goal, str) or not GOAL_RE.match(goal):
+        bad('"goal" must look like G1.1')
+    version = contract.get("version")
+    if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+        bad('"version" must be a whole number, 1 or more')
+    for field in ("claim", "not_claimed"):
+        if not _text(contract.get(field)):
+            bad('"%s" must be a sentence' % field)
+    subject = contract.get("subject")
+    if not isinstance(subject, dict):
+        bad('"subject" must be an object')
+    else:
+        if subject.get("kind") not in KINDS:
+            bad('"subject.kind" must be one of %s' % ", ".join(KINDS))
+        for field in ("build_cmd", "start_cmd"):
+            if subject.get(field) is not None and not _cmd(subject.get(field)):
+                bad('"subject.%s" must be a command' % field)
+        if subject.get("build_timeout_s") is not None and not _is_pos(subject["build_timeout_s"]):
+            bad('"subject.build_timeout_s" must be a positive number')
+        services = subject.get("services", [])
+        if not isinstance(services, list) or not all(_text(s) for s in services):
+            bad('"subject.services" must be a list of service names')
+        ready = subject.get("ready")
+        if subject.get("start_cmd"):
+            if not isinstance(ready, dict) or not (ready.get("url") or ready.get("cmd")):
+                bad('"subject.ready" is needed when there is a start_cmd: a "url" on this computer or a '
+                    '"cmd", so Factory knows when the app is ready')
+            else:
+                url = ready.get("url")
+                if url is not None:
+                    match = re.match(r"^http://([^/:]+|\[::1\])(:[^/]*)?(/.*)?$", url) if isinstance(url, str) else None
+                    if not match or match.group(1) not in _LOCAL_HOSTS:
+                        bad('"subject.ready.url" must be an http address on this computer (127.0.0.1), '
+                            'for example http://127.0.0.1:$FACTORY_PORT/health')
+                if ready.get("cmd") is not None and not _cmd(ready["cmd"]):
+                    bad('"subject.ready.cmd" must be a command')
+                if ready.get("timeout_s") is not None and not _is_pos(ready["timeout_s"]):
+                    bad('"subject.ready.timeout_s" must be a positive number')
+    state = contract.get("start_state")
+    if not isinstance(state, dict):
+        bad('"start_state" must be an object (with "setup_cmd" and a "note", or just a "note")')
+    else:
+        if state.get("setup_cmd") is not None and not _cmd(state["setup_cmd"]):
+            bad('"start_state.setup_cmd" must be a command')
+        if not _text(state.get("note")) and not state.get("setup_cmd"):
+            bad('"start_state" needs a "note" saying what the starting state is')
+        if state.get("timeout_s") is not None and not _is_pos(state["timeout_s"]):
+            bad('"start_state.timeout_s" must be a positive number')
+    action = contract.get("action")
+    if not isinstance(action, dict):
+        bad('"action" must be an object with a "check_cmd"')
+    else:
+        if not _cmd(action.get("check_cmd")):
+            bad('"action.check_cmd" must be the command Factory runs to check the goal')
+        if not isinstance(action.get("fresh_input"), bool):
+            bad('"action.fresh_input" must be true or false')
+        elif action["fresh_input"] is False and not _text(action.get("fresh_input_note")):
+            bad('"action.fresh_input_note" must say why no fresh input is used each run')
+        if action.get("timeout_s") is not None and not _is_pos(action["timeout_s"]):
+            bad('"action.timeout_s" must be a positive number')
+    expect = contract.get("expect")
+    if not isinstance(expect, dict):
+        bad('"expect" must be an object with "must" and "must_not" lists')
+    else:
+        must = expect.get("must")
+        if not isinstance(must, list) or not must or not all(_text(x) for x in must):
+            bad('"expect.must" must list at least one result that must be seen')
+        elif all(weak_text(x) for x in must):
+            bad('"expect.must" only says the thing responded, connected, returned 200, is not empty or had '
+                'no error. Say what result must be seen (for example the exact text or value).')
+        must_not = expect.get("must_not")
+        if not isinstance(must_not, list) or not all(_text(x) for x in must_not):
+            bad('"expect.must_not" must be a list (it may be empty)')
+    judge = contract.get("judge")
+    if not isinstance(judge, dict):
+        bad('"judge" must be an object with "how" and "repeats"')
+    else:
+        if not _text(judge.get("how")):
+            bad('"judge.how" must say how the result is judged')
+        elif weak_text(judge["how"]):
+            bad('"judge.how" only says the thing responded, connected, returned 200, is not empty or had no '
+                'error. That can never prove a goal; say what exact result is compared.')
+        repeats = judge.get("repeats", 2)
+        if not isinstance(repeats, int) or isinstance(repeats, bool) or repeats < 1:
+            bad('"judge.repeats" must be a whole number, 1 or more')
+    faults = contract.get("faults")
+    if not isinstance(faults, dict):
+        bad('"faults" must be an object with %s' % ", ".join(FAULT_KEYS))
+    else:
+        for key in FAULT_KEYS:
+            if faults.get(key) not in FAULT_VALUES:
+                bad('"faults.%s" must be one of %s' % (key, ", ".join(FAULT_VALUES)))
+        if faults.get("unrelated") not in (None, "pass") and faults.get("unrelated") in FAULT_VALUES:
+            bad('"faults.unrelated" must be "pass": an unrelated change must never make the check fail')
+        if any(faults.get(key) == "n/a" for key in FAULT_KEYS) and not _text(faults.get("faults_note")):
+            bad('"faults.faults_note" must give the reason for each "n/a"')
+    evidence = contract.get("evidence")
+    if not isinstance(evidence, dict):
+        bad('"evidence" must be an object (it may name a "confirm_cmd")')
+    else:
+        if evidence.get("confirm_cmd") is not None:
+            if not _cmd(evidence["confirm_cmd"]):
+                bad('"evidence.confirm_cmd" must be a command')
+            if not isinstance(evidence.get("confirm_expect"), str):
+                bad('"evidence.confirm_expect" must give the exact output the confirm_cmd must print')
+        if evidence.get("timeout_s") is not None and not _is_pos(evidence["timeout_s"]):
+            bad('"evidence.timeout_s" must be a positive number')
+    review = contract.get("kind_of_review")
+    if review is not None and review not in REVIEW_KINDS:
+        bad('"kind_of_review" must be null or one of %s' % ", ".join(REVIEW_KINDS))
+    return out
+
+
+def check_contracts(data, criteria=None):
+    """Plain problems with a whole contract file. `criteria`: the plan's goal ids (None: not compared)."""
+    if not isinstance(data, dict):
+        return ["%s must hold an object with \"version\" and \"contracts\"" % FILE_NAME]
+    out = []
+    if data.get("version") != 1:
+        out.append('%s: "version" must be 1' % FILE_NAME)
+    items = data.get("contracts")
+    if not isinstance(items, list) or not items:
+        return out + ['%s: "contracts" must be a list with one contract per goal' % FILE_NAME]
+    seen = []
+    for item in items:
+        out.extend(check_one(item))
+        goal = item.get("goal") if isinstance(item, dict) else None
+        if isinstance(goal, str):
+            if goal in seen:
+                out.append("%s: there are two contracts for this goal" % goal)
+            seen.append(goal)
+    if criteria is None:
+        out.append("the plan folder has no GRAPH.yaml, so Factory cannot tell that every goal has a contract")
+    else:
+        for crit in criteria:
+            if crit not in seen:
+                out.append("%s: the plan has this goal but there is no contract for it" % crit)
+        for goal in seen:
+            if goal not in criteria:
+                out.append("%s: there is a contract for this goal but the plan has no such goal" % goal)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# approvals on the record
+# ---------------------------------------------------------------------------
+
+def approval_lines(build_dir):
+    """Sealed contract_approval lines, oldest first. Hand-typed or changed lines are not trusted."""
+    return [line for line in lib._trusted_lines(build_dir) if line.get("kind") == APPROVAL_KIND]
+
+
+def approval_state(build_dir, contracts):
+    """{goal: {"state": approved | not_approved | changed | waived, ...}} from the record.
+
+    The latest decision per goal wins. An approval holds only while the contract's hash is the one
+    the owner approved; a waiver stands until the owner approves the goal again."""
+    latest = {}
+    for line in approval_lines(build_dir):
+        decision = line.get("decision")
+        for goal, digest in (line.get("contracts") or {}).items():
+            if decision in ("approved", "waived"):
+                latest[goal] = {"decision": decision, "hash": digest, "by": line.get("by"),
+                                "ts": line.get("ts"), "reason": line.get("reason"), "note": line.get("note")}
+    out = {}
+    for contract in contracts:
+        goal = contract.get("goal")
+        current = contract_hash(contract)
+        found = latest.get(goal)
+        item = {"current_hash": current, "approved_hash": None, "by": None, "ts": None, "reason": None}
+        if found is None:
+            item["state"] = "not_approved"
+        elif found["decision"] == "waived":
+            item.update(state="waived", by=found["by"], ts=found["ts"], reason=found["reason"])
+        else:
+            item.update(approved_hash=found["hash"], by=found["by"], ts=found["ts"], note=found["note"])
+            item["state"] = "approved" if found["hash"] == current else "changed"
+        out[goal] = item
+    return out
+
+
+def state_plain(item):
+    if item["state"] == "waived":
+        return STATES_PLAIN["waived"] % (item.get("reason") or "none given")
+    return STATES_PLAIN[item["state"]]
+
+
+def _refuse_agents():
+    if os.environ.get("FACTORY_STARTED_BY"):
+        raise Problem("only the owner can approve or waive a contract, and this command was started by an "
+                      "agent the driver launched. Nothing was written.")
+
+
+# ---------------------------------------------------------------------------
+# the plain view
+# ---------------------------------------------------------------------------
+
+def _cmd_text(value):
+    return value if isinstance(value, str) else " ".join(value or [])
+
+
+def show_text(contracts, states=None):
+    blocks = []
+    for item in contracts:
+        lines = ["%s (version %s)" % (item.get("goal"), item.get("version"))]
+        if states and item.get("goal") in states:
+            lines.append("  Approval: %s" % state_plain(states[item["goal"]]))
+        lines.append("  What is claimed: %s" % item.get("claim"))
+        lines.append("  Not claimed: %s" % item.get("not_claimed"))
+        subject = item.get("subject") or {}
+        lines.append("  The real thing: %s%s" % (KIND_WORDS.get(subject.get("kind"), "something"),
+                                                (", using " + ", ".join(subject["services"]))
+                                                if subject.get("services") else ""))
+        lines.append("  Starting state: %s" % ((item.get("start_state") or {}).get("note") or "set up by a command"))
+        action = item.get("action") or {}
+        lines.append("  What Factory does: runs the check %s%s" % (
+            _cmd_text(action.get("check_cmd")),
+            " with a fresh input each run" if action.get("fresh_input") else " (same input every run)"))
+        expect = item.get("expect") or {}
+        for text in expect.get("must") or []:
+            lines.append("  Must see: %s" % text)
+        for text in expect.get("must_not") or []:
+            lines.append("  Must not see: %s" % text)
+        judge = item.get("judge") or {}
+        lines.append("  How it is judged: %s Runs: %s." % (judge.get("how"), judge.get("repeats", 2)))
+        faults = item.get("faults") or {}
+        words = {"fail": "the check must fail", "pass": "the check must still pass", "n/a": "not used"}
+        lines.append("  When the code is broken on purpose: %s." % words.get(faults.get("code_break"), "?"))
+        lines.append("  When a service gives a wrong answer: %s." % words.get(faults.get("wrong_reply"), "?"))
+        lines.append("  When a service is unavailable: %s." % words.get(faults.get("unavailable"), "?"))
+        lines.append("  After an unrelated change: %s." % words.get(faults.get("unrelated"), "?"))
+        if faults.get("faults_note"):
+            lines.append("  Why: %s" % faults["faults_note"])
+        evidence = item.get("evidence") or {}
+        if evidence.get("confirm_cmd"):
+            lines.append("  Confirmed separately by: %s, which must print %s" % (
+                _cmd_text(evidence["confirm_cmd"]), json.dumps(evidence.get("confirm_expect"))))
+        if item.get("kind_of_review"):
+            lines.append("  Also needs a %s review: a pass here never means that review was done."
+                         % item["kind_of_review"])
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+# ---------------------------------------------------------------------------
+# commands
+# ---------------------------------------------------------------------------
+
+USAGE = ("factory contracts check [plan folder or CONTRACTS.json] [--json]\n"
+         "       factory contracts show [plan folder] [--build project/id]\n"
+         "       factory contracts approve [G1.1 ...] --by owner --note \"...\" [--plan folder] [--build project/id]\n"
+         "       factory contracts waive G1.1 --reason \"...\" [--plan folder] [--build project/id]\n"
+         "       factory contracts run G1.1 [--commit HEAD] [--mode normal] [--plan folder] [--build project/id] [--json]")
+HELP = ("Each goal's acceptance contract, in CONTRACTS.json next to GOALS.md and GRAPH.yaml. check refuses "
+        "contracts that are not whole or that only judge that the thing responded or had no error. approve "
+        "and waive are for the owner only. run checks one goal for real on one commit, in a fresh copy.")
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Problem("%s (try: factory contracts --help)" % message)
+
+
+def _load_checked(folder):
+    data = load_contracts(folder)
+    problems = check_contracts(data, plan_criteria(folder))
+    return data, problems
+
+
+def _build_or_none(build_arg):
+    try:
+        return lib.select_build(build_arg)
+    except lib.FactoryError:
+        return None
+
+
+def _cmd_check(args):
+    folder = plan_folder(os.getcwd(), args.where)
+    data, problems = _load_checked(folder)
+    if args.json:
+        print(json.dumps({"ok": not problems, "problems": problems,
+                          "goals": [c.get("goal") for c in contract_list(data)]}, sort_keys=True))
+    if problems:
+        sys.stderr.write("factory: the contracts have %d problem%s:\n" % (len(problems), "" if len(problems) == 1 else "s"))
+        for text in problems:
+            sys.stderr.write("  - %s\n" % text)
+        return lib.EXIT.NO
+    if not args.json:
+        count = len(contract_list(data))
+        print("factory: the contracts are whole: %d contract%s, one for every goal in the plan"
+              % (count, "" if count == 1 else "s"))
+    return lib.EXIT.OK
+
+
+def _cmd_show(args):
+    folder = plan_folder(os.getcwd(), args.where)
+    data = load_contracts(folder)
+    items = contract_list(data)
+    build = _build_or_none(args.build)
+    states = approval_state(build.dir, items) if build else None
+    print(show_text(items, states))
+    if build is None:
+        print("\n(No build is selected, so approvals are not shown.)")
+    return lib.EXIT.OK
+
+
+def _decide(build, decision, by, goals_hashes, note=None, reason=None, folder=None):
+    fields = {"kind": APPROVAL_KIND, "decision": decision, "by": by, "contracts": goals_hashes,
+              "start": lib.now()}
+    if note:
+        fields["note"] = note
+    if reason:
+        fields["reason"] = reason
+    if folder is not None:
+        fields["plan_file"] = str(Path(folder) / FILE_NAME)
+    return lib.append(build.dir, fields)
+
+
+def _cmd_approve(args):
+    _refuse_agents()
+    if args.by != OWNER:
+        raise Problem("only the owner can approve a contract: use --by owner (got %s). Nothing was written."
+                      % json.dumps(args.by))
+    if not _text(args.note):
+        raise Problem("an approval needs --note saying what the owner read and agreed to. Nothing was written.")
+    folder = plan_folder(os.getcwd(), args.plan)
+    data, problems = _load_checked(folder)
+    if problems:
+        sys.stderr.write("factory: the contracts have problems, so nothing was approved:\n")
+        for text in problems:
+            sys.stderr.write("  - %s\n" % text)
+        return lib.EXIT.NO
+    items = contract_list(data)
+    goals = args.goals or [c.get("goal") for c in items]
+    hashes = {}
+    for goal in goals:
+        item = find_contract(items, goal)
+        if item is None:
+            raise Problem("there is no contract for %s. Nothing was written." % goal)
+        hashes[goal] = contract_hash(item)
+    build = lib.select_build(args.build)
+    _decide(build, "approved", OWNER, hashes, note=args.note, folder=folder)
+    print("factory: the owner approved %d contract%s: %s" % (len(hashes), "" if len(hashes) == 1 else "s",
+                                                           ", ".join(sorted(hashes))))
+    return lib.EXIT.OK
+
+
+def _cmd_waive(args):
+    _refuse_agents()
+    if args.by != OWNER:
+        raise Problem("only the owner can waive a contract (got --by %s). Nothing was written." % json.dumps(args.by))
+    if not _text(args.reason):
+        raise Problem("a waiver needs --reason saying why this goal cannot be checked for real yet. "
+                      "Nothing was written.")
+    folder = plan_folder(os.getcwd(), args.plan)
+    items = contract_list(load_contracts(folder))
+    item = find_contract(items, args.goal)
+    criteria = plan_criteria(folder) or []
+    if item is None and args.goal not in criteria:
+        raise Problem("the plan has no goal %s. Nothing was written." % args.goal)
+    build = lib.select_build(args.build)
+    _decide(build, "waived", OWNER, {args.goal: contract_hash(item) if item else None}, reason=args.reason,
+            folder=folder)
+    print("factory: %s is marked not checked for real. Reason: %s" % (args.goal, args.reason))
+    return lib.EXIT.OK
+
+
+def _cmd_run(args):
+    import runner
+    folder = plan_folder(os.getcwd(), args.plan)
+    data, problems = _load_checked(folder)
+    item = find_contract(contract_list(data), args.goal)
+    if item is None:
+        raise Problem("there is no contract for %s" % args.goal, lib.EXIT.NO)
+    own = check_one(item)
+    if own:
+        raise Problem("the contract for %s has problems: %s" % (args.goal, " | ".join(own)), lib.EXIT.NO)
+    build = lib.select_build(args.build)
+    repo = Path(os.getcwd())
+    try:
+        meta = json.loads((build.dir / "build.json").read_text(encoding="utf-8"))
+        if isinstance(meta.get("repo"), str) and Path(meta["repo"]).is_dir():
+            repo = Path(meta["repo"])
+    except (OSError, ValueError, AttributeError):
+        pass
+    cfg = lib.lenient_config(repo)
+    result = runner.run_contract(item, args.commit, args.mode, {}, None, repo=repo, build_dir=build.dir,
+                                 settings=cfg)
+    if args.json:
+        print(json.dumps(result, sort_keys=True, default=str))
+    else:
+        print("factory: %s, %s run: %s. %s" % (args.goal, args.mode, runner.OUTCOME_PLAIN[result["outcome"]],
+                                               result["reason"]))
+        print("Evidence: %s (sealed). %s" % (build.dir / result["manifest"], "; ".join(result["labels"])))
+    return {"pass": lib.EXIT.OK, "fail": lib.EXIT.NO}.get(result["outcome"], lib.EXIT.MISSING)
+
+
+def _parser():
+    p = _Parser(prog="factory contracts", add_help=False, allow_abbrev=False)
+    sub = p.add_subparsers(dest="action", parser_class=_Parser)
+    check = sub.add_parser("check", allow_abbrev=False)
+    check.add_argument("where", nargs="?")
+    check.add_argument("--json", action="store_true")
+    show = sub.add_parser("show", allow_abbrev=False)
+    show.add_argument("where", nargs="?")
+    show.add_argument("--build")
+    approve = sub.add_parser("approve", allow_abbrev=False)
+    approve.add_argument("goals", nargs="*")
+    approve.add_argument("--by", required=True)
+    approve.add_argument("--note")
+    approve.add_argument("--plan")
+    approve.add_argument("--build")
+    waive = sub.add_parser("waive", allow_abbrev=False)
+    waive.add_argument("goal")
+    waive.add_argument("--reason")
+    waive.add_argument("--by", default=OWNER)
+    waive.add_argument("--plan")
+    waive.add_argument("--build")
+    run = sub.add_parser("run", allow_abbrev=False)
+    run.add_argument("goal")
+    run.add_argument("--commit", default="HEAD")
+    run.add_argument("--mode", default="normal")
+    run.add_argument("--plan")
+    run.add_argument("--build")
+    run.add_argument("--json", action="store_true")
+    return p
+
+
+def main(argv):
+    argv = list(argv)
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print("usage: %s\n\n%s" % (USAGE, HELP))
+        return lib.EXIT.OK if argv else lib.EXIT.USAGE
+    try:
+        args = _parser().parse_args(argv)
+        handler = {"check": _cmd_check, "show": _cmd_show, "approve": _cmd_approve, "waive": _cmd_waive,
+                   "run": _cmd_run}.get(args.action)
+        if handler is None:
+            raise Problem("contracts does not know %s (use check, show, approve, waive or run)" % argv[0])
+        return handler(args)
+    except Problem as exc:
+        sys.stderr.write("factory: %s\n" % exc)
+        return exc.code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
