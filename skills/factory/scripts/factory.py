@@ -59,6 +59,7 @@ COMMAND_HELP = (
     ("rules", "list the rules the kit enforces"),
     ("guard", "block edits outside a piece's files"),
     ("bootstrap", "check the pieces built by hand: run-check, audit"),
+    ("services", "check the outside services the gateway carries"),
 )
 # One fixed table from command to file. A part that is not built yet says so, and a file added
 # later is found without changing this file (G0.2).
@@ -68,6 +69,7 @@ SEAMS = {
     "roles": "roles", "lock": "lock", "conform": "conform", "notice": "notices",
     "rules": "rules", "guard": "guard", "bootstrap": "bootstrap",
 }
+SEAMS["services"] = "gateway"
 # Help for the engine commands, printed by factory itself: asking for help never runs a command.
 SEAM_HELP = {
     "graph": ("factory graph check [plan folder or GRAPH.yaml] [--json]",
@@ -98,6 +100,11 @@ SEAM_HELP = {
     "bootstrap": ("factory bootstrap run-check <piece> --round N | audit [--before <piece>] | tests-first",
                   "Checks for pieces that were built by hand."),
 }
+SEAM_HELP["services"] = (
+    "factory services check [--connect] [--json]",
+    "List each outside service in the settings: whether the gateway can carry it (anything it cannot carry "
+    "is listed as not routed), where its key comes from and whether it is there, and its call limit. "
+    "--connect also makes a real connection to each one, without the key.")
 
 MODULES = {
     "run": ("agents", "agents.py"), "step": ("agents", "agents.py"), "wait": ("agents", "agents.py"),

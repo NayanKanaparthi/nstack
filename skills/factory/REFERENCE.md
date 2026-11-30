@@ -89,6 +89,33 @@ Engine commands (this release): `graph check`, `next`, `loop`, `start`, `drive`,
 
 `factory finish` closes a build: `factory finish --build demo/alpha` names the build (without it, the newest one), `--leftover B2="not needed after all"` gives a reason for each call or piece you leave open on purpose (repeat it for more than one), and `--plain "..."` sets the one plain sentence shown for the close. An open question to you can never be a leftover. The summary writer (`factory plain`, which the driver starts in the background) is not build work, so its calls never keep a build from closing; a summary call still open past its time limit is closed as timed out. When something is still open and has no reason, the command prints what is open, writes nothing and exits with 1. It does not refuse when `factory check` fails; run `factory check` first. [on trust]
 
+### Outside services (the gateway)
+
+A project that calls an outside service (a model provider or any web API) can declare it under `services` in `factory.json`. When Factory runs a check it starts a small gateway on this computer for that run: the project gets a local address in the environment variable you name, the gateway adds your real key and forwards each call to the real service over a verified secure connection, and it writes one line per call with the service's own request id. The project never receives the key.
+
+```json
+"services": {
+  "model": {
+    "upstream": "https://api.example.com",
+    "base_url_env": "MODEL_BASE_URL",
+    "key": {"from_env": "EXAMPLE_API_KEY"},
+    "key_header": "authorization", "key_prefix": "Bearer ",
+    "request_id_header": "x-request-id",
+    "usage": "openai",
+    "limit": {"calls": 40}
+  }
+}
+```
+
+- `key` says where to read the key: `{"from_env": "NAME"}` or `{"from_file": "~/.config/example/key"}`. A key typed into the settings is refused, and so is a key file inside the project folder.
+- `limit.calls` (and optionally `limit.tokens`, counted from the usage numbers the service reports) is shared by every run of the build. When it is reached, the gateway answers 429 and writes a "limit reached" line. A run that would forward calls does not start without a call limit.
+- `request_id_header` names the header the service uses for its request id. When the service sends none, the record says so (null); the gateway never makes one up.
+- Plain `http` is accepted only for an address on this computer. `ca_file` adds a certificate to trust for that service. `pinned_certificate: true` marks a service that cannot be carried.
+
+`factory services check` lists each service: whether the gateway can carry it (anything that is not http or https, or that pins its certificate, is listed as "not routed"), where its key comes from and whether it is there, and its limit. `--connect` also makes a real connection to each service, without the key. `--json` prints the same as data.
+
+Known limits of the gateway: nothing on this computer stops project code from calling a service directly instead of through the given address; a streamed reply, or one that is not JSON, is passed through unchanged in the "wrong reply" runs, and that run counts as "couldn't tell"; the changed sentence used in those runs comes from a short list in the kit.
+
 ## Dashboard
 
 `factory dashboard` opens the board in your browser: what needs you first, one plain sentence about where the build is, the plan as stages, and a card for every piece. Select a card to see what each attempt did. It reads the same logs as `factory status`, from the Factory home (`$FACTORY_HOME`, or `~/.factory`), and it updates by itself while agents work: every 3 seconds while a build is moving, every 10 seconds when it is quiet (both numbers are the author's picks). Leave it open next to your session.
