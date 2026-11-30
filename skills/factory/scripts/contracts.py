@@ -477,13 +477,63 @@ def plan_notes(data, pieces):
 
 
 def plan_pieces(folder):
-    """The plan's pieces as {"id", "owns_files", "criteria"}, or [] when there is no GRAPH.yaml."""
+    """The plan's pieces as {"id", "owns_files", "criteria", "test_files"}, or [] when there is no GRAPH.yaml."""
     try:
         text = (Path(folder) / "GRAPH.yaml").read_text(encoding="utf-8")
     except OSError:
         return []
     return [{"id": p["id"], "owns_files": list(p["lists"].get("owns_files") or []),
-             "criteria": list(p["lists"].get("criteria") or [])} for p in _sched().parse_pieces(text)]
+             "criteria": list(p["lists"].get("criteria") or []),
+             "test_files": list(p["lists"].get("test_files") or [])} for p in _sched().parse_pieces(text)]
+
+
+def small_code_warnings(data, pieces, repo, folder=None):
+    """Plan-time warnings: a goal whose files, as they are now, give Factory fewer than the needed breaks.
+
+    The files are the contract's subject.files, else the piece's owned files when the piece has one goal.
+    Goals whose files do not exist yet, or whose contract does not ask for breaks, are left out."""
+    import mutate
+    if repo is None:
+        return []
+    owner_of = {}
+    for piece in pieces or []:
+        for goal in piece.get("criteria") or []:
+            owner_of.setdefault(goal, piece)
+    warnings = []
+    for item in contract_list(data):
+        if not isinstance(item, dict) or (item.get("faults") or {}).get("code_break") != "fail":
+            continue
+        goal = item.get("goal")
+        piece = owner_of.get(goal) or {}
+        subject = item.get("subject") if isinstance(item.get("subject"), dict) else {}
+        files = subject.get("files") if isinstance(subject.get("files"), list) else None
+        if not files and len(piece.get("criteria") or []) == 1:
+            files = piece.get("owns_files")
+        files = [f for f in files or [] if isinstance(f, str)]
+        if not files:
+            continue
+        exclude = list(piece.get("test_files") or []) + contract_files(item, repo)
+        if folder is not None:
+            try:
+                exclude.append((Path(folder) / FILE_NAME).resolve().relative_to(Path(repo).resolve()).as_posix())
+            except ValueError:
+                pass
+        try:
+            report = mutate.survey(files, repo, exclude=exclude)
+        except (OSError, ValueError):
+            continue
+        used = [row["file"] for row in report["files"] if row["status"] == "used"]
+        if not used:
+            continue
+        count = len(mutate.generate(files, repo, seed="plan", limit=None, exclude=exclude))
+        if count < lib.BREAKS_MIN_VALID:
+            warnings.append(
+                "%s: the code for this goal is too small for Factory to test the check: add the goal's other files to "
+                "subject.files, or waive the break check for this goal with a reason (Factory can make %d break%s "
+                "in %s now, and needs at least %d; to waive, set faults.code_break to \"n/a\" and say why in "
+                "faults.faults_note)" % (goal, count, "" if count == 1 else "s", ", ".join(used),
+                                         lib.BREAKS_MIN_VALID))
+    return warnings
 
 
 def project_root(folder):
@@ -749,9 +799,11 @@ def _build_or_none(build_arg):
 def _cmd_check(args):
     folder = plan_folder(os.getcwd(), args.where)
     data, problems = _load_checked(folder)
+    warnings = small_code_warnings(data, plan_pieces(folder), project_root(folder), folder) if not problems else []
     if args.json:
         print(json.dumps({"ok": not problems, "problems": problems, "notes": plan_notes(data, plan_pieces(folder)),
-                          "goals": [c.get("goal") for c in contract_list(data)]}, sort_keys=True))
+                          "warnings": warnings, "goals": [c.get("goal") for c in contract_list(data)]},
+                         sort_keys=True))
     if problems:
         sys.stderr.write("factory: the contracts have %d problem%s:\n" % (len(problems), "" if len(problems) == 1 else "s"))
         for text in problems:
@@ -763,6 +815,8 @@ def _cmd_check(args):
               % (count, "" if count == 1 else "s"))
         for text in plan_notes(data, plan_pieces(folder)):
             print("factory: note: %s" % text)
+        for text in warnings:
+            print("factory: warning: %s" % text)
     return lib.EXIT.OK
 
 

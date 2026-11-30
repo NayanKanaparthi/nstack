@@ -172,8 +172,18 @@ class Operators(unittest.TestCase):
         self.assertIn("language", report["files"][0]["reason"])
 
 
+TEXT_OPS = {"string", "regex"}
+
+
+def _code(mutants):
+    """The breaks that change code. The string and regex breaks change a literal's text on purpose."""
+    return [m for m in mutants if m["operator"] not in TEXT_OPS]
+
+
 class StringsAndComments(unittest.TestCase):
-    """(d) strings, comments and template literals are not changed."""
+    """(d) comments are never changed, and code breaks never treat the text inside strings, template
+    literals or regexes as code. The string and regex breaks (test_v3_breaks_small_code) change only the
+    inside of one literal and keep its quotes."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="fx-a3-str-")
@@ -183,8 +193,8 @@ class StringsAndComments(unittest.TestCase):
         self._tmp.cleanup()
 
     def _assert_only_code_changed(self, mutants, protected):
-        """Each mutant must leave every protected piece of text on its line exactly as it was."""
-        for m in mutants:
+        """Each code break must leave every protected piece of text on its line exactly as it was."""
+        for m in _code(mutants):
             for text in protected:
                 if text in m["before"]:
                     self.assertIn(text, m["after"] if m["operator"] != "delete-line" else text,
@@ -209,7 +219,10 @@ class StringsAndComments(unittest.TestCase):
         self.assertEqual([m for m in got if m["line"] in (1, 9, 10, 11)], [], "docstrings are text")
         for line in (5, 6, 7):
             ops = {m["operator"] for m in got if m["line"] == line}
-            self.assertEqual(ops - {"delete-line"}, set(), "line %d: %s" % (line, ops))
+            self.assertEqual(ops - {"delete-line"} - TEXT_OPS, set(), "line %d: %s" % (line, ops))
+        for m in got:
+            if m["operator"] in TEXT_OPS and m["line"] == 5:
+                self.assertTrue(m["after"].endswith("  # c == d and True"), "a comment is never changed")
         self._assert_only_code_changed(got, ["'a < b or 1 + 2'", "# c == d and True", 'rb"x > 1"',
                                              'f"{a + b} and {a == b}"'])
 
@@ -228,7 +241,11 @@ class StringsAndComments(unittest.TestCase):
             }
             ''')
         got = _all(self.root, ["s.js"])
-        self.assertEqual([m for m in got if m["line"] in (1, 2, 3, 4, 6, 7, 8, 9)], [])
+        self.assertEqual([m for m in got if m["line"] in (1, 2, 3, 4)], [], "comments are never changed")
+        self.assertEqual([m for m in _code(got) if m["line"] in (6, 7, 8, 9)], [])
+        for m in got:
+            if m["operator"] in TEXT_OPS:
+                self.assertEqual(m["before"].split("=")[0], m["after"].split("=")[0], m["description"])
         self.assertIn(("comparison", "  return a !== b;"), _pairs(got, line=10))
 
     def test_go_ruby_java_strings(self):
@@ -267,13 +284,16 @@ class StringsAndComments(unittest.TestCase):
             }
             ''')
         go = _all(self.root, ["s.go"])
-        self.assertEqual([m for m in go if m["line"] in (3, 5, 6, 7)], [])
-        self.assertEqual({m["operator"] for m in go if m["line"] == 8}, {"arithmetic"})
+        self.assertEqual([m for m in go if m["line"] in (3, 5, 6)], [], "comments and raw text are not changed")
+        self.assertEqual(_code([m for m in go if m["line"] == 7]), [])
+        self.assertEqual({m["operator"] for m in _code(go) if m["line"] == 8}, {"arithmetic", "return-value"})
         rb = _all(self.root, ["s.rb"])
-        self.assertEqual([m for m in rb if m["line"] in (1, 3, 5, 6, 7, 8)], [], [m["description"] for m in rb])
+        self.assertEqual([m for m in rb if m["line"] in (1, 5, 6, 7, 8)], [], [m["description"] for m in rb])
+        self.assertEqual(_code([m for m in rb if m["line"] == 3]), [], "code inside #{...} is left alone")
+        self.assertEqual([m["after"] for m in rb if m["line"] == 3], ['  s = "_#{a + 1} and true"'])
         java = _all(self.root, ["S.java"])
-        self.assertEqual([m for m in java if m["line"] in (2, 4, 5, 6)], [])
-        self.assertEqual({m["operator"] for m in java if m["line"] == 7}, {"arithmetic"})
+        self.assertEqual([m for m in java if m["line"] in (2, 4, 5, 6)], [], "comments and text blocks")
+        self.assertEqual({m["operator"] for m in _code(java) if m["line"] == 7}, {"arithmetic", "return-value"})
 
 
 class Filters(unittest.TestCase):

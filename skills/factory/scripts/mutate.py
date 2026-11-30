@@ -2,8 +2,13 @@
 """mutate: Factory's own small, deliberate breaks (SPEC section 5), as a library plus `factory breaks preview`.
 
 Why: a check an agent wrote can pass without testing anything. Factory makes small breaks in the code a
-piece owns (flip a comparison, change a number, remove a line), runs the goal's check against each one,
-and counts how many the check notices. A check that misses most breaks does not test the behaviour.
+piece owns (flip a comparison, change a number, remove a line, return an empty value, change a piece of
+text or a regex, remove one call from a chain, swap two arguments, move an index), runs the goal's check
+against each one, and counts how many the check notices. A check that misses most breaks does not test
+the behaviour.
+
+Kinds of break (the `operator` of a mutant): comparison, boolean, logic, arithmetic (+ and -, * and /),
+number, negate-if, delete-line, return-value, string, regex, chain-call, argument-swap, index, slice.
 
 Python 3.9, standard library only. Text level, no parsers: Python, JavaScript, TypeScript, Go, Ruby, Java.
 
@@ -41,9 +46,39 @@ What it cannot do (written down on purpose)
   statement only when its brackets balance and the lines around it end a statement). Nested scopes
   are not tracked. In Go, removing a line can leave a variable unused, which stops the build; such
   breaks are thrown out by classify(), not counted.
-- `<` and `>` are flipped only with a space on both sides, so generics and tags are never touched, and
-  so is `a<b` written without spaces. `+` and `-` likewise. Shifts, ranges, `is`, `in`, `??` and
-  bit operators are not changed.
+- `<`, `>`, `+`, `-`, `*` and `/` are changed with a space on both sides, or with an operand directly on
+  both sides (`a<b`). In TypeScript and Java an unspaced `<` or `>` is left alone when the line also has
+  the other one or a capital letter follows (generics); lines that look like markup (JSX) are left alone;
+  arrows, `++`, `--`, `**`, `//`, shifts and Go's `<-` are never changed. Ranges, `is`, `in`, `??`, `%`
+  and bit operators are not changed.
+- Return values: `return x` becomes an empty value of the same kind, guessed from the text in Python,
+  JavaScript and Ruby (text, number, true/false, list; else None, null or nil), taken from the declared
+  return type in Go, Java and TypeScript (Go and Java returns of unknown type are left alone). Returns of
+  several values in Python, Ruby and JavaScript, and returns that are already empty, are left alone.
+  Implicit returns (Ruby's last line, arrow functions without braces) are not changed.
+- Text: a non-empty literal on one line gets its first character changed (or `_` put in front when it
+  starts with a format or escape character). Never changed: import, require and module paths, Go import
+  blocks, keys (`{"k": v}`, `x["k"]`, `.get("k")`, `getattr(o, "k")`, `"k" in d`, Ruby `"k" =>`), file
+  paths given to open and path calls, text that is a URL, a path, a MIME type, an HTTP method or an
+  encoding name, settings such as encoding, log, print and error messages, docstrings and other strings
+  standing alone on a line, triple-quoted strings, Java text blocks, Go raw strings, TypeScript literal
+  types. Keys are found by these patterns only: a key built in another way may change.
+- Regexes: JavaScript and Ruby regex literals, and strings passed straight to a regex call (Python re,
+  RegExp, Go regexp, Java Pattern, matches, replaceAll and split, Ruby Regexp.new). `+` becomes `{2,}`,
+  `*` becomes `+`, `?` and counts are dropped, a character class is turned around, the digit, word and
+  space classes swap with their opposites, an anchor or one alternative is dropped, the g or i flag is
+  dropped. Strings with backslashes are only changed when they are raw (Python r"", Go backquotes). Each
+  change is checked with Python's regex engine when it can read the pattern; other flavours rely on the
+  edit rules.
+- A chain call is removed only when it keeps the kind of value (trim, lower, replace, filter, ...) or is
+  the last call of the chain, never from a module or class name (`re.sub`, `Math.max`), and never when it
+  is a conversion (encode, decode, toString, to_s).
+- Argument swaps: two simple arguments (names, numbers, strings), never for declarations, comparisons
+  such as max and min, lookups, type names or class names.
+- Index moves (`x[i]` to `x[i + 1]`) only for names that look like positions (i, j, n, idx, pos, start,
+  ...); slice bounds and slice, substring and subList arguments for any name.
+- Equivalent breaks still exist (removing `.trim()` before a regex that drops spaces anyway changes
+  nothing); they survive and count against the check.
 - Stale builds: apply() moves the file's modified time forward so Python's compiled files and
   make-style tools see the change; other build caches are the runner's job, so apply() always
   answers needs_rebuild=True and Phase B must run the build command after it.
@@ -453,6 +488,7 @@ def _ops_on_line(line, san, language):
         new = ("-" if old[0] == "+" else "+") + old[1:]
         out.append((m.start(1), "arithmetic", _replace(line, m.start(1), m.end(1), new),
                     "swap `%s` for `%s`" % (old, new)))
+    out.extend(_tight_ops(line, san, language))
     for m in _NUMBER.finditer(san):
         old = m.group(1)
         if len(old) > 1 and old.startswith("0"):
@@ -549,6 +585,1007 @@ def _negate_if(line, san, language):
             return None
         return (m.end(), "negate-if", line[:m.end()] + "!(" + cond + ")" + line[m.end() + len(cond):], what)
     return None
+
+
+# ---------------------------------------------------------------------------
+# operators written without spaces, and * with /
+# ---------------------------------------------------------------------------
+
+_TIGHT_CMP = re.compile(r"(?<=[\w)\]])(<|>)(?=[\w(])")
+_TIGHT_ARITH = re.compile(r"(?<=[\w)\]])([+-]=?)(?=[\w(])")
+_MULDIV = re.compile(r"(?<=[\w)\]])([ \t]*)([*/])([ \t]*)(?=[\w(])")
+_NUMBER_TAIL = re.compile(r"(?:^|[^\w.$])\d[\d_]*(?:\.\d*)?[eE]$")
+
+
+def _looks_like_markup(san):
+    return "</" in san or "/>" in san
+
+
+def _tight_ops(line, san, language):
+    """`a<b`, `a+b`, `a*b` and `a / b`: operators between two operands, never generics, arrows or `++`."""
+    out = []
+    first = _FIRST_WORD.match(san)
+    first = first.group(1) if first else ""
+    generic = language in ("typescript", "java")
+    if not _looks_like_markup(san) and not (language == "ruby" and first == "class"):
+        for m in _TIGHT_CMP.finditer(san):
+            old, pos = m.group(1), m.start(1)
+            if generic and old == "<" and (">" in san[pos + 1:] or san[pos + 1:pos + 2].isupper()):
+                continue
+            if generic and old == ">" and "<" in san[:pos]:
+                continue
+            new = _CMP_FLIP[old]
+            out.append((pos, "comparison", _replace(line, pos, pos + 1, new),
+                        "flip the comparison `%s` to `%s`" % (old, new)))
+    for m in _TIGHT_ARITH.finditer(san):
+        old, pos = m.group(1), m.start(1)
+        if not _prev_operand(san, pos) or _NUMBER_TAIL.search(san[:pos]):
+            continue
+        new = ("-" if old[0] == "+" else "+") + old[1:]
+        out.append((pos, "arithmetic", _replace(line, pos, pos + len(old), new),
+                    "swap `%s` for `%s`" % (old, new)))
+    for m in _MULDIV.finditer(san):
+        if bool(m.group(1)) != bool(m.group(3)):
+            continue
+        old, pos = m.group(2), m.start(2)
+        if not _prev_operand(san, m.start(1)):
+            continue
+        new = "/" if old == "*" else "*"
+        out.append((pos, "arithmetic", _replace(line, pos, pos + 1, new), "swap `%s` for `%s`" % (old, new)))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# what a file knows about itself: imported names, Go import blocks, declared return types
+# ---------------------------------------------------------------------------
+
+_KNOWN_MODULES = {
+    "Math", "JSON", "Object", "Array", "Number", "String", "Date", "Promise", "Reflect", "Symbol", "console",
+    "process", "window", "document", "path", "fs", "os", "re", "sys", "json", "math", "time", "datetime",
+    "random", "itertools", "functools", "collections", "shutil", "subprocess", "logging", "strings", "fmt",
+    "regexp", "strconv", "errors", "bytes", "sort", "filepath", "http", "url", "util", "crypto",
+}
+_GO_NUMBERS = {"int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
+               "float32", "float64", "byte", "rune", "complex64", "complex128"}
+_JAVA_NUMBERS = {"int", "long", "short", "byte", "double", "float"}
+_JAVA_NOT_TYPES = {"return", "new", "else", "throw", "case", "if", "while", "for", "switch", "catch", "try", "do",
+                   "yield", "assert", "await", "package", "import"}
+_JAVA_SIGNATURE = re.compile(
+    r"^\s*(?:(?:public|private|protected|static|final|synchronized|abstract|native|default|strictfp)\s+)*"
+    r"(?:<[^>]*>\s+)?([\w.$]+(?:<.*>)?(?:\[\])*)\s+([A-Za-z_$][\w$]*)\s*\(")
+_TS_RETURN = re.compile(r"\)\s*:\s*([^{};]+?)\s*(?:\{|=>)\s*$")
+
+
+def _go_zero(kind):
+    kind = kind.strip()
+    if kind == "string":
+        return '""'
+    if kind in _GO_NUMBERS:
+        return "0"
+    if kind == "bool":
+        return "false"
+    if kind in ("error", "any") or kind.startswith(("*", "[]", "map[", "chan ", "func", "interface")):
+        return "nil"
+    return None
+
+
+def _go_result(san):
+    """The zero values a Go func on this line returns ('"", nil'), "" for none, None when unknown."""
+    m = re.match(r"^\s*(?:\}\s*)?(?:[\w.]+\s*(?::=|=)\s*)?(?:go\s+|defer\s+)?func\b\s*", san)
+    if not m:
+        m = re.search(r"\bfunc\s*(?=\()", san)
+        if not m:
+            return False
+    starts = [m.end()]
+    receiver = _match_close(san, m.end()) if san[m.end():m.end() + 1] == "(" else None
+    if receiver is not None and re.match(r"\(\s*\w+\s+\*?[\w.]+\s*\)\s*[A-Za-z_]", san[m.end():]):
+        starts.insert(0, receiver + 1)  # after a method's receiver, else an anonymous func
+    for pos in starts:
+        found = _go_signature(san, pos)
+        if found is not False:
+            return found
+    return False
+
+
+def _go_signature(san, pos):
+    name = re.match(r"\s*[A-Za-z_]\w*", san[pos:])
+    if name:
+        pos += name.end()
+    if san[pos:pos + 1] == "[":
+        close = _match_close(san, pos, "[", "]")
+        if close is None:
+            return None
+        pos = close + 1
+    while pos < len(san) and san[pos] in " \t":
+        pos += 1
+    if san[pos:pos + 1] != "(":
+        return False
+    close = _match_close(san, pos)
+    brace = san.rfind("{")
+    if close is None or brace < close:
+        return None
+    result = san[close + 1:brace].strip()
+    if not result:
+        return ""
+    if result.startswith("("):
+        parts = _split_top(result[1:-1])
+    else:
+        parts = [result]
+    zeros = []
+    for part in parts:
+        words = part.strip().split(None, 1)
+        if not words:
+            return None
+        named = len(words) == 2 and _go_zero(words[0]) is None and not words[0].startswith(("chan", "map", "func"))
+        zero = _go_zero(words[-1] if named else part)
+        if zero is None:
+            return None
+        zeros.append(zero)
+    return ", ".join(zeros)
+
+
+def _java_result(san):
+    m = _JAVA_SIGNATURE.match(san)
+    if not m or m.group(1) in _JAVA_NOT_TYPES or m.group(2) in _JAVA_NOT_TYPES or "=" in san[:m.start(2)]:
+        return False
+    kind = m.group(1)
+    if kind == "void":
+        return ""
+    if kind == "String":
+        return '""'
+    if kind in _JAVA_NUMBERS:
+        return "0"
+    if kind == "boolean":
+        return "false"
+    if kind == "char":
+        return None
+    return "null"
+
+
+def _ts_result(san):
+    m = _TS_RETURN.search(san)
+    if not m:
+        if re.search(r"\bfunction\b|=>\s*\{?\s*$", san):
+            return None
+        return False
+    kind = m.group(1).strip()
+    if kind == "string":
+        return '""'
+    if kind == "number":
+        return "0"
+    if kind == "boolean":
+        return "false"
+    if kind.endswith("[]") or kind.startswith(("Array<", "ReadonlyArray<")):
+        return "[]"
+    if kind in ("void", "never", "undefined") or kind.startswith("Promise<"):
+        return None
+    return "null"
+
+
+def _split_top(text, sep=","):
+    """Split at `sep` outside brackets; offsets kept by returning the raw parts."""
+    parts, depth, last = [], 0, 0
+    for k, ch in enumerate(text):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == sep and depth == 0:
+            parts.append(text[last:k])
+            last = k + 1
+    parts.append(text[last:])
+    return parts
+
+
+def _names_in(text):
+    return {w for w in re.findall(r"[A-Za-z_$][\w$]*", text) if w not in ("as", "type", "from", "import")}
+
+
+def _file_context(infos, language):
+    """Per file: names that are modules (never a chain's receiver), Go import blocks, return types."""
+    modules = set(_KNOWN_MODULES)
+    import_block = [False] * len(infos)
+    ret = [None] * len(infos)
+    in_import = False
+    current = None
+    for index, info in enumerate(infos):
+        san, line = info["san"], info["line"]
+        if language == "python":
+            m = re.match(r"^\s*import\s+(.+)$", san)
+            if m:
+                for part in m.group(1).split(","):
+                    words = part.split()
+                    if words:
+                        modules.add(words[-1] if "as" in words else words[0].split(".")[0])
+            m = re.match(r"^\s*from\s+\S+\s+import\s+(.+)$", san)
+            if m:
+                modules |= _names_in(m.group(1))
+        elif language in ("javascript", "typescript"):
+            m = re.match(r"^\s*import\s+(.*?)\s+from\b", san)
+            if m:
+                modules |= _names_in(m.group(1))
+            m = re.match(r"^\s*(?:const|let|var)\s+(.+?)\s*=\s*require\s*\(", san)
+            if m:
+                modules |= _names_in(m.group(1))
+        elif language == "go":
+            stripped = san.strip()
+            if re.match(r"^import\s*\($", stripped):
+                in_import = True
+                import_block[index] = True
+                continue
+            if in_import:
+                import_block[index] = True
+                if stripped.startswith(")"):
+                    in_import = False
+            if in_import or stripped.startswith("import"):
+                import_block[index] = True
+                m = re.search(r"(?:([A-Za-z_]\w*)\s+)?\"([^\"]+)\"", line)
+                if m:
+                    modules.add(m.group(1) or m.group(2).rsplit("/", 1)[-1])
+        elif language == "java":
+            m = re.match(r"^\s*import\s+(?:static\s+)?([\w.]+)\s*;", san)
+            if m:
+                modules.add(m.group(1).rsplit(".", 1)[-1])
+        found = False
+        if language == "go":
+            found = _go_result(san)
+        elif language == "java":
+            found = _java_result(san)
+        elif language == "typescript":
+            found = _ts_result(san)
+        if found is not False:
+            current = found
+        ret[index] = current
+    return {"modules": modules, "import_block": import_block, "ret": ret}
+
+
+# ---------------------------------------------------------------------------
+# return values
+# ---------------------------------------------------------------------------
+
+_EMPTY_VALUES = {"None", "null", "undefined", "nil", '""', "''", "``", "0", "0.0", "[]", "{}", "()", "false",
+                 "False", "b''", 'b""', "new ArrayList<>()", "List.of()", "Collections.emptyList()",
+                 "Optional.empty()", "void 0"}
+_STRING_CALLS = {
+    "strip", "lstrip", "rstrip", "lower", "upper", "title", "capitalize", "casefold", "swapcase", "join", "replace",
+    "format", "ljust", "rjust", "center", "zfill", "trim", "trimStart", "trimEnd", "toLowerCase", "toUpperCase",
+    "toLocaleLowerCase", "toLocaleUpperCase", "replaceAll", "padStart", "padEnd", "toString", "toFixed", "repeat",
+    "normalize", "substring", "substr", "charAt", "toISOString", "stringify", "encodeURIComponent",
+    "decodeURIComponent", "downcase", "upcase", "gsub", "sub", "squeeze", "chomp", "chop", "to_s", "str", "String",
+    "dumps", "Sprintf", "sprintf",
+}
+_NUMBER_CALLS = {"len", "length", "size", "count", "indexOf", "lastIndexOf", "findIndex", "int", "float", "round",
+                 "abs", "sum", "floor", "ceil", "parseInt", "parseFloat", "Number", "to_i", "to_f", "trunc"}
+_LIST_CALLS = {"split", "map", "filter", "sorted", "list", "keys", "values", "entries", "flatMap", "splitlines",
+               "findall", "to_a", "select", "reject", "sort_by", "uniq", "compact", "flatten", "from", "tolist"}
+_BOOL_CALLS = {"startswith", "endswith", "isdigit", "isalpha", "isalnum", "isspace", "islower", "isupper",
+               "includes", "startsWith", "endsWith", "has", "test", "some", "every", "isinstance", "hasattr",
+               "callable", "any", "all", "isArray", "isNaN", "isFinite", "exists", "contains", "matches",
+               "equals", "isEmpty"}
+_COMPARE_TOP = re.compile(r"===|!==|==|!=|<=|>=|(?<![<>=\-])[<>](?![<>=])|\bnot\b|\bin\b|\bis\b|^!")
+
+
+def _last_name(s):
+    """The name of the call or property an expression ends with (`a.b(c)` gives `b`), or ""."""
+    s = s.rstrip().rstrip("!")
+    if s.endswith(")"):
+        depth = 0
+        for k in range(len(s) - 1, -1, -1):
+            if s[k] == ")":
+                depth += 1
+            elif s[k] == "(":
+                depth -= 1
+                if depth == 0:
+                    s = s[:k].rstrip()
+                    break
+        else:
+            return ""
+    m = re.search(r"([A-Za-z_$][\w$]*)[!?]?$", s)
+    return m.group(1) if m else ""
+
+
+def _top_level(s):
+    """The expression with everything inside brackets blanked, to look for operators at the top."""
+    out, depth = [], 0
+    for ch in s:
+        if ch in "([{":
+            depth += 1
+            out.append(" ")
+        elif ch in ")]}":
+            depth -= 1
+            out.append(" ")
+        else:
+            out.append(ch if depth == 0 else " ")
+    return "".join(out)
+
+
+def _expr_kind(expr, san):
+    """string, bytes, number, bool, list, dict or None: a guess at what a returned expression is."""
+    top = _top_level(san)
+    if _COMPARE_TOP.search(top.strip()):
+        return "bool"
+    if san.startswith("\0"):
+        return "bytes" if re.match(r"^(?:[rR]?[bB]|[bB][rR])['\"]", expr) else "string"
+    if re.fullmatch(r"-?\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?[lLfFdD]?", expr):
+        return "number"
+    if "\0" in top and re.search(r"\+|%", top):
+        return "string"
+    name = _last_name(san)
+    if name in _BOOL_CALLS:
+        return "bool"
+    if name in _STRING_CALLS or san.startswith(("re.sub(", "str(", "String(", "f\0")):
+        return "string"
+    if name in _NUMBER_CALLS:
+        return "number"
+    if re.search(r"(?<=[\w)\]\s])(?:-|\*|/|%)(?=[\w(\s])", top) and not top.lstrip().startswith("-"):
+        return "number"
+    if expr.startswith("[") or name in _LIST_CALLS:
+        return "list"
+    if expr.startswith("{"):
+        return "dict"
+    return None
+
+
+def _empty_for(expr, san, language, declared):
+    if language in ("go", "java"):
+        return declared or None
+    if language == "typescript" and declared:
+        return declared
+    kind = _expr_kind(expr, san)
+    null = {"python": "None", "ruby": "nil"}.get(language, "null")
+    if kind == "string":
+        return '""'
+    if kind == "bytes":
+        return 'b""'
+    if kind == "number":
+        return "0"
+    if kind == "bool":
+        return "False" if language == "python" else "false"
+    if kind == "list":
+        return "[]"
+    if kind == "dict" and language in ("python", "ruby"):
+        return "{}"
+    return null
+
+
+def _expr_end(san, start, language):
+    depth, i, n = 0, start, len(san)
+    while i < n:
+        ch = san[i]
+        if ch == "\x01":
+            break
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif ch == ";" and depth == 0:
+            break
+        elif ch in " \t" and depth == 0 and language == "ruby" and \
+                re.match(r"[ \t]+(if|unless|while|until|rescue)\b", san[i:]):
+            break
+        i += 1
+    if depth != 0:
+        return None
+    end = i
+    while end > start and san[end - 1] in " \t":
+        end -= 1
+    if end == start:
+        return None
+    body = san[start:end]
+    if body.endswith(_ENDS_CONTINUED) or body.endswith(("and", "or", "not")) and language in ("python", "ruby"):
+        return None
+    return end
+
+
+def _return_ops(line, san, language, declared, continues):
+    out = []
+    for m in re.finditer(r"(?<![\w$.])return\b", san):
+        k = m.end()
+        while k < len(san) and san[k] in " \t":
+            k += 1
+        if k == m.end() and san[k:k + 1] not in ("(", "\0", "[", "{"):
+            continue
+        if k >= len(san) or san[k] in ";}\x01":
+            continue
+        end = _expr_end(san, k, language)
+        if end is None or (continues and end == len(san.rstrip(" \t\x01"))):
+            continue
+        expr = line[k:end]
+        if re.sub(r"\s+", "", expr) in _EMPTY_VALUES:
+            continue
+        if language in ("python", "ruby", "javascript", "typescript") and "," in _top_level(san[k:end]):
+            continue  # several values (a tuple): one empty value would only break the unpacking
+        empty = _empty_for(expr, san[k:end], language, declared)
+        if not empty or re.sub(r"\s+", "", empty) == re.sub(r"\s+", "", expr):
+            continue
+        out.append((k, "return-value", line[:k] + empty + line[end:],
+                    "return %s instead of `%s`" % (empty, _short(expr))))
+    return out
+
+
+def _short(text, size=40):
+    text = text.strip()
+    return text if len(text) <= size else text[:size - 3] + "..."
+
+
+# ---------------------------------------------------------------------------
+# removing one call from a chain, swapping two arguments, indexes and slices
+# ---------------------------------------------------------------------------
+
+_NOT_CALLS = {"if", "elif", "for", "while", "switch", "catch", "return", "function", "def", "func", "class", "typeof",
+              "sizeof", "and", "or", "not", "in", "with", "assert", "super", "until", "unless", "when", "case", "lambda",
+              "await", "yield", "throw", "raise", "new", "print", "puts", "else", "do", "try", "match", "fn"}
+_COMMUTATIVE = {"max", "min", "Max", "Min", "hypot", "gcd", "lcm", "isEqual", "equal", "equals", "deepEqual",
+                "strictEqual", "notEqual", "assertEqual", "assertEquals", "assertNotEqual", "eq", "is", "Equal",
+                "DeepEqual", "union", "intersection", "fmax", "fmin", "isclose", "same"}
+_BUILTIN_TYPES = {"list", "dict", "tuple", "set", "frozenset", "float", "int", "type", "Exception", "None", "nil",
+                  "null", "undefined"}
+_SAME_KIND_CALLS = {  # calls that give back the same kind of value, so removing one keeps the chain working
+    "strip", "lstrip", "rstrip", "lower", "upper", "title", "capitalize", "casefold", "swapcase", "replace", "trim",
+    "trimStart", "trimEnd", "trimLeft", "trimRight", "toLowerCase", "toUpperCase", "toLocaleLowerCase",
+    "toLocaleUpperCase", "replaceAll", "normalize", "padStart", "padEnd", "downcase", "upcase", "gsub", "sub",
+    "squeeze", "chomp", "chop", "reverse", "sort", "filter", "map", "slice", "concat", "uniq", "compact", "flatten",
+    "select", "reject", "sort_by", "distinct", "copy", "ljust", "rjust", "center", "zfill", "expandtabs",
+    "toSorted", "toReversed", "with", "repeat", "substring", "substr", "TrimSpace", "ToLower", "ToUpper",
+}
+_INDEX_NAMES = re.compile(
+    r"^(?:[ijkmnxyz]|ix|idx|index|pos|position|offset|at|start|end|stop|lo|hi|low|high|mid|left|right|cur|"
+    r"count|first|last|num\w*|n_\w+|\w+_(?:i|ix|idx|index|pos|count|n|at|offset|start|end|no|num))$|"
+    r"^\w*(?:Index|Idx|Pos|Offset|Count)$")
+_TYPE_WORDS = {"int", "long", "byte", "char", "short", "float", "double", "boolean", "bool", "String", "string",
+               "number", "str", "bytes", "object", "any", "map", "chan", "func", "rune", "uint", "error"}
+_SLICE_CALL = re.compile(r"\.(slice|substring|substr|subList|subarray)\s*\(")
+
+
+def _ident_before(san, k):
+    """(word, start) for the identifier ending at index k, or (None, None)."""
+    if k < 0 or not (_ident(san[k]) or san[k] == "$"):
+        return None, None
+    start = k
+    while start > 0 and (_ident(san[start - 1]) or san[start - 1] == "$"):
+        start -= 1
+    return san[start:k + 1], start
+
+
+def _chain_ops(line, san, language, modules):
+    out = []
+    for m in re.finditer(r"\.([A-Za-z_$][\w$]*[!?]?)", san):
+        dot, name_end = m.start(), m.end()
+        rec = dot - 1
+        if rec >= 0 and san[rec] in "!?" and language != "ruby":
+            rec -= 1
+        if rec < 0:
+            continue
+        if san[rec] in ")]":
+            after_call = True
+        else:
+            word, start = _ident_before(san, rec)
+            if not word or word[0].isdigit():
+                continue
+            member = start > 0 and san[start - 1] == "."
+            if not member and (word in modules or word[0].isupper() or word in ("super", "self", "this")):
+                continue
+            after_call = member and language == "ruby"
+        if san[name_end:name_end + 1] == "(":
+            close = _match_close(san, name_end)
+            if close is None:
+                continue
+            end = close + 1
+        elif language == "ruby" and m.group(1)[-1] not in "!?" and \
+                re.match(r"\s*$|\s*[.)\],;}]|\s+(?:if|unless|and|or|then)\b|\s*(?:[-+*/<>&|?:]|==|!=)",
+                         san[name_end:]):
+            end = name_end  # a call without brackets, not followed by a block, arguments or `=`
+        else:
+            continue
+        chained = re.match(r"[!?]?\s*\.\s*[A-Za-z_$]", san[end:])
+        if not (after_call or chained):
+            continue
+        if m.group(1).rstrip("!?") in _NO_CHAIN_REMOVE:
+            continue  # a conversion: removing it usually crashes or changes nothing
+        if chained and m.group(1).rstrip("!?") not in _SAME_KIND_CALLS:
+            continue  # a call in the middle that changes the kind of value: removing it only crashes
+        out.append((dot, "chain-call", line[:dot] + line[end:],
+                    "remove the call `%s` from the chain" % _short(line[dot:end])))
+    return out
+
+
+def _simple_arg(text, san):
+    text = text.strip()
+    if not text:
+        return False
+    if re.fullmatch(r"[A-Za-z_$][\w$]*", text):
+        return text not in _NOT_CALLS and text not in ("function", "void")
+    if re.fullmatch(r"-?\d[\d_]*(?:\.\d+)?", text):
+        return True
+    core = san.strip()
+    if core and set(core) == {"\0"}:
+        return not text.startswith(('"""', "'''")) and text[0] in "'\"`/"
+    return False
+
+
+def _swap_ops(line, san, language):
+    out = []
+    for m in re.finditer(r"([A-Za-z_$][\w$]*)[!?]?\(", san):
+        name, open_ = m.group(1), m.end() - 1
+        if name in _NOT_CALLS or name in _COMMUTATIVE or name in _LOOKUPS or name in _QUIET_CALLS:
+            continue
+        before = san[:m.start(1)].rstrip()
+        prev = re.search(r"([A-Za-z_$][\w$]*)$", before)
+        if prev and prev.group(1) in ("def", "function", "func", "fn", "class", "fun"):
+            continue
+        close = _match_close(san, open_)
+        if close is None:
+            continue
+        rest = san[close + 1:].lstrip()
+        if rest.startswith(("{", "=>")) or (language == "python" and rest.startswith(":") and "lambda" not in before):
+            continue
+        inner = san[open_ + 1:close]
+        parts = _split_top(inner)
+        if len(parts) != 2:
+            continue
+        a_start = open_ + 1
+        b_start = a_start + len(parts[0]) + 1
+        spans = []
+        for start, part in ((a_start, parts[0]), (b_start, parts[1])):
+            lead = len(part) - len(part.lstrip())
+            text = part.strip()
+            spans.append((start + lead, start + lead + len(text)))
+        a, b = (line[s:e] for s, e in spans)
+        if any(t in _TYPE_WORDS or t in _BUILTIN_TYPES or t[:1].isupper() for t in (a, b)):
+            continue  # a type or a class name: swapping only crashes
+        if a == b or not _simple_arg(a, san[spans[0][0]:spans[0][1]]) or \
+                not _simple_arg(b, san[spans[1][0]:spans[1][1]]):
+            continue
+        after = line[:spans[0][0]] + b + line[spans[0][1]:spans[1][0]] + a + line[spans[1][1]:]
+        out.append((open_ + 1, "argument-swap", after, "swap the arguments of `%s(%s, %s)`" % (name, _short(a, 20),
+                                                                                             _short(b, 20))))
+    return out
+
+
+def _plus_one(line, start, end):
+    text = line[start:end]
+    return line[:start] + text + " + 1" + line[end:]
+
+
+def _bound_name(text):
+    text = text.strip()
+    return bool(re.fullmatch(r"[A-Za-z_][\w]*", text)) and text not in _TYPE_WORDS and not text[0].isupper() \
+        and text not in _NOT_CALLS and text not in ("None", "nil", "null", "true", "false", "True", "False")
+
+
+def _index_ops(line, san, language):
+    out = []
+    for p, ch in enumerate(san):
+        if ch != "[" or p == 0:
+            continue
+        c = san[p - 1]
+        if _ident(c) or c == "$":
+            word, _start = _ident_before(san, p - 1)
+            if word[0].isdigit() or word in _TYPE_WORDS or word[0].isupper():
+                continue
+        elif c not in ")]":
+            continue
+        close = _match_close(san, p, "[", "]")
+        if close is None or close == p + 1:
+            continue
+        inner = san[p + 1:close]
+        if language in ("python", "go") and ":" in _top_level(inner):
+            parts = _split_top(inner, ":")
+            if len(parts) not in (2, 3) or (language == "go" and len(parts) != 2):
+                continue
+            starts = [p + 1, p + 1 + len(parts[0]) + 1]
+            for which, (start, part) in enumerate(zip(starts, parts[:2])):
+                lead = len(part) - len(part.lstrip())
+                text = part.strip()
+                if not text:
+                    if which == 0:
+                        new = line[:start] + "1" + line[start:]
+                        out.append((start, "slice", new, "start the slice at 1 instead of the beginning"))
+                    elif language == "python":
+                        new = line[:start] + "-1" + line[start + len(part):]
+                        out.append((start, "slice", new, "end the slice one before the end"))
+                elif _bound_name(text):
+                    s = start + lead
+                    out.append((s, "slice", _plus_one(line, s, s + len(text)),
+                                "move the slice bound `%s` to `%s + 1`" % (text, text)))
+            continue
+        if language == "ruby" and ".." in inner:
+            continue
+        text = line[p + 1:close]
+        if _bound_name(text) and _INDEX_NAMES.match(text.strip()):
+            s = p + 1 + len(text) - len(text.lstrip())
+            out.append((s, "index", _plus_one(line, s, s + len(text.strip())),
+                        "look one place further: `[%s]` to `[%s + 1]`" % (text.strip(), text.strip())))
+    if language != "python":
+        for m in _SLICE_CALL.finditer(san):
+            open_ = m.end() - 1
+            close = _match_close(san, open_)
+            if close is None:
+                continue
+            parts = _split_top(san[open_ + 1:close])
+            start = open_ + 1
+            for part in parts[:2]:
+                lead = len(part) - len(part.lstrip())
+                text = line[start + lead:start + lead + len(part.strip())]
+                if _bound_name(text):
+                    s = start + lead
+                    out.append((s, "slice", _plus_one(line, s, s + len(text)),
+                                "move the `%s` bound `%s` to `%s + 1`" % (m.group(1), text, text)))
+                start += len(part) + 1
+    return out
+
+
+# ---------------------------------------------------------------------------
+# string literals and regexes
+# ---------------------------------------------------------------------------
+
+# calls whose arguments name a key, a module, a file or a setting: (name -> argument positions, None for all)
+_LOOKUPS = {
+    "get": {0}, "pop": {0}, "setdefault": {0}, "has": {0}, "getattr": {1}, "hasattr": {1}, "setattr": {1},
+    "delattr": {1}, "getenv": {0}, "Getenv": {0}, "LookupEnv": {0}, "Setenv": {0}, "putenv": {0},
+    "import_module": None, "__import__": None, "require": None, "import": None, "require_relative": None,
+    "load": None, "autoload": None, "getItem": {0}, "setItem": {0}, "removeItem": {0}, "getAttribute": {0},
+    "setAttribute": {0}, "hasAttribute": {0}, "removeAttribute": {0}, "querySelector": None,
+    "querySelectorAll": None, "getElementById": None, "getElementsByClassName": None, "getElementsByTagName": None,
+    "closest": None, "hasOwnProperty": {0}, "addEventListener": {0}, "removeEventListener": {0}, "on": {0},
+    "once": {0}, "off": {0}, "emit": {0}, "fetch": None, "getOrDefault": {0}, "containsKey": {0}, "put": {0},
+    "getProperty": {0}, "getString": {0}, "getInt": {0}, "getLong": {0}, "getBoolean": {0}, "getDouble": {0},
+    "getParameter": {0}, "getHeader": {0}, "forName": None, "getResource": None, "getResourceAsStream": None,
+    "getMethod": {0}, "getField": {0}, "getDeclaredField": {0}, "getDeclaredMethod": {0}, "dig": None,
+    "send": {0}, "public_send": {0}, "respond_to": {0}, "instance_variable_get": {0}, "const_get": {0},
+    "key": {0}, "FormValue": {0}, "PostFormValue": {0}, "Get": {0}, "Set": {0}, "Del": {0}, "FieldByName": {0},
+    "MethodByName": {0}, "Lookup": {0}, "Value": {0}, "getLogger": None, "encode": None, "decode": None,
+    "open": None, "Open": None, "OpenFile": None, "Create": None, "ReadFile": None, "WriteFile": None,
+    "readFile": None, "readFileSync": None, "writeFile": None, "writeFileSync": None, "existsSync": None,
+    "Path": None, "resolve": None, "Join": None, "environ": None,
+}
+# calls whose text is a message (logs, output, errors): never changed
+_QUIET_CALLS = {"print", "println", "printf", "Println", "Printf", "Print", "Fprintf", "Fprintln", "Fprint", "puts",
+                "p", "pp", "log", "info", "debug", "warn", "warning", "error", "critical", "exception", "trace",
+                "fatal", "Errorf", "Fatalf", "Fatal", "Panicf", "panic", "raise", "fail", "write", "Logf"}
+_REGEX_CALLS = {
+    "python": re.compile(r"^(?:re|regex)\.(?:compile|match|search|fullmatch|sub|subn|split|findall|finditer)$"),
+    "javascript": re.compile(r"^(?:new\s+)?RegExp$"),
+    "go": re.compile(r"^regexp\.(?:MustCompile|Compile|MatchString|MustCompilePOSIX|CompilePOSIX|Match)$"),
+    "java": re.compile(r"^(?:Pattern\.(?:compile|matches)|.*\.(?:matches|replaceAll|replaceFirst|split))$"),
+    "ruby": re.compile(r"^Regexp\.(?:new|compile)$"),
+}
+_REGEX_CALLS["typescript"] = _REGEX_CALLS["javascript"]
+# text that is an address or a protocol word, not behaviour: URLs, paths, MIME types, HTTP methods, encodings
+_ADDRESS_TEXT = re.compile(
+    r"^(?:[A-Za-z][\w+.-]*://|/|\./|\.\./|~/)|"
+    r"^(?:application|text|image|audio|video|multipart|font)/[\w.+-]+(?:;.*)?$|"
+    r"^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE)$|"
+    r"^(?i:utf-?8|utf-?16|ascii|latin-?1|iso-8859-1)$")
+_NO_CHAIN_REMOVE = {"encode", "decode", "toString", "to_s", "to_str", "valueOf", "toJSON"}
+_SKIP_KEYWORD_ARGS = {"encoding", "errors", "mode", "newline", "level", "stacklevel", "dtype", "file", "path"}
+
+
+def _enclosing_call(san, pos):
+    """(callee text, argument position) of the innermost call around `pos` on this line, else (None, None)."""
+    stack = []
+    for k in range(pos):
+        ch = san[k]
+        if ch in "([{":
+            stack.append(k)
+        elif ch in ")]}" and stack:
+            stack.pop()
+    if not stack or san[stack[-1]] != "(":
+        return None, None
+    open_ = stack[-1]
+    index = 0
+    depth = 0
+    for k in range(open_ + 1, pos):
+        ch = san[k]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            index += 1
+    m = re.search(r"(?:\b(new)\s+)?([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*[!?]?\s*$", san[:open_])
+    if not m:
+        return "", index
+    callee = re.sub(r"\s+", "", m.group(2))
+    return ("new " + callee if m.group(1) else callee), index
+
+
+def _quiet_callee(callee):
+    last = callee.rsplit(".", 1)[-1].replace("new ", "")
+    return last in _QUIET_CALLS or last.endswith(("Error", "Exception")) or callee in ("errors.New",) or \
+        callee.startswith(("console.", "logging.", "logger.", "log.", "LOG.", "System.out.", "System.err."))
+
+
+def _lookup_callee(callee, index):
+    last = callee.rsplit(".", 1)[-1]
+    if callee.endswith(("path.join", "Path.join", "filepath.Join", "path.resolve")):
+        return True
+    if last == "join" or last == "resolve":
+        return False
+    if last not in _LOOKUPS:
+        return False
+    where = _LOOKUPS[last]
+    return where is None or index in where
+
+
+def _neighbours(san, start, end):
+    k = start - 1
+    while k >= 0 and san[k] in " \t":
+        k -= 1
+    prev = san[k] if k >= 0 else ""
+    prev_word = re.search(r"([A-Za-z_$][\w$]*)\s*$", san[:start])
+    j = end
+    while j < len(san) and san[j] in " \t":
+        j += 1
+    nxt = san[j:j + 2]
+    next_word = re.match(r"\s*([A-Za-z_$][\w$]*)", san[end:])
+    return prev, k, (prev_word.group(1) if prev_word else ""), nxt, (next_word.group(1) if next_word else "")
+
+
+def _string_change(body, char_literal=False):
+    """A different value of the same kind for a non-empty literal body, or None."""
+    if not body:
+        return None
+    if len(body) == 1:
+        return None if body == "\\" else ("-" if body == "_" else "_")
+    if char_literal:
+        return None
+    if body[0] in "%{}\\$#@<>":
+        return "_" + body
+    return ("-" if body[0] == "_" else "_") + body[1:]
+
+
+def _regex_variants(body, shorthand=True):
+    """Behaviour-changing edits that keep a regex valid: [(new body, what)]. Empty when unsure."""
+    out = []
+    n, i, atom, depth, bars = len(body), 0, False, 0, []
+    while i < n:
+        ch = body[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return []
+            nxt = body[i + 1]
+            if shorthand and nxt in "dDwWsS":
+                out.append((body[:i + 1] + nxt.swapcase() + body[i + 2:],
+                            "change the class `\\%s` to `\\%s`" % (nxt, nxt.swapcase())))
+            if shorthand and nxt == "b":
+                out.append((body[:i] + body[i + 2:], "drop the word edge `\\b`"))
+                atom = False
+                i += 2
+                continue
+            atom = True
+            i += 2
+            continue
+        if ch == "[":
+            j = i + 1
+            negated = body[j:j + 1] == "^"
+            if negated:
+                j += 1
+            k = j + 1 if body[j:j + 1] == "]" else j
+            while k < n and body[k] != "]":
+                if body[k] == "\\":
+                    k += 1
+                elif body[k] == "[":
+                    return []
+                k += 1
+            if k >= n:
+                return []
+            content = body[j:k]
+            if content and not content.startswith("]"):
+                if negated:
+                    out.append((body[:i + 1] + body[i + 2:], "match the opposite characters: `[^%s]` to `[%s]`"
+                                % (content, content)))
+                else:
+                    out.append((body[:i + 1] + "^" + body[i + 1:], "match the opposite characters: `[%s]` to "
+                                                                       "`[^%s]`" % (content, content)))
+            atom = True
+            i = k + 1
+            continue
+        if ch == "(":
+            depth += 1
+            atom = False
+            i += 2 if body.startswith("(?", i) else 1
+            continue
+        if ch == ")":
+            depth -= 1
+            atom = True
+        elif ch == "|":
+            if depth == 0:
+                bars.append(i)
+            atom = False
+        elif ch in "^$":
+            out.append((body[:i] + body[i + 1:], "drop the anchor `%s`" % ch))
+            atom = False
+        elif ch in "+*?" and atom:
+            new, what = {"+": ("{2,}", "need two or more: `+` to `{2,}`"), "*": ("+", "need one or more: `*` to `+`"),
+                         "?": ("", "make the optional part required (drop `?`)")}[ch]
+            out.append((body[:i] + new + body[i + 1:], what))
+            atom = False
+        elif ch == "{" and atom and re.match(r"\{\d+(?:,\d*)?\}", body[i:]):
+            count = re.match(r"\{\d+(?:,\d*)?\}", body[i:]).group(0)
+            out.append((body[:i] + body[i + len(count):], "drop the count `%s`" % count))
+            atom = False
+            i += len(count)
+            continue
+        else:
+            atom = True
+        i += 1
+    if depth != 0:
+        return []
+    if bars:
+        edges = [-1] + bars + [n]
+        parts = [body[edges[k] + 1:edges[k + 1]] for k in range(len(edges) - 1)]
+        if all(parts):
+            for k, part in enumerate(parts):
+                rest = "|".join(parts[:k] + parts[k + 1:])
+                out.append((rest, "drop the alternative `%s`" % _short(part, 20)))
+    seen, kept = set(), []
+    for new, what in out:
+        if new and new != body and new not in seen and not new.startswith(("*", "/")) and \
+                _regex_still_valid(body, new):
+            seen.add(new)
+            kept.append((new, what))
+    return kept
+
+
+def _regex_still_valid(old, new):
+    """False only when Python's regex engine reads the old pattern but not the new one."""
+    try:
+        re.compile(old)
+    except (re.error, OverflowError, RecursionError):
+        return True
+    try:
+        re.compile(new)
+    except (re.error, OverflowError, RecursionError):
+        return False
+    return True
+
+
+def _literal(tok, language):
+    """(open, body, close, kind) for one literal token; kind: string, char, regex, or None to leave it."""
+    if language == "python":
+        m = _PY_STR.match(tok)
+        if not m or len(m.group(2)) == 3 or not tok.endswith(m.group(2)) or len(tok) < m.end() + 1:
+            return None
+        head = m.end()
+        return tok[:head], tok[head:-1], tok[-1], ("raw" if "r" in (m.group(1) or "").lower() else "string")
+    q = tok[:1]
+    if len(tok) < 2:
+        return None
+    if q == "/" and language in ("javascript", "typescript", "ruby"):
+        last = tok.rfind("/")
+        if last <= 0:
+            return None
+        return "/", tok[1:last], tok[last:], "regex"
+    if language == "java" and tok.startswith('"""'):
+        return None
+    if language == "ruby" and q not in "'\"":
+        return None
+    if q not in "'\"`" or not tok.endswith(q):
+        return None
+    if q == "`" and language == "go":
+        return q, tok[1:-1], q, "raw"
+    if q == "'" and language in ("go", "java"):
+        return q, tok[1:-1], q, "char"
+    return q, tok[1:-1], q, "string"
+
+
+def _literal_ops(line, san, info, language, keep_print):
+    out = []
+    n = len(san)
+    i = 0
+    spans = []
+    while i < n:
+        if san[i] == "\0":
+            j = i
+            while j < n and san[j] == "\0":
+                j += 1
+            spans.append((i, j))
+            i = j
+        else:
+            i += 1
+    for start, end in spans:
+        if (start == 0 and info["starts_inside"]) or (end == len(line) and info["ends_inside"]):
+            continue
+        found = _literal(line[start:end], language)
+        if not found:
+            continue
+        opener, body, closer, kind = found
+        if "\n" in body:
+            continue
+        if not san[:start].strip() and not san[end:].strip(" \t;,\x01)"):
+            continue  # a string standing alone (a docstring, 'use strict', one item of a longer list)
+        prev, prev_at, prev_word, nxt, next_word = _neighbours(san, start, end)
+        if nxt.startswith(":") and not nxt.startswith("::") and prev in ("", "{", ",", "("):
+            continue  # an object or dict key
+        if nxt.startswith("=>") or (language == "ruby" and prev == ":"):
+            continue  # a Ruby hash key or symbol
+        if prev == "[" and nxt.startswith("]") and prev_at > 0 and \
+                (_ident(san[prev_at - 1]) or san[prev_at - 1] in ")]$\0"):
+            continue  # a lookup: x["key"]
+        if prev_word == "from" or (language == "python" and next_word in ("in", "not")):
+            continue  # a module path, or a key tested with `in`
+        if language == "typescript" and ((prev == "|" and san[prev_at - 1:prev_at] != "|") or
+                                         (nxt.startswith("|") and not nxt.startswith("||"))):
+            continue  # a literal type
+        if language == "python" and re.search(r"\b(%s)\s*=\s*$" % "|".join(sorted(_SKIP_KEYWORD_ARGS)),
+                                               san[:start]):
+            continue
+        callee, index = _enclosing_call(san, start)
+        if callee:
+            if _quiet_callee(callee):
+                last = callee.rsplit(".", 1)[-1]
+                if not (keep_print and last in ("print", "println", "Println", "Printf", "Print", "puts", "printf")):
+                    continue
+            if _lookup_callee(callee, index):
+                continue
+        regex_call = bool(callee) and index == 0 and bool(_REGEX_CALLS[language].match(callee))
+        what_kind = "regex" if kind == "regex" or regex_call else kind
+        changed = False
+        if what_kind == "regex":
+            plain = kind in ("raw", "regex") or "\\" not in body
+            flags = closer[1:] if kind == "regex" else ""
+            for new, what in (_regex_variants(body, shorthand=kind in ("raw", "regex")) if plain else []):
+                after = line[:start] + opener + new + closer + line[end:]
+                out.append((start, "regex", after, "regex `%s`: %s" % (_short(body, 30), what)))
+                changed = True
+            for flag in flags:
+                if flag in "gi":
+                    new_closer = closer.replace(flag, "", 1)
+                    after = line[:start] + opener + body + new_closer + line[end:]
+                    out.append((start, "regex", after, "regex `%s`: drop the `%s` flag" % (_short(body, 30), flag)))
+                    changed = True
+            if kind == "regex" or changed:
+                continue
+        if kind == "raw" and language == "go":
+            continue  # Go raw strings: struct tags and long text
+        if _ADDRESS_TEXT.match(body):
+            continue  # an address, a path or a protocol word
+        new = _string_change(body, char_literal=kind == "char")
+        if new is None:
+            continue
+        after = line[:start] + opener + new + closer + line[end:]
+        out.append((start, "string", after, "change the text %s to %s" % (_short(opener + body + closer, 30),
+                                                                        _short(opener + new + closer, 30))))
+    return out
+
+
+_NEXT_LINE_CONTINUES = (".", "?.", "&&", "||", "+ ", "- ", "* ", "/ ", ": ")
+
+
+def _more_ops(index, infos, language, ctx, keep_print):
+    """The breaks for small real code: return values, strings, regexes, chains, arguments, indexes."""
+    info = infos[index]
+    line, san = info["line"], info["san"]
+    if _IMPORT_LINE.match(san) or ctx["import_block"][index]:
+        return []
+    if language == "python" and ("__name__" in san or "__all__" in san):
+        return []
+    stripped = info["body"].strip()
+    first = _FIRST_WORD.match(stripped)
+    first = first.group(1) if first else ""
+    if (stripped.startswith("@") and language != "ruby") or first in ("raise", "throw", "assert"):
+        return []  # a decorator or annotation (in Ruby, @ starts an instance variable)
+    if language == "typescript" and first in ("type", "interface", "declare"):
+        return []
+    if language == "ruby" and first in ("require", "require_relative", "load", "include", "extend"):
+        return []
+    log, output = _LOG[language].match(stripped), _OUTPUT[language].match(stripped)
+    if log or (output and not keep_print):
+        return []
+    out = []
+    following = next((other for other in infos[index + 1:] if other["has_code"]), None)
+    continues = following is not None and language != "python" and \
+        following["body"].strip().startswith(_NEXT_LINE_CONTINUES)
+    out.extend(_return_ops(line, san, language, ctx["ret"][index], continues))
+    out.extend(_chain_ops(line, san, language, ctx["modules"]))
+    out.extend(_swap_ops(line, san, language))
+    out.extend(_index_ops(line, san, language))
+    if not _looks_like_markup(san):
+        out.extend(_literal_ops(line, san, info, language, keep_print))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -840,6 +1877,7 @@ def equivalent_text(before, after):
 def _file_candidates(rel, text, language, sha, keep_print):
     mask = code_mask(text, language)
     infos = _line_infos(text, mask, language)
+    context = _file_context(infos, language)
     candidates, skipped, seen = [], [], set()
     bound = set()
     prev = None
@@ -849,6 +1887,7 @@ def _file_candidates(rel, text, language, sha, keep_print):
         if not info["has_code"]:
             continue
         found = _ops_on_line(line, info["san"], language)
+        found.extend(_more_ops(index, infos, language, context, keep_print))
         verdict = _delete_check(info, prev, language, bound, keep_print)
         if verdict is None:
             indent = re.match(r"^\s*", line).group(0)

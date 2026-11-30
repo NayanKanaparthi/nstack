@@ -60,10 +60,15 @@ RUN_KIND = "contract_run"
 GATEWAY_DIR = "gateway"
 OPERATOR_PLAIN = {
     "comparison": "a comparison turned around", "boolean": "true and false swapped",
-    "logic": "an and swapped with an or", "arithmetic": "a plus swapped with a minus",
+    "logic": "an and swapped with an or", "arithmetic": "a plus, minus, times or divide swapped",
     "number": "a number changed", "negate-if": "a condition turned around",
     "delete-line": "a line removed", "control": "a harmless comment added", "custom": "a change by hand",
+    "return-value": "an empty value returned", "string": "a piece of text changed",
+    "regex": "a text pattern changed", "chain-call": "one call in a chain removed",
+    "argument-swap": "two arguments swapped", "index": "an index moved by one", "slice": "a slice bound moved",
 }
+TOO_SMALL = ("the code for this goal is too small for Factory to test the check: add the goal's other files to "
+             "subject.files, or waive the break check for this goal with a reason")
 WHAT_PLAIN = {"normal": "normal run", "break": "break", "wrong_reply": "wrong answer from a service",
               "unavailable": "service unavailable", "control": "harmless change"}
 RUNNER_MODE = {"normal": "normal", "break": "code_break", "wrong_reply": "wrong_reply",
@@ -668,6 +673,8 @@ class _Gate(object):
             else:
                 badge = mutate.badge(sorted_breaks, self.min_ratio, self.min_valid,
                                      control=control_out["for_badge"] if control_out else None)
+                # every possible break was tried (fewer than the limit were planned) and still too few judged
+                badge["all_tried"] = not self.break_limit or self.break_limit < 1 or len(mutants) < self.break_limit
         return self.decide(goal, contract, services, normal, sorted_breaks, badge, faults, control_out,
                            skipped, labels)
 
@@ -742,6 +749,13 @@ class _Gate(object):
                                "that make this goal work in subject.files." % (goal, len(self.goals)))
                 plain.append("Factory couldn't tell which goal the breaks belong to, so the breaks cannot count "
                              "for this goal.")
+            elif badge["status"] != "caught" and badge["valid"] < badge["min_valid"] and badge.get("all_tried"):
+                couldnt = True
+                reasons.append("%s: %s (Factory could make %d break%s in these files and judge %d; at least %d "
+                               "needed)." % (goal, TOO_SMALL, badge["valid"] + badge["discarded"],
+                                             "" if badge["valid"] + badge["discarded"] == 1 else "s", badge["valid"],
+                                             badge["min_valid"]))
+                plain.append(TOO_SMALL[0].upper() + TOO_SMALL[1:] + ".")
             elif badge["status"] != "caught":
                 couldnt = True
                 reasons.append("%s: too few of Factory's breaks could be judged (%d of %d; at least %d needed)." % (
