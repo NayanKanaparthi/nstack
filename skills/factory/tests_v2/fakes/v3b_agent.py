@@ -11,6 +11,11 @@ Reads the prompt on stdin. A checker prompt ("Reply with one JSON object") gets 
 criterion listed; any other prompt is a maker prompt and the files under <fixture>/maker/<plain name>/
 are copied into the current folder (the piece's work copy). Every prompt is appended to
 <fixture>/events.jsonl so a test can read what each role was shown.
+
+Optional maker controls, kept beside (never inside) <fixture>/maker so they are not copied:
+  <fixture>/sleep-<plain name>         seconds the maker waits before it answers
+  <fixture>/delete-<plain name>        one path per line the maker deletes from the work copy
+  <fixture>/links-<plain name>.json    {"path": "target"}: symbolic links the maker makes
 """
 
 import json
@@ -40,6 +45,20 @@ def main():
     append(root / "events.jsonl", {"event": "start", "piece": piece, "role": role, "cwd": os.getcwd(),
                                    "at": time.time(), "prompt": prompt})
     if role == "maker":
+        pause = root / ("sleep-%s" % piece)
+        if pause.is_file():
+            time.sleep(float(pause.read_text().strip() or "0"))
+        gone = root / ("delete-%s" % piece)
+        for name in (gone.read_text().split() if gone.is_file() else []):
+            target = Path(os.getcwd()) / name
+            if target.is_file() or target.is_symlink():
+                target.unlink()
+        links = root / ("links-%s.json" % piece)
+        for name, where in (json.loads(links.read_text()).items() if links.is_file() else []):
+            target = Path(os.getcwd()) / name
+            if target.is_symlink() or target.exists():
+                target.unlink()
+            os.symlink(where, str(target))
         source = root / "maker" / piece
         for path in sorted(source.rglob("*")) if source.is_dir() else []:
             if path.is_file():

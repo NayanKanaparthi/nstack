@@ -2,8 +2,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-test('adding a fresh item counts one', async () => {
-  const fresh = process.env.FACTORY_FRESH;
+const fresh = process.env.FACTORY_FRESH;
+
+// the fresh input is in the test's name, so the report shows the input the check used
+test(`adding the fresh item ${fresh} counts one`, async () => {
   const reply = await fetch(`http://127.0.0.1:${process.env.FACTORY_PORT}/items`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: fresh }),
   });

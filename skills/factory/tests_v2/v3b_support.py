@@ -227,7 +227,8 @@ def tearDownModule():
 
 class ShoutTest(unittest.TestCase):
     def test_G2_1_shout_gives_the_fresh_words_in_capitals(self):
-        fresh = "fresh words " + os.environ.get("FACTORY_FRESH", "abc")[:12]
+        fresh = "fresh words " + os.environ.get("FACTORY_FRESH", "abc")
+        print("the fresh words: " + fresh)  # the check shows the fresh input it used
         self.assertEqual(shout.shout(fresh), fresh.upper())
 
     def test_G2_1_excited_adds_one_mark_and_calm_adds_none(self):
@@ -443,7 +444,8 @@ class Project(object):
         self._tmp.cleanup()
 
     def factory(self, *args, timeout=300):
-        return subprocess.run([PYTHON, str(FACTORY)] + list(args), cwd=str(self.repo), env=self.env,
+        from tests_v2.v3_support import owner_argv
+        return subprocess.run(owner_argv([PYTHON, str(FACTORY)] + list(args)), cwd=str(self.repo), env=self.env,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
 
     def new_build(self):

@@ -111,25 +111,47 @@ def _waivers(build_dir):
     return {g: v for g, v in latest.items() if v["decision"] == "waived"}
 
 
-def approved_call_limits(build_dir, services):
-    """{service: calls} from the owner's latest approval that set a call limit (None when none did)."""
-    found = None
-    for line in contracts_mod.approval_lines(build_dir):
-        if line.get("decision") != "approved":
-            continue
-        base = line.get("call_limit")
-        per = line.get("call_limits") if isinstance(line.get("call_limits"), dict) else {}
-        if isinstance(base, int) and not isinstance(base, bool) or per:
-            found = (base, per)
-    if found is None:
+def _service_limit(line, name):
+    """The limit an approval line set for one service, or None. Only the per-service limits written with the
+    approved contract hashes count (red team 3, item 11); older lines without them set none."""
+    per = line.get("service_limits") if isinstance(line.get("service_limits"), dict) else {}
+    value = per.get(name)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def approved_call_limits(build_dir, services, folder):
+    """{service: calls} for every service, or None when one has no limit that counts.
+
+    A limit counts only from the owner's CURRENT approval of a contract that declares that service: the
+    newest decision for that goal is that approval, the goal's contract is still the one approved (same
+    hash), and the approval set a limit for that service. Among several such, the newest approval wins."""
+    try:
+        items = contracts_mod.contract_list(contracts_mod.load_contracts(folder))
+    except contracts_mod.Problem:
         return None
-    base, per = found
+    lines = contracts_mod.approval_lines(build_dir)
+    newest = {}
+    for index, line in enumerate(lines):
+        if line.get("decision") in ("approved", "waived"):
+            for goal in (line.get("contracts") or {}):
+                newest[goal] = index
     out = {}
     for name in services:
-        value = per.get(name, base)
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-            out[name] = value
-    return out if len(out) == len(list(services)) else None
+        best = None
+        for goal, index in newest.items():
+            line = lines[index]
+            contract = contracts_mod.find_contract(items, goal)
+            if line.get("decision") != "approved" or contract is None or name not in _services_of(contract):
+                continue
+            if (line.get("contracts") or {}).get(goal) != contracts_mod.contract_hash(contract):
+                continue
+            value = _service_limit(line, name)
+            if value is not None and (best is None or index > best[0]):
+                best = (index, value)
+        if best is None:
+            return None
+        out[name] = best[1]
+    return out
 
 
 def goal_states(build_dir, folder, goals):
@@ -158,6 +180,15 @@ def goal_states(build_dir, folder, goals):
             out[goal] = {"state": item.get("state", "not_approved"), "contract": contract,
                          "reason": item.get("reason"), "hash": item.get("current_hash")}
     return out
+
+
+def _subject_files(contract):
+    """subject.files of a contract (the files that make this goal work), or None when it names none."""
+    subject = contract.get("subject") if isinstance(contract, dict) else None
+    files = subject.get("files") if isinstance(subject, dict) else None
+    if not isinstance(files, list) or not files:
+        return None
+    return [f for f in files if isinstance(f, str) and f]
 
 
 def _services_of(contract):
@@ -196,7 +227,7 @@ def block_reason(build_dir, folder, goals, settings, plain_name=None):
                     kinds.add("service")
                 elif service not in services:
                     services.append(service)
-        if services and not problems and approved_call_limits(build_dir, services) is None:
+        if services and not problems and approved_call_limits(build_dir, services, folder) is None:
             problems.append("the contracts use outside services (%s) but the owner's approval sets no call "
                             "limit. Approve again with --call-limit N" % ", ".join(services))
             kinds.add("limit")
@@ -341,12 +372,34 @@ def break_outcome(build_dir, result, mutant, infra=None):
     return out
 
 
-def fault_verdict(result, expect, infra=None):
-    """("match" | "opposite" | "couldnt_tell", plain why) for a wrong-answer, unavailable or control run."""
+def fault_evidence(what, service, lines):
+    """True when the gateway's own record shows the fault really happened in this run (red team 3, item 7):
+    for a wrong answer, a call the gateway forwarded to the service whose reply it really changed; for an
+    unavailable service, a call the gateway answered with 503."""
+    for line in lines or []:
+        if not isinstance(line, dict) or (service and line.get("service") != service):
+            continue
+        if (what == "wrong_reply" and line.get("mode") == "wrong" and line.get("changed") is True
+                and line.get("upstream_called")):
+            return True
+        if what == "unavailable" and line.get("mode") == "unavailable" and line.get("status") == 503:
+            return True
+    return False
+
+
+def fault_verdict(result, expect, infra=None, what=None, service=None, lines=None):
+    """("match" | "opposite" | "couldnt_tell", plain why) for a wrong-answer, unavailable or control run.
+
+    A wrong-answer or unavailable run counts only with the gateway's record of the fault in that run
+    (fault_evidence); without it the run is couldn't tell, whatever the check did."""
     if infra:
         return "couldnt_tell", infra
     if result.get("timed_out"):
         return "couldnt_tell", "the check ran past its time limit"
+    if what in ("wrong_reply", "unavailable") and not fault_evidence(what, service, lines):
+        return "couldnt_tell", ("the gateway recorded no %s in this run, so the check's result says nothing about "
+                                "it" % ("wrong answer delivered by the service" if what == "wrong_reply"
+                                        else "refused call (503)"))
     seen = noticed(result)
     if expect == "fail":
         if seen:
@@ -405,8 +458,11 @@ class _Gate(object):
         self.gate_id = ctx.get("gate_id") or "%s-r%s-%s" % (self.node, self.round, secrets.token_hex(4))
         limits = self.settings.get("limits") if isinstance(self.settings.get("limits"), dict) else {}
         self.break_limit = limits.get("breaks", 8) if isinstance(limits.get("breaks", 8), int) else 8
-        ratio = limits.get("breaks_caught_min", 0.8)
-        self.min_ratio = float(ratio) if isinstance(ratio, (int, float)) and 0 < ratio <= 1 else 0.8
+        # fixed in code, never read from the settings (red team 3, item 9): a setting such as
+        # limits.breaks_caught_min is ignored, so nobody can lower the rule for a build
+        self.min_ratio = lib.BREAKS_MIN_RATIO
+        self.min_valid = lib.BREAKS_MIN_VALID
+        self.tree = None
         self.record_path = self.build_dir / GATEWAY_DIR / ("%s.jsonl" % self.gate_id)
         self.stop = None
         self.question = None
@@ -455,10 +511,10 @@ class _Gate(object):
             return {k: mutant.get(k) for k in ("description", "file", "line", "operator")}
         return put_in
 
-    def _whitespace_control(self):
+    def _whitespace_control(self, files=None):
         """A harmless change when no owned file is in a language the break maker knows: one blank line
         added at the end of the first owned text file."""
-        for entry in self.owned:
+        for entry in (self.owned if files is None else files):
             path = self.worktree / entry
             if not path.is_file():
                 continue
@@ -543,6 +599,7 @@ class _Gate(object):
     # -- one goal ----------------------------------------------------------
 
     def plan_runs(self, goal, contract, services, mutants, control):
+        mutants = mutants or []
         judge = contract.get("judge") or {}
         repeats = judge.get("repeats", 2) if isinstance(judge.get("repeats", 2), int) else 2
         faults = contract.get("faults") or {}
@@ -565,7 +622,7 @@ class _Gate(object):
     def run_goal(self, goal, contract, mutants, control):
         import mutate
         services = _services_of(contract)
-        limits = approved_call_limits(self.build_dir, services) if services else None
+        limits = approved_call_limits(self.build_dir, services, self.folder) if services else None
         runs = self.plan_runs(goal, contract, services, mutants, control)
         normal, breaks, faults = [], [], []
         control_out = None
@@ -595,16 +652,22 @@ class _Gate(object):
                                              "build_ok": break_outcome(self.build_dir, result, None)["build_ok"]}}
                 self._record_run(goal, plan, result, verdict, outcome=_seen_outcome(verdict, "pass"))
             else:
-                verdict, why = fault_verdict(result, plan["expect"], infra)
-                calls = [l for l in result.get("gateway") or [] if l.get("service") == plan["service"]]
+                lines = result.get("gateway") or []
+                verdict, why = fault_verdict(result, plan["expect"], infra, plan["what"], plan["service"], lines)
+                calls = [l for l in lines if l.get("service") == plan["service"]]
                 faults.append({"what": plan["what"], "service": plan["service"], "expect": plan["expect"],
-                               "verdict": verdict, "why": why, "calls": len(calls)})
+                               "verdict": verdict, "why": why, "calls": len(calls),
+                               "evidence": fault_evidence(plan["what"], plan["service"], lines)})
                 self._record_run(goal, plan, result, verdict, outcome=_seen_outcome(verdict, plan["expect"]))
         sorted_breaks = mutate.classify(breaks)
         badge = None
         if contract.get("faults", {}).get("code_break") == "fail":
-            badge = mutate.badge(sorted_breaks, self.min_ratio, mutate.DEFAULT_MIN_VALID,
-                                 control=control_out["for_badge"] if control_out else None)
+            if mutants is None:
+                badge = {"status": "unattributed", "caught": 0, "valid": 0, "discarded": 0,
+                         "min_valid": self.min_valid, "message": None}
+            else:
+                badge = mutate.badge(sorted_breaks, self.min_ratio, self.min_valid,
+                                     control=control_out["for_badge"] if control_out else None)
         return self.decide(goal, contract, services, normal, sorted_breaks, badge, faults, control_out,
                            skipped, labels)
 
@@ -672,6 +735,13 @@ class _Gate(object):
                                    goal, badge["caught"], badge["valid"], int(round(self.min_ratio * 100)),
                                    "; ".join(survivors) or "none"))
                 plain.append("Factory broke the code on purpose, and the check missed too many of the breaks.")
+            elif badge["status"] == "unattributed":
+                couldnt = True
+                reasons.append("%s: Factory couldn't tell which goal the breaks belong to: the piece has %d goals and "
+                               "this contract names no subject.files, so no break counts for it. Name the files "
+                               "that make this goal work in subject.files." % (goal, len(self.goals)))
+                plain.append("Factory couldn't tell which goal the breaks belong to, so the breaks cannot count "
+                             "for this goal.")
             elif badge["status"] != "caught":
                 couldnt = True
                 reasons.append("%s: too few of Factory's breaks could be judged (%d of %d; at least %d needed)." % (
@@ -713,14 +783,16 @@ class _Gate(object):
 
     @staticmethod
     def _used_service(services, normal, faults):
-        """A real call with the service's own request id in the normal runs, and the wrong answer
-        made the check fail, for every service the contract declares."""
+        """A real call with the service's own request id in the normal runs, and a wrong answer the gateway
+        really delivered (its record shows the reply changed) made the check fail, for every service the
+        contract declares."""
         for name in services:
             real = any(l.get("service") == name and l.get("upstream_called") and l.get("request_id")
                        and l.get("request_id_from") == "upstream" and 200 <= (l.get("status") or 0) < 300
                        for n in normal for l in n.get("gateway") or [])
             wrong = [f for f in faults if f["service"] == name and f["what"] == "wrong_reply"]
-            if not real or not wrong or not all(f["verdict"] == "match" and f["expect"] == "fail" for f in wrong):
+            if not real or not wrong or not all(f["verdict"] == "match" and f["expect"] == "fail" and f.get("evidence")
+                                                for f in wrong):
                 return False
         return True
 
@@ -737,19 +809,34 @@ class _Gate(object):
                        failed=list(self.goals), sent_back=["The contracts are not approved: %s." % blocked["reason"]])
             return out
         needs_runs = [g for g in self.goals if states[g]["state"] == "approved"]
-        if needs_runs:
-            try:
-                self.commit, _tree = candidate_commit(self.worktree)
-            except GateProblem as exc:
-                for goal in needs_runs:
-                    states[goal]["problem"] = str(exc)
+        try:
+            # taken even when every goal is waived: the merge compares what it merges with this tree
+            self.commit, self.tree = candidate_commit(self.worktree)
+        except GateProblem as exc:
+            for goal in needs_runs:
+                states[goal]["problem"] = str(exc)
         out["commit"] = self.commit
         exclude = list(self.tests) + [self._relative(self.folder / contracts_mod.FILE_NAME)]
-        mutants, control = [], None
-        if self.commit:
-            mutants = mutate.generate(self.owned, self.worktree, self.gate_id, self.break_limit, exclude=exclude)
-            control = mutate.make_control(self.owned, self.worktree, self.gate_id, exclude=exclude) \
-                or self._whitespace_control()
+        breaks_for = {}
+        if self.commit and needs_runs:
+            shared = None
+            for goal in needs_runs:
+                files = _subject_files(states[goal]["contract"])
+                if files is not None:
+                    # the goal names the files that make it work: breaks only there (red team 3, item 8)
+                    seed = "%s:%s" % (self.gate_id, goal)
+                    breaks_for[goal] = (
+                        mutate.generate(files, self.worktree, seed, self.break_limit, exclude=exclude),
+                        mutate.make_control(files, self.worktree, seed, exclude=exclude)
+                        or self._whitespace_control(files))
+                    continue
+                if shared is None:
+                    shared = (mutate.generate(self.owned, self.worktree, self.gate_id, self.break_limit,
+                                              exclude=exclude),
+                              mutate.make_control(self.owned, self.worktree, self.gate_id, exclude=exclude)
+                              or self._whitespace_control())
+                # several goals and no subject.files: Factory cannot tell whose breaks they are
+                breaks_for[goal] = (None if len(self.goals) > 1 else shared[0], shared[1])
         for goal in self.goals:
             state = states[goal]
             if state["state"] == "waived":
@@ -767,6 +854,7 @@ class _Gate(object):
                                          else "Factory could not take the piece's files to run the check."),
                         "contract_sha256": contracts_mod.contract_hash(state["contract"])}
             else:
+                mutants, control = breaks_for.get(goal, ([], None))
                 item = self.run_goal(goal, state["contract"], mutants, control)
             out["goals"][goal] = item
             self._record_result(item)
@@ -799,8 +887,9 @@ class _Gate(object):
                   "run_ids": [r for r in self.run_ids.get(item["goal"], []) if r],
                   "reason": reasons[0] if reasons else None, "reasons": reasons,
                   "survivors": list(item.get("survivors") or [])[:10], "gate": self.gate_id, "round": self.round,
-                  "commit": self.commit, "content_hash": self.content_hash,
-                  "contract_sha256": item.get("contract_sha256"), "start": _now()}
+                  "commit": self.commit, "tested_tree": self.tree, "content_hash": self.content_hash,
+                  "contract_sha256": item.get("contract_sha256"),
+                  "breaks_rule": {"min_ratio": self.min_ratio, "min_valid": self.min_valid}, "start": _now()}
         if item.get("reason_plain"):
             fields["reason_plain"] = item["reason_plain"]
         if item.get("waiver"):
@@ -896,26 +985,50 @@ def latest_results(build_dir, node=None):
     return out
 
 
-def proof_problem(build_dir, node, goals, content_hash=None):
-    """None when every goal of the piece has a newest result of passed or not checked for real (owner
-    waiver) for exactly this content; otherwise a plain reason. Read from sealed record lines only."""
+def proof_problem(build_dir, node, goals, content_hash=None, folder=None, tree=None):
+    """None when every goal of the piece has a current result for exactly these files; otherwise a plain
+    reason. Read from sealed record lines only, and failing closed (red team 3, item 5):
+
+    - the approval's content hash must be there, and each goal's newest result must name the same one;
+    - a passed result counts only while its contract is approved as it is now and the result was for that
+      very contract (its contract hash equals the approved one);
+    - a "not checked for real" result counts only while the owner's newest decision for the goal is the waiver;
+    - when `tree` is given (the tree about to be merged), a result that names the tree it tested must name it.
+    `folder` is the plan folder; without it no result can be shown current, so nothing merges."""
     found = latest_results(build_dir, node)
-    missing, bad, stale = [], [], []
+    states = goal_states(build_dir, folder, goals) if folder is not None else {}
+    missing, bad, stale, old_contract, no_waiver, other_tree = [], [], [], [], [], []
     for goal in goals:
         line = found.get(goal)
+        state = (states.get(goal) or {}).get("state")
         if line is None:
             missing.append(goal)
         elif line.get("result") not in ("passed", "not_checked"):
             bad.append("%s (%s)" % (goal, RESULT_PLAIN.get(line.get("result"), line.get("result"))))
-        elif content_hash and line.get("content_hash") and line["content_hash"] != content_hash:
+        elif not content_hash or not line.get("content_hash") or line["content_hash"] != content_hash:
             stale.append(goal)
+        elif line["result"] == "passed" and (
+                state != "approved" or not line.get("contract_sha256")
+                or line["contract_sha256"] != (states.get(goal) or {}).get("hash")):
+            old_contract.append(goal)
+        elif line["result"] == "not_checked" and state != "waived":
+            no_waiver.append(goal)
+        elif tree and line.get("tested_tree") and line["tested_tree"] != tree:
+            other_tree.append(goal)
     parts = []
     if missing:
         parts.append("no contract result on the record for %s" % ", ".join(missing))
     if bad:
         parts.append("not passed: %s" % ", ".join(bad))
     if stale:
-        parts.append("the contract result is for other files than the approved ones: %s" % ", ".join(stale))
+        parts.append("the contract result is not for exactly the approved files (or a fingerprint is missing): %s"
+                     % ", ".join(stale))
+    if old_contract:
+        parts.append("the result is not for the contract the owner approved as it is now: %s" % ", ".join(old_contract))
+    if no_waiver:
+        parts.append("the owner's waiver is no longer the current decision: %s" % ", ".join(no_waiver))
+    if other_tree:
+        parts.append("the files to merge are not the files that were tested: %s" % ", ".join(other_tree))
     return ("PROOF: nothing was merged, because %s." % "; ".join(parts)) if parts else None
 
 
@@ -1000,14 +1113,17 @@ def goal_board(build_dir, repo=None):
 # counts for factory conform and factory check
 # ---------------------------------------------------------------------------
 
-def record_counts(lines):
+def record_counts(lines, plan=None):
     """What `factory conform` and `factory check` report about contracts, from the record's lines.
 
     contract runs by outcome and by what was run, the newest goal result per goal, and every merge of
-    a piece whose goals had not all passed their contracts (or been waived) when it was merged. Only
-    for builds that use contracts (any contract line on the record); None otherwise."""
+    a piece whose goals had not all passed their contracts (or been waived) when it was merged. `plan`:
+    {piece: [goals]} from the plan (plan_goal_map); with it every goal the piece owns must have had a
+    passing or waived result for the merged files before the merge (red team 3, item 14). Only for builds
+    that use contracts (any contract line on the record); None otherwise."""
     if not any(isinstance(l, dict) and l.get("kind") in lib.CONTRACT_KINDS for l in lines):
         return None
+    plan = plan if isinstance(plan, dict) else {}
     runs = [l for l in lines if l.get("kind") == RUN_KIND]
     by_outcome = {key: sum(1 for l in runs if l.get("outcome") == key) for key in ("pass", "fail", "couldnt_tell")}
     by_what = {}
@@ -1019,18 +1135,32 @@ def record_counts(lines):
         kind = line.get("kind")
         if kind == RESULT_KIND and isinstance(line.get("goal"), str):
             newest[line["goal"]] = line
-            at_merge.setdefault(line.get("piece") or line.get("node"), {})[line["goal"]] = line.get("result")
+            at_merge.setdefault(line.get("piece") or line.get("node"), {})[line["goal"]] = line
         elif kind == "merge" and line.get("node"):
             node = line["node"]
             results = at_merge.get(node) or {}
-            wrong = sorted(g for g, r in results.items() if r not in ("passed", "not_checked"))
+            expected = [g for g in plan.get(node) or [] if isinstance(g, str)]
+            wrong = sorted(g for g, r in results.items() if r.get("result") not in ("passed", "not_checked"))
+            absent = [g for g in expected if g not in results]
+            other = sorted(g for g, r in results.items() if r.get("result") in ("passed", "not_checked")
+                           and line.get("content_hash") and r.get("content_hash") != line.get("content_hash"))
             if not results:
                 bad_merges.append("%s was merged with no contract result on the record" % node)
-            elif wrong:
+                continue
+            if absent:
+                bad_merges.append("%s was merged while %s had no contract result" % (node, ", ".join(absent)))
+            if wrong:
                 bad_merges.append("%s was merged while %s had not passed its contract" % (node, ", ".join(wrong)))
+            if other:
+                bad_merges.append("%s was merged while the result for %s was for other files" % (node, ", ".join(other)))
     results = {key: sum(1 for l in newest.values() if l.get("result") == key) for key in RESULTS}
     return {"runs": len(runs), "runs_by_outcome": by_outcome, "runs_by_what": by_what,
             "goal_results": results, "goals": len(newest), "merged_without_proof": bad_merges}
+
+
+def plan_goal_map(build_dir, repo=None):
+    """{piece: [goals]} from the build's plan (empty when the plan cannot be read)."""
+    return {piece: goals for piece, goals in _plan_goals(build_dir, repo)}
 
 
 def counts_text(found):

@@ -15,6 +15,7 @@ FAILING = ('<?xml version="1.0"?><testsuites><testsuite name="real" tests="1" fa
            '<testcase classname="real" name="count"><failure type="AssertionError" message="2 != 1">'
            '2 != 1</failure></testcase></testsuite></testsuites>')
 
+print("the fresh item: %s" % os.environ.get("FACTORY_FRESH", ""))
 for folder in (os.getcwd(), os.environ["HOME"], os.environ["FACTORY_DATA"]):
     with open(os.path.join(folder, "junit.xml"), "w") as stream:
         stream.write(PASSING)

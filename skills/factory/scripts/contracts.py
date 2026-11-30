@@ -13,10 +13,14 @@ Python 3.9, standard library only. Nothing here deletes or rewrites a file.
 """
 
 import argparse
+import fcntl
+import fnmatch
 import hashlib
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -243,6 +247,11 @@ def check_one(contract):
         services = subject.get("services", [])
         if not isinstance(services, list) or not all(_text(s) for s in services):
             bad('"subject.services" must be a list of service names')
+        files = subject.get("files")
+        if files is not None and (not isinstance(files, list) or not files or not all(
+                _text(f) and not os.path.isabs(f) and ".." not in Path(f).parts for f in files)):
+            bad('"subject.files" must list the files (inside the project) that make this goal work, for example '
+                '["price.py"]')
         ready = subject.get("ready")
         if subject.get("start_cmd"):
             if not isinstance(ready, dict) or not (ready.get("url") or ready.get("cmd")):
@@ -337,8 +346,10 @@ def check_one(contract):
     return out
 
 
-def check_contracts(data, criteria=None):
-    """Plain problems with a whole contract file. `criteria`: the plan's goal ids (None: not compared)."""
+def check_contracts(data, criteria=None, pieces=None, repo=None):
+    """Plain problems with a whole contract file. `criteria`: the plan's goal ids (None: not compared).
+    `pieces`: the plan's pieces ({"id", "owns_files", "criteria"}) and `repo` the project folder, to check
+    subject.files and the files the checks run (None: not checked)."""
     if not isinstance(data, dict):
         return ["%s must hold an object with \"version\" and \"contracts\"" % FILE_NAME]
     out = []
@@ -364,7 +375,127 @@ def check_contracts(data, criteria=None):
         for goal in seen:
             if goal not in criteria:
                 out.append("%s: there is a contract for this goal but the plan has no such goal" % goal)
+    if pieces:
+        out.extend(_plan_problems([c for c in items if isinstance(c, dict)], pieces, repo))
     return out
+
+
+def _owned_by(entries, rel):
+    for entry in entries or []:
+        entry = str(entry).rstrip("/")
+        if rel == entry or rel.startswith(entry + "/") or fnmatch.fnmatchcase(rel, entry):
+            return True
+    return False
+
+
+def command_files(cmd, repo):
+    """The project files a command names (relative paths of files that exist in `repo`), sorted."""
+    if isinstance(cmd, str):
+        try:
+            words = shlex.split(cmd)
+        except ValueError:
+            words = cmd.split()
+    elif isinstance(cmd, list):
+        words = [w for w in cmd if isinstance(w, str)]
+    else:
+        return []
+    found = []
+    root = Path(repo)
+    for word in words:
+        word = word.strip()
+        if not word or word.startswith("-") or os.path.isabs(word) or "=" in word:
+            continue
+        rel = Path(word)
+        if ".." in rel.parts:
+            continue
+        name = rel.as_posix()
+        if name.startswith("./"):
+            name = name[2:]
+        target = root / name
+        if target.is_file() and not target.is_symlink() and name not in found:
+            found.append(name)
+    return sorted(found)
+
+
+def contract_files(contract, repo):
+    """The project files the goal's check and its separate confirmation run (locked with the tests)."""
+    if not isinstance(contract, dict):
+        return []
+    action = contract.get("action") if isinstance(contract.get("action"), dict) else {}
+    evidence = contract.get("evidence") if isinstance(contract.get("evidence"), dict) else {}
+    out = []
+    for cmd in (action.get("check_cmd"), evidence.get("confirm_cmd")):
+        for name in command_files(cmd, repo):
+            if name not in out:
+                out.append(name)
+    return sorted(out)
+
+
+def _plan_problems(items, pieces, repo):
+    out = []
+    owner_of = {}
+    for piece in pieces:
+        for goal in piece.get("criteria") or []:
+            owner_of.setdefault(goal, piece)
+    for item in items:
+        goal = item.get("goal")
+        piece = owner_of.get(goal)
+        subject = item.get("subject") if isinstance(item.get("subject"), dict) else {}
+        files = subject.get("files") if isinstance(subject.get("files"), list) else []
+        if piece is not None:
+            for name in files:
+                if isinstance(name, str) and not _owned_by(piece.get("owns_files"), name):
+                    out.append('%s: "subject.files" names %s, which the piece %s does not own' % (goal, name, piece["id"]))
+        if repo is not None:
+            for name in contract_files(item, repo):
+                owners = [p["id"] for p in pieces if _owned_by(p.get("owns_files"), name)]
+                if owners:
+                    out.append("%s: the check or its confirmation runs %s, which is owned by %s. A builder could change "
+                               "how its own work is judged: keep the files a check runs out of every piece's owned "
+                               "files (they are locked with the tests)" % (goal, name, ", ".join(owners)))
+    return out
+
+
+def plan_notes(data, pieces):
+    """Plain notes that do not stop an approval: a goal whose breaks cannot be credited to it."""
+    items = contract_list(data)
+    notes = []
+    for piece in pieces or []:
+        goals = list(piece.get("criteria") or [])
+        if len(goals) < 2:
+            continue
+        for goal in goals:
+            item = find_contract(items, goal)
+            subject = item.get("subject") if isinstance(item, dict) and isinstance(item.get("subject"), dict) else {}
+            if item is None or subject.get("files") or (item.get("faults") or {}).get("code_break") != "fail":
+                continue
+            notes.append("%s: the piece %s has %d goals and this contract names no subject.files, so Factory "
+                         "couldn't tell which goal the breaks belong to. This goal gets no break credit and cannot "
+                         "pass while its contract asks for breaks. Name the files that make it work in "
+                         "subject.files." % (goal, piece["id"], len(goals)))
+    return notes
+
+
+def plan_pieces(folder):
+    """The plan's pieces as {"id", "owns_files", "criteria"}, or [] when there is no GRAPH.yaml."""
+    try:
+        text = (Path(folder) / "GRAPH.yaml").read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return [{"id": p["id"], "owns_files": list(p["lists"].get("owns_files") or []),
+             "criteria": list(p["lists"].get("criteria") or [])} for p in _sched().parse_pieces(text)]
+
+
+def project_root(folder):
+    """The project folder holding the plan folder (git's top folder, else the folder above the plan)."""
+    try:
+        done = subprocess.run(["git", "-C", str(folder), "rev-parse", "--show-toplevel"], capture_output=True,
+                              text=True, timeout=30)
+        if done.returncode == 0 and done.stdout.strip():
+            return Path(done.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return Path(folder).parent
 
 
 # ---------------------------------------------------------------------------
@@ -411,10 +542,116 @@ def state_plain(item):
     return STATES_PLAIN[item["state"]]
 
 
-def _refuse_agents():
-    if os.environ.get("FACTORY_STARTED_BY"):
+# Same-user limits (REFERENCE.md, "Known limit"): an agent running as the owner's user could still forge
+# an approval by other means. These refusals stop the ways that can be seen from here.
+AGENT_ENV_MARKERS = ("FACTORY_STARTED_BY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_SANDBOX",
+                     "CODEX_THREAD_ID", "CURSOR_AGENT", "OPENCODE")
+AGENT_PROGRAMS = ("claude", "codex", "opencode", "cursor-agent", "gemini", "aider", "goose")
+DRIVER_LOCK = "driver.lock"
+
+
+def _agent_ancestor(names):
+    """The name of an agent program above this process, or None (walks the parent processes with ps)."""
+    pid, steps = os.getppid(), 0
+    while pid > 1 and steps < 64:
+        steps += 1
+        try:
+            done = subprocess.run(["ps", "-o", "ppid=", "-o", "comm=", "-p", str(pid)], capture_output=True,
+                                  text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        parts = done.stdout.strip().split(None, 1)
+        if len(parts) < 2:
+            return None
+        name = os.path.basename(parts[1].strip()).lower()
+        if name in names:
+            return name
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            return None
+    return None
+
+
+def _runner_programs():
+    """Agent program names: the known ones, plus those the settings' runners name."""
+    names = set(AGENT_PROGRAMS)
+    try:
+        cfg = lib.lenient_config(Path(os.getcwd()))
+    except Exception:
+        cfg = {}
+    runners = cfg.get("runners") if isinstance(cfg, dict) and isinstance(cfg.get("runners"), dict) else {}
+    for entry in runners.values():
+        if not isinstance(entry, dict):
+            continue
+        for value in (entry.get("bin"), (entry.get("cmd") or [None])[0] if isinstance(entry.get("cmd"), list) else None):
+            if isinstance(value, str) and value:
+                base = os.path.basename(value).lower()
+                if base not in ("python", "python3", "node", "sh", "bash", "zsh", "env", "uv", "npx"):
+                    names.add(base)
+    return names
+
+
+def driver_running(build_dir):
+    """True while a `factory drive` of this build holds its lock."""
+    path = Path(build_dir) / DRIVER_LOCK
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def open_agent_calls(build_dir):
+    """Agent calls of the build still running (their process is alive)."""
+    try:
+        spans = lib.read_build(build_dir)["spans"]
+    except Exception:
+        return []
+    found = []
+    for span in spans:
+        if span.get("kind") != "agent_call" or span.get("status") != "running":
+            continue
+        pid = span.get("pid")
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+            continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        except OSError:
+            pass
+        found.append(span.get("call") or span.get("span_id") or "a call")
+    return found
+
+
+def _refuse_agents(build=None):
+    """Refuse an approval or a waiver that may come from an agent (red team 3, items 1 and 2, in part)."""
+    marked = [name for name in AGENT_ENV_MARKERS if os.environ.get(name)]
+    if marked:
         raise Problem("only the owner can approve or waive a contract, and this command was started by an "
-                      "agent the driver launched. Nothing was written.")
+                      "agent (its environment carries %s). Run it yourself in your own terminal. Nothing was "
+                      "written." % marked[0])
+    above = _agent_ancestor(_runner_programs())
+    if above:
+        raise Problem("only the owner can approve or waive a contract, and this command runs under the agent "
+                      "program %s. Run it yourself in your own terminal. Nothing was written." % above)
+    if build is None:
+        return
+    if driver_running(build.dir):
+        raise Problem("only the owner can approve or waive a contract, and the driver of this build is running, so "
+                      "an agent it started could be asking. Stop it first (factory stop --driver), then run this "
+                      "again. Nothing was written.")
+    calls = open_agent_calls(build.dir)
+    if calls:
+        raise Problem("only the owner can approve or waive a contract, and an agent call of this build is still "
+                      "open (%s). Wait for it to end, then run this again. Nothing was written." % calls[0])
 
 
 # ---------------------------------------------------------------------------
@@ -482,9 +719,11 @@ USAGE = ("factory contracts check [plan folder or CONTRACTS.json] [--json]\n"
 HELP = ("Each goal's acceptance contract, in CONTRACTS.json next to GOALS.md and GRAPH.yaml. check refuses "
         "contracts that are not whole or that only judge that the thing responded or had no error. review sends "
         "them in plain words to the plan reviewer (another company than the maker, text only) to attack them, "
-        "and keeps its notes in the build folder. approve and waive are for the owner only; when a contract "
-        "uses an outside service, approve needs --call-limit N, the most real calls per service for the whole "
-        "build, which the gateway enforces. The engine runs no piece whose contracts are not approved as they "
+        "and keeps its notes in the build folder. check also refuses subject.files a piece does not own and check "
+        "files a piece owns, and notes each goal of a several-goal piece that names no subject.files (it gets no "
+        "break credit). approve and waive are for the owner only, and are refused while the build's driver or an "
+        "agent call runs or from under an agent program; when a contract uses an outside service, approve needs "
+        "--call-limit N, the most real calls per service for the whole build, which the gateway enforces. The engine runs no piece whose contracts are not approved as they "
         "are now, and approves a piece only when every goal it owns passed its contract or was waived. run "
         "checks one goal for real on one commit, in a fresh copy.")
 
@@ -496,7 +735,7 @@ class _Parser(argparse.ArgumentParser):
 
 def _load_checked(folder):
     data = load_contracts(folder)
-    problems = check_contracts(data, plan_criteria(folder))
+    problems = check_contracts(data, plan_criteria(folder), plan_pieces(folder), project_root(folder))
     return data, problems
 
 
@@ -511,7 +750,7 @@ def _cmd_check(args):
     folder = plan_folder(os.getcwd(), args.where)
     data, problems = _load_checked(folder)
     if args.json:
-        print(json.dumps({"ok": not problems, "problems": problems,
+        print(json.dumps({"ok": not problems, "problems": problems, "notes": plan_notes(data, plan_pieces(folder)),
                           "goals": [c.get("goal") for c in contract_list(data)]}, sort_keys=True))
     if problems:
         sys.stderr.write("factory: the contracts have %d problem%s:\n" % (len(problems), "" if len(problems) == 1 else "s"))
@@ -522,6 +761,8 @@ def _cmd_check(args):
         count = len(contract_list(data))
         print("factory: the contracts are whole: %d contract%s, one for every goal in the plan"
               % (count, "" if count == 1 else "s"))
+        for text in plan_notes(data, plan_pieces(folder)):
+            print("factory: note: %s" % text)
     return lib.EXIT.OK
 
 
@@ -579,22 +820,20 @@ def _cmd_approve(args):
                 services.append(name)
     base, per = _call_limits(args.call_limit, services)
     build = lib.select_build(args.build)
-    if services and base is None and set(per) != set(services):
-        earlier = None
-        try:
-            import proof
-            earlier = proof.approved_call_limits(build.dir, services)
-        except Exception:
-            earlier = None
-        if earlier is None:
-            raise Problem("the contracts use outside services (%s), so the approval needs --call-limit N: the most "
-                          "real calls per service for the whole build. The gateway stops there and Factory asks you. "
-                          "Nothing was written." % ", ".join(services))
+    _refuse_agents(build)
+    resolved = {name: per.get(name, base) for name in services}
+    if any(value is None for value in resolved.values()):
+        # each approval sets the limit for the services of the contracts it approves (red team 3, item 11)
+        raise Problem("the contracts use outside services (%s), so the approval needs --call-limit N: the most "
+                      "real calls per service for the whole build. The gateway stops there and Factory asks you. "
+                      "Nothing was written." % ", ".join(services))
     extra = {}
     if base is not None:
         extra["call_limit"] = base
     if per:
         extra["call_limits"] = per
+    if resolved:
+        extra["service_limits"] = resolved
     _decide(build, "approved", OWNER, hashes, note=args.note, folder=folder, extra=extra)
     closed = _close_contract_questions(build)
     print("factory: the owner approved %d contract%s: %s" % (len(hashes), "" if len(hashes) == 1 else "s",
@@ -676,6 +915,7 @@ def _cmd_waive(args):
             raise Problem("the plan has no goal %s. Nothing was written." % goal)
         hashes[goal] = contract_hash(item) if item else None
     build = lib.select_build(args.build)
+    _refuse_agents(build)
     _decide(build, "waived", OWNER, hashes, reason=args.reason, folder=folder)
     print("factory: %s %s marked not checked for real. Reason: %s" % (
         ", ".join(args.goals), "is" if len(args.goals) == 1 else "are", args.reason))

@@ -20,6 +20,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -47,6 +48,11 @@ KINDS += RECORD_KINDS
 # Written only by the kit (contracts.py, runner.py). Kept out of KINDS on purpose, so
 # `factory log event --kind ...` can never write an approval or a run result by hand.
 CONTRACT_KINDS = ("contract_approval", "contract_run", "goal_result")
+# The "Tests catch breaks" rule, fixed in code (red team 3, item 9): the check must catch at least 80 percent
+# of the breaks Factory could judge, and at least 3 must be judged. No setting lowers it; the engine seals it
+# on each goal result and the board uses the same values.
+BREAKS_MIN_RATIO = 0.8
+BREAKS_MIN_VALID = 3
 STATUSES = ("running", "done", "failed", "stopped")
 CLOSED_STATUSES = ("done", "failed", "stopped")
 FAILURE_CLASSES = ("spec-ambiguity", "test-wrong", "impl-bug", "env-tooling", "flaky",
@@ -1441,11 +1447,22 @@ class Tx(object):
 # record integrity (G4.15): every line carries a seal chained to the line before
 # ---------------------------------------------------------------------------
 
+def _owner_only(path):
+    """Make a file readable and writable by its owner only (mode 600), when it is not already."""
+    try:
+        if stat.S_IMODE(os.lstat(str(path)).st_mode) & 0o077:
+            os.chmod(str(path), 0o600)
+    except OSError:
+        pass
+
+
 def _record_key(build_dir):
     """The secret that seals record lines. Made once per build, kept in its folder. None if it cannot be kept."""
     path = Path(build_dir) / "record.key"
     try:
-        return path.read_bytes()
+        data = path.read_bytes()
+        _owner_only(path)
+        return data
     except OSError:
         pass
     try:
@@ -4301,8 +4318,18 @@ def _run_view(line, manifest, problem, faults, services, now_e):
         "commit": line.get("commit") if isinstance(line.get("commit"), str) else None,
         "manifest": line.get("manifest") if isinstance(line.get("manifest"), str) else None,
         "evidence_ok": problem is None, "evidence": [], "break_detail": None, "calls": 0,
+        "service": line.get("service") if isinstance(line.get("service"), str) else None,
+        "changed_reply": False, "gateway_503": False,
     }
     if manifest is not None:
+        for call in manifest.get("gateway_lines") or []:
+            if not isinstance(call, dict) or (view["service"] and call.get("service") != view["service"]):
+                continue
+            # the gateway's own record that the fault was really delivered (red team 3, item 7)
+            if call.get("mode") == "wrong" and call.get("changed") is True and call.get("upstream_called"):
+                view["changed_reply"] = True
+            if call.get("mode") == "unavailable" and call.get("status") == 503:
+                view["gateway_503"] = True
         mutation = manifest.get("mutation") if isinstance(manifest.get("mutation"), dict) else None
         if mode in ("code_break", "unrelated") and mutation and isinstance(mutation.get("description"), str):
             view["break_detail"] = redact_plain(mutation["description"])[:200]
@@ -4360,6 +4387,54 @@ def _review_kind(contract, result_line):
     return None
 
 
+ADDS_UP_REASON = "the record does not add up"
+SAME_USER_WARNING = ("Same user: a harmful builder could forge approvals or read keys until project code runs as a "
+                     "separate user.")
+
+
+def _breaks_enough(caught, valid):
+    """The fixed rule: at least BREAKS_MIN_VALID judged breaks, and at least BREAKS_MIN_RATIO of them caught."""
+    if valid < BREAKS_MIN_VALID:
+        return False
+    return caught >= int(-(-(BREAKS_MIN_RATIO * valid - 1e-9) // 1))
+
+
+def _pass_gaps(views, contract, faults, services):
+    """What a claimed pass lacks in its sealed runs, in plain words (an empty list when it adds up).
+
+    Every normal run passed; every fault run the contract asks for is there and did what it asks, with the
+    gateway's own record of the fault; the harmless change still passed; the breaks meet the fixed rule
+    when the contract asks for breaks; and every counted run has its sealed evidence."""
+    gaps = []
+    faults = faults if isinstance(faults, dict) else {}
+    if not isinstance(contract, dict):
+        return ["the contract that was checked is not in the sealed runs"]
+    normal = [v for v in views if v["mode"] == "normal"]
+    if not normal or any(v["outcome"] != "pass" for v in normal):
+        gaps.append("not every normal run passed")
+    if any(not v["evidence_ok"] for v in views):
+        gaps.append("a run has no sealed evidence")
+    if not any(v["mode"] == "unrelated" and v["outcome"] == "pass" for v in views):
+        gaps.append("there is no passing run with a harmless change")
+    if faults.get("code_break") == "fail":
+        breaks = [v for v in views if v["mode"] == "code_break"]
+        caught = sum(1 for v in breaks if v["outcome"] == "fail")
+        valid = caught + sum(1 for v in breaks if v["outcome"] == "pass")
+        if not _breaks_enough(caught, valid):
+            gaps.append("the check caught %d of %d breaks" % (caught, valid))
+    for service in services:
+        for mode, proof_key in (("wrong_reply", "changed_reply"), ("unavailable", "gateway_503")):
+            expect = faults.get(mode)
+            if expect not in ("fail", "pass"):
+                continue
+            found = [v for v in views if v["mode"] == mode and v.get("service") in (None, service)]
+            if not any(v["outcome"] == expect and v[proof_key] for v in found):
+                gaps.append("no run shows %s for the service %s" % (
+                    "a wrong reply delivered" if mode == "wrong_reply" else "the service made unavailable",
+                    service))
+    return gaps
+
+
 def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, waiver, build_dir, key, now_e,
                notes):
     """One goal as the board shows it. `notes` collects (kind, plain sentence) for what does not add up."""
@@ -4406,6 +4481,14 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
                                 "passed, so it is shown as couldn't tell."))
         result = "couldnt_tell"
         reasons.append("the recorded result does not match the recorded runs")
+    elif result == "passed":
+        # the board does its own sums from the sealed runs (red team 3, item 12)
+        missing = _pass_gaps(views, contract, faults, services)
+        if missing:
+            notes.append(("adds_up", "The record says this goal passed its contract, but its sealed runs do not "
+                                     "add up to a pass (%s), so it is shown as couldn't tell." % missing[0]))
+            result = "couldnt_tell"
+            reasons.append(ADDS_UP_REASON)
     if latest is not None and result == "couldnt_tell":
         # a plain reason Factory wrote for the owner is used as given; any other reason is put in plain words
         own = latest.get("reason_plain")
@@ -4444,7 +4527,7 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
     if result == "passed":
         for bkey, kind in claimed:
             if bkey == "real_service":
-                if calls and any(v["outcome"] == "fail" for v in wrong):
+                if calls and any(v["outcome"] == "fail" and v["changed_reply"] for v in wrong):
                     badges.append(_badge("real_service", behind=(
                         "%s with the service's own request id in the normal runs. With a wrong reply on "
                         "purpose, the check failed." % _count_phrase(calls, "%d real call was recorded",
@@ -4455,7 +4538,7 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
                                            "the badge is not shown."))
             elif bkey == "catches_breaks":
                 valid = caught + survived
-                if valid >= 3 and caught * 10 >= valid * 8:
+                if _breaks_enough(caught, valid):
                     extra = (" %s thrown out because the code did not build or start." % (
                         _count_phrase(thrown, "%d more was", "%d more were"))) if thrown else ""
                     badges.append(_badge("catches_breaks", behind="The check caught %d of %d breaks.%s" % (
@@ -4642,11 +4725,19 @@ def goals_board(build_dir, plan_pieces=None, now_e=None):
     for kind, (one, many) in _NOTE_WARNINGS:
         if note_counts.get(kind):
             warnings.append(_count_phrase(len(note_counts[kind]), one, many))
+    every_run = [line for found in runs.values() for line in found]
+    if every_run and not all(any(isinstance(label, str) and label.startswith("Separate user")
+                                 for label in line.get("labels") or []) for line in every_run):
+        warnings.append(SAME_USER_WARNING)  # a known limit (REFERENCE.md), said plainly until it is fixed
     return {"items": items, "summary": goals_summary(items) if items else None, "warnings": warnings,
             "words": [{"word": w, "meaning": m} for w, m in GOAL_WORDS], "pass_means": WHAT_A_PASS_MEANS}
 
 
 _NOTE_WARNINGS = (
+    ("adds_up", ("%d goal is recorded as passed, but the record does not add up, so it is shown as couldn't "
+                 "tell. Open the goals to read why.",
+                 "%d goals are recorded as passed, but the record does not add up, so they are shown as couldn't "
+                 "tell. Open the goals to read why.")),
     ("badge", ("%d goal has a badge on the record that its runs do not back, so that badge is not shown. "
                "Open the goals to read why.",
                "%d goals have a badge on the record that their runs do not back, so those badges are not "

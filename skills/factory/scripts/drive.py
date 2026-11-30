@@ -7,6 +7,7 @@ scheduling, records, ownership, restart and exit reasons are decided here.
 Python 3.9 standard library only.
 """
 
+import fcntl
 import importlib
 import json
 import os
@@ -521,8 +522,17 @@ class _Driver(object):
                          rubric_pass=[], rubric_fail=["PROOF"], sent_back=[problem])
                 return
         if merged is None:
-            commit = self.hooks.merge_files(piece, worktree, paths)
-            self.add("merge", node=piece, commit=commit, paths=list(paths))
+            try:
+                commit = self.hooks.merge_files(piece, worktree, paths)
+            except Exception as exc:
+                if not getattr(exc, "merge_refused", False):
+                    raise
+                # the files about to be merged are not exactly the tested ones: nothing was merged
+                self.add("verdict", node=piece, round=self.top_round(piece), verdict="rejected", judged_by="kit",
+                         rubric_pass=[], rubric_fail=["PROOF"], sent_back=[str(exc)])
+                return
+            self.add("merge", node=piece, commit=commit, paths=list(paths),
+                     content_hash=(self.latest_verdict(piece) or {}).get("content_hash"))
         else:
             commit = merged
         began = self._now()
@@ -941,7 +951,16 @@ def _build_of_dir(build):
 def _drive_cmd(args):
     workspace = importlib.import_module("workspace")
     spec, hooks, build = workspace.build_driver_spec(_flag(args, "--build"), os.getcwd())
-    result = run_driver(spec, hooks)
+    # held while the driver runs: the owner's approvals and waivers are refused meanwhile (contracts.py)
+    lock = os.open(str(Path(build.dir) / "driver.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            pass  # another driver of this build holds it: approvals are refused either way
+        result = run_driver(spec, hooks)
+    finally:
+        os.close(lock)
     print("factory: " + result["message"])
     return result["exit_code"]
 

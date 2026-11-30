@@ -130,8 +130,20 @@ def make_build(state, repo, project="toy", build_id="b1"):
     return folder
 
 
+OWNER_TERMINAL = TESTS_DIR / "owner_terminal.py"
+
+
+def owner_argv(argv):
+    """The owner's approvals and waivers run as from the owner's own terminal (owner_terminal.py): never
+    as a child of the agent that may be running these tests, which Factory refuses."""
+    args = list(argv)
+    if args[2:4] in (["contracts", "approve"], ["contracts", "waive"]):
+        return [sys.executable, str(OWNER_TERMINAL)] + args
+    return args
+
+
 def factory(cwd, env, *args, timeout=120):
-    return subprocess.run([sys.executable, str(FACTORY)] + list(args), cwd=str(cwd), env=env,
+    return subprocess.run(owner_argv([sys.executable, str(FACTORY)] + list(args)), cwd=str(cwd), env=env,
                           capture_output=True, text=True, timeout=timeout)
 
 
@@ -188,7 +200,7 @@ def waive_plan_goals(repo, env, reason=ENGINE_WAIVER, plan="GRAPH.yaml"):
         return None
     clean = dict(env)
     clean.pop("FACTORY_STARTED_BY", None)
-    done = subprocess.run([sys.executable, str(FACTORY), "contracts", "waive"] + goals + ["--reason", reason],
+    done = subprocess.run(owner_argv([sys.executable, str(FACTORY), "contracts", "waive"] + goals + ["--reason", reason]),
                           cwd=str(repo), env=clean, capture_output=True, text=True, timeout=60)
     if done.returncode != 0:
         raise AssertionError("the owner's waiver failed: %s" % (done.stderr or done.stdout))

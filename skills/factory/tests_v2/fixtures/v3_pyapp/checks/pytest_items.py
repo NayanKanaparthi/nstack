@@ -2,11 +2,14 @@
 
 import os
 
+import pytest
+
 from client import add
 
 
-def test_adding_a_fresh_item_counts_one():
-    fresh = os.environ["FACTORY_FRESH"]
+# the fresh input is in the test's name, so the report shows the input the check used
+@pytest.mark.parametrize("fresh", [os.environ.get("FACTORY_FRESH", "none")])
+def test_adding_a_fresh_item_counts_one(fresh):
     status, body = add(fresh)
     assert status == 201
     assert body["name"] == fresh

@@ -422,6 +422,7 @@ def _clean(text, keys, limit=None):
 def _locked(path, action):
     fd = os.open(str(path), os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
     try:
+        os.fchmod(fd, 0o600)  # the build-wide count is the owner's alone, even when an older run made it wider
         fcntl.flock(fd, fcntl.LOCK_EX)
         chunks, offset = [], 0
         while True:
@@ -910,6 +911,22 @@ def _serve():
     return lib.EXIT.OK
 
 
+GATEWAY_ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR")
+
+
+def gateway_env(settings, env=None):
+    """The gateway's own environment: only what it needs to run and reach the services (red team 3,
+    item 10), plus the key variable each service names. Never the owner's whole environment."""
+    env = os.environ if env is None else env
+    out = {name: env[name] for name in GATEWAY_ENV_KEEP if name in env}
+    out.setdefault("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+    for entry in services_of(settings).values():
+        kind, where = _key_source(entry)
+        if kind == "env" and where in env:
+            out[where] = env[where]
+    return out
+
+
 def start(settings, mode, run_id, record_path, build_dir=None, limits=None, env=None, timeout_s=20,
           max_life_s=6 * 3600):
     """Start the gateway for one run. Returns (process, {service: base_url}).
@@ -918,7 +935,8 @@ def start(settings, mode, run_id, record_path, build_dir=None, limits=None, env=
     unavailable, or a dict {service: mode}. record_path: the JSON lines file for this run's calls.
     build_dir: the build folder holding the build-wide count (default: the record's folder).
     limits: {service: calls} or {service: {"calls": N, "tokens": M}} set at plan approval; wins over
-    the settings. env: the owner's environment the keys are read from (default: this process's).
+    the settings. env: the owner's environment the keys are read from (default: this process's); the
+    gateway gets only gateway_env() of it.
     With no services declared, returns (None, {}).
     """
     services = services_of(settings)
@@ -936,7 +954,7 @@ def start(settings, mode, run_id, record_path, build_dir=None, limits=None, env=
            "max_life_s": max_life_s}
     proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--serve"],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            env=dict(os.environ if env is None else env), close_fds=True, start_new_session=True)
+                            env=gateway_env(settings, env), close_fds=True, start_new_session=True)
     try:
         proc.stdin.write(json.dumps(cfg).encode("utf-8"))
         proc.stdin.close()

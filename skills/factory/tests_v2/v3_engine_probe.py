@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Drives the REAL engine objects for one piece, step by step, in its own process (red team 3 tests).
+
+The driver's own loop gives no moment between an approval and its merge, so these tests take the steps
+one at a time with the real objects the driver uses: the real driver spec and RealHooks
+(workspace.build_driver_spec), a real work copy, the real contract gate, the real driver's merge guard
+and merge (drive._Driver.merge_and_test), on a real git project made by v3b_support. Nothing here stands
+in for the unit under test; this only decides WHEN each real step happens.
+
+    v3_engine_probe.py <instructions json file>
+
+Instructions: {"build": "project/id", "piece": "P1",
+  "files": {path: text} written into the work copy before the gate,
+  "gate": true|false (run the real contract gate),
+  "tamper": {path: text} written after the gate (before the merge),
+  "approve_hash": "computed" | null | "<hex>" (the content hash on the approved verdict),
+  "action": "merge" | "guard"}
+Prints one JSON object: gate (ok, goals), content_hash, guard (the merge guard's answer), merged
+(the merge lines the driver wrote), verdicts (the verdict lines the driver wrote).
+"""
+
+import importlib
+import json
+import os
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+
+def main(path):
+    steps = json.loads(Path(path).read_text())
+    workspace = importlib.import_module("workspace")
+    drive = importlib.import_module("drive")
+    loop = importlib.import_module("loop")
+    spec, hooks, build = workspace.build_driver_spec(steps["build"], os.getcwd())
+    piece = steps.get("piece", "P1")
+    plan = spec["loop_specs"][piece]
+    head = workspace._git(spec["repo"], "rev-parse", "HEAD").stdout.strip()
+    worktree = hooks.create_worktree(piece, head, str(Path(spec["build_dir"]) / "work" / piece))
+    for relative, text in (steps.get("files") or {}).items():
+        target = Path(worktree) / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    names = sorted(set(plan.get("owns_files") or []) | set(plan.get("test_files") or []))
+    try:
+        content_hash = loop.files_hash(worktree, names)
+    except OSError:
+        content_hash = None  # the piece's files are not written (a merge guard question only)
+    out = {"content_hash": content_hash}
+    if steps.get("gate"):
+        gate = hooks.contract_gate(piece, 1, content_hash)
+        out["gate"] = {"ok": gate.get("ok"), "goals": {g: v.get("result") for g, v in gate["goals"].items()},
+                       "sent_back": gate.get("sent_back")}
+    for relative, text in (steps.get("tamper") or {}).items():
+        (Path(worktree) / relative).write_text(text)
+    approved = steps.get("approve_hash", "computed")
+    approved = content_hash if approved == "computed" else approved
+    driver = drive._Driver(spec, hooks)
+    driver.worktrees[piece] = worktree
+    driver.add("verdict", node=piece, round=1, verdict="approved", judged_by="checker",
+               rubric_pass=list(plan.get("criteria") or []), rubric_fail=[], content_hash=approved)
+    if steps.get("action") == "guard":
+        out["guard"] = driver.proof_problem(piece)
+    else:
+        paths = list(hooks.changed_paths(piece, worktree))
+        driver.merge_and_test(piece, worktree, paths)
+    out["merged"] = [x for x in driver.new if x.get("kind") == "merge"]
+    out["verdicts"] = [x for x in driver.new if x.get("kind") == "verdict"]
+    out["tests"] = [x for x in driver.new if x.get("kind") == "tests_run"]
+    print(json.dumps(out, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1]))

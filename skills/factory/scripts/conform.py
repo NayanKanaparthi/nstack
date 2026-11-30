@@ -119,7 +119,7 @@ def main(argv):
         "unexplained_items": [lib.departure_text(item) for item in dep["unexplained_items"]],
     }
     proof = __import__("proof")
-    contract_counts = proof.record_counts([r for r in trace_rows if isinstance(r, dict)])
+    contract_counts = proof.record_counts([r for r in trace_rows if isinstance(r, dict)], proof.plan_goal_map(bdir))
     unproven = list((contract_counts or {}).get("merged_without_proof") or [])
     ok = not (missing or unplanned or duplicate or unfinished or deviations["unexplained"] or unproven)
     result = {

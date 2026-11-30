@@ -136,6 +136,54 @@ def files_hash(root, paths):
     return hashlib.sha256("".join(manifest).encode("utf-8")).hexdigest()
 
 
+def hash_paths(repo, owned, test_files):
+    """(paths to hash, names that are missing) for a piece's owned and test files under `repo`.
+    A glob is expanded; one with no match is missing."""
+    repo = Path(repo)
+    paths, missing = [], []
+    for entry in sorted(set(owned or []) | set(test_files or [])):
+        if any(ch in entry for ch in "*?["):
+            base = Path(entry)
+            hits = sorted(repo.glob(entry)) if not base.is_absolute() else []
+            if not hits:
+                missing.append(entry)
+            for hit in hits:
+                try:
+                    paths.append(hit.relative_to(repo).as_posix())
+                except ValueError:
+                    paths.append(str(hit))
+        else:
+            full = Path(entry) if Path(entry).is_absolute() else repo / entry
+            if not full.exists():
+                missing.append(entry)
+            paths.append(entry)
+    return paths, missing
+
+
+def content_hash(repo, owned, test_files, hasher=None):
+    """The content hash of a piece: a hex hash of its owned and tested files under `repo`, or None when
+    it cannot be made. The loop records it on an approval; the merge recomputes it on the exact files it
+    merges. A file that is not there yet is hashed as missing, so the hash still changes when it appears
+    or vanishes; a file that exists but cannot be read gives None."""
+    repo = Path(repo)
+    paths, missing = hash_paths(repo, owned, test_files)
+    if not missing:
+        try:
+            value = hasher(paths) if callable(hasher) else files_hash(repo, paths)
+            return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) else None
+        except OSError:
+            pass
+    manifest = []
+    for name in sorted(set(paths) | set(missing)):
+        full = Path(name) if Path(name).is_absolute() else repo / name
+        try:
+            digest = hashlib.sha256(full.read_bytes()).hexdigest() if full.exists() else "missing"
+        except OSError:
+            return None
+        manifest.append("%s\0%s\n" % (name, digest))
+    return hashlib.sha256("".join(manifest).encode("utf-8")).hexdigest()
+
+
 def file_sha256(root, path):
     full = Path(path) if Path(path).is_absolute() else Path(root) / path
     return hashlib.sha256(full.read_bytes()).hexdigest()
@@ -503,46 +551,11 @@ class _Loop(object):
 
     def _hash_paths(self):
         """(paths to hash, names that are missing). A glob is expanded; one with no match is missing."""
-        paths, missing = [], []
-        for entry in sorted(set(self.owned) | set(self.test_files)):
-            if any(ch in entry for ch in "*?["):
-                base = Path(entry)
-                hits = sorted(self.repo.glob(entry)) if not base.is_absolute() else []
-                if not hits:
-                    missing.append(entry)
-                for hit in hits:
-                    try:
-                        paths.append(hit.relative_to(self.repo).as_posix())
-                    except ValueError:
-                        paths.append(str(hit))
-            else:
-                full = Path(entry) if Path(entry).is_absolute() else self.repo / entry
-                if not full.exists():
-                    missing.append(entry)
-                paths.append(entry)
-        return paths, missing
+        return hash_paths(self.repo, self.owned, self.test_files)
 
     def _hash(self):
-        """A hex hash of the owned and tested files, or None when it cannot be made.
-
-        A file that is not there yet is hashed as missing, so the hash still changes when it
-        appears or vanishes; a file that exists but cannot be read gives None."""
-        paths, missing = self._hash_paths()
-        if not missing:
-            try:
-                value = self.hooks.files_hash(paths)
-                return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) else None
-            except OSError:
-                pass
-        manifest = []
-        for name in sorted(set(paths) | set(missing)):
-            full = Path(name) if Path(name).is_absolute() else self.repo / name
-            try:
-                digest = hashlib.sha256(full.read_bytes()).hexdigest() if full.exists() else "missing"
-            except OSError:
-                return None
-            manifest.append("%s\0%s\n" % (name, digest))
-        return hashlib.sha256("".join(manifest).encode("utf-8")).hexdigest()
+        """A hex hash of the owned and tested files, or None when it cannot be made (content_hash)."""
+        return content_hash(self.repo, self.owned, self.test_files, self.hooks.files_hash)
 
     def _missing_note(self):
         _paths, missing = self._hash_paths()
@@ -949,7 +962,7 @@ class _Loop(object):
         if self.test_files:
             if not todo:
                 return True
-        elif self.locks or self.resumed:
+        elif any(p not in (self.spec.get("check_files") or []) for p in self.locks) or self.resumed:
             return True
         proofs = self.spec.get("criteria_proof") or {}
         lines = ["Piece: %s" % self.name]
@@ -1013,6 +1026,20 @@ class _Loop(object):
             self.hooks.lock_test(path, sha)
         return True
 
+    def lock_check_files(self):
+        """Lock the project files the goals' checks and confirmations run (spec "check_files"), with the
+        tests, before any builder runs: a builder that changes one stops the piece (red team 3, item 6)."""
+        for path in self.spec.get("check_files") or []:
+            if path in self.locks:
+                continue
+            try:
+                sha = file_sha256(self.repo, path)
+            except OSError:
+                continue  # not in this copy: the contract run says so when it needs it
+            self.locks[path] = sha
+            self.add("test_lock", path=path, sha256=sha)
+            self.hooks.lock_test(path, sha)
+
     # -- main --------------------------------------------------------------
 
     def _contract_wait(self, question):
@@ -1032,6 +1059,7 @@ class _Loop(object):
         if violation:
             return self._lock_stop(violation)
         self.lock_violation = None
+        self.lock_check_files()
         if self.pending_stop == lockpolicy.STOP_REASON:
             self.pending_stop = None  # the lock was lawfully replaced; nothing to ask the owner
         if self.pending_stop:

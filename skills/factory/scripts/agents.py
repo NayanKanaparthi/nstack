@@ -1737,7 +1737,7 @@ def cmd_check(argv):
         counts.update({"expected": len(expected), "logged": len(agent_spans), "matched": matched,
                        "missing": len(missing), "unplanned": len(unplanned), "duplicate": len(duplicate)})
     proof = importlib.import_module("proof")
-    contract_counts = proof.record_counts(lib.raw_lines(build.dir))
+    contract_counts = proof.record_counts(lib.raw_lines(build.dir), proof.plan_goal_map(build.dir))
     unproven = ["Merged without proof: %s" % item for item in (contract_counts or {}).get("merged_without_proof") or []]
     findings = missing + unplanned + duplicate + unfinished + unproven
     summary = ("Expected %(expected)d, logged %(logged)d, matched %(matched)d, missing %(missing)d, "

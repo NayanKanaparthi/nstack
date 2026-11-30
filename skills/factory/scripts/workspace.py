@@ -38,6 +38,12 @@ def _fast_cmd(cfg):
     return cmd if isinstance(cmd, (str, list)) and cmd else FAST_TESTS_DEFAULT
 
 
+class MergeRefused(RuntimeError):
+    """The merge would not be exactly the tested files: nothing is merged, the piece is sent back."""
+
+    merge_refused = True
+
+
 class _Stopped(Exception):
     """The driver was asked to stop: no new launch may start."""
 
@@ -258,9 +264,10 @@ class RealHooks(object):
         return proof.run_gate(ctx)
 
     def proof_problem(self, piece, content_hash):
-        """The merge guard: None when every goal of the piece passed its contract or was waived."""
+        """The merge guard: None when every goal of the piece has a current result (passed for the contract
+        approved as it is now, or waived by the owner's current decision) for exactly these files."""
         proof = importlib.import_module("proof")
-        return proof.proof_problem(self.build_dir, piece, self._goals(piece), content_hash)
+        return proof.proof_problem(self.build_dir, piece, self._goals(piece), content_hash, self.plan_folder())
 
     # -- plain summaries -----------------------------------------------------
 
@@ -460,8 +467,82 @@ class RealHooks(object):
             self._remove_candidate_dir(held["dir"], held.get("root"))
             self._candidate_mark().write_text("{}", encoding="utf-8")
 
+    def _approved_hash(self, piece):
+        """The content hash on the piece's newest verdict, when that verdict is an approval (sealed lines)."""
+        lib = importlib.import_module("factorylib")
+        found = None
+        for line in lib._trusted_lines(self.build_dir):
+            if line.get("kind") == "verdict" and line.get("node") == piece:
+                found = line
+        if found is None or found.get("verdict") != "approved":
+            return None
+        return found.get("content_hash")
+
+    def _snapshot_hash(self, piece, commit):
+        """The content hash of exactly the files in `commit`, checked out on their own (never the live copy)."""
+        loop = importlib.import_module("loop")
+        plan = (self.spec.get("loop_specs") or {}).get(piece) or {}
+        root = tempfile.mkdtemp(prefix="factory-merge-check-")
+        folder = os.path.join(root, "c")
+        try:
+            made = _git(self.repo, "worktree", "add", "--detach", folder, commit)
+            if made.returncode:
+                raise MergeRefused("Factory could not check out the files it was about to merge (%s)"
+                                   % made.stderr.strip()[:200])
+            return loop.content_hash(folder, list(plan.get("owns_files") or []), list(plan.get("test_files") or []))
+        finally:
+            self._remove_candidate_dir(folder, root)
+
+    @staticmethod
+    def _entries(repo, treeish, paths=None):
+        """{path: (mode, object)} of a commit or tree (only `paths` when given). Raises MergeRefused."""
+        done = _git(repo, "ls-tree", "-r", "-z", "--full-tree", treeish)
+        if done.returncode:
+            raise MergeRefused("Factory could not read the files of %s (%s)" % (treeish[:12], done.stderr.strip()[:200]))
+        out = {}
+        for item in done.stdout.split("\0"):
+            if not item:
+                continue
+            meta, name = item.split("\t", 1)
+            mode, _kind, obj = meta.split()
+            if paths is None or name in paths:
+                out[name] = (mode, obj)
+        return out
+
     def merge_files(self, piece, worktree, paths):
-        """Build a candidate (main plus the piece) in a temporary work copy. Main does not move here."""
+        """Build a candidate (main plus exactly the tested files of the piece) in a temporary work copy.
+
+        Red team 3, items 3 and 4. Immediately before merging: take the piece's files as a commit, hash
+        exactly those files again and require the approved verdict's hash and every goal result's hash (and
+        the tree the contract runs tested); then apply the git diff of that commit (deletions, file modes and
+        links as they are, never followed), check every git step, and compare the candidate's files with the
+        tested ones before anything is recorded. Main does not move here. Raises MergeRefused."""
+        proof = importlib.import_module("proof")
+        try:
+            snapshot, tree = proof.candidate_commit(worktree)
+        except proof.GateProblem as exc:
+            raise MergeRefused("Factory could not take the piece's files to merge them (%s)" % exc)
+        approved = self._approved_hash(piece)
+        now = self._snapshot_hash(piece, snapshot)
+        if not approved or not now or now != approved:
+            raise MergeRefused("PROOF: nothing was merged, because the piece's files changed after they were "
+                               "approved and checked (or their fingerprint is missing), so they are not the files "
+                               "that passed.")
+        problem = proof.proof_problem(self.build_dir, piece, self._goals(piece), now, self.plan_folder(), tree)
+        if problem:
+            raise MergeRefused(problem)
+        base = self.bases.get(piece)
+        if not base:
+            found = _git(worktree, "merge-base", "HEAD", _git(self.repo, "rev-parse", "HEAD").stdout.strip())
+            base = found.stdout.strip() if found.returncode == 0 else None
+        if not base:
+            raise MergeRefused("Factory could not find where the piece's copy started, so nothing was merged")
+        literal = [":(literal)%s" % p for p in paths]
+        diff = subprocess.run(["git", "-C", str(self.repo), "diff", "--binary", "--full-index", "--no-renames",
+                               "--no-ext-diff", "--no-textconv", base, snapshot, "--"] + literal,
+                              capture_output=True, timeout=120) if paths else None
+        if diff is not None and diff.returncode:
+            raise MergeRefused("Factory could not read the piece's changes (%s)" % diff.stderr.decode("utf-8", "replace")[:200])
         self._drop_candidate()
         self.clean_leftover_candidate()
         head = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
@@ -472,17 +553,35 @@ class RealHooks(object):
         if made.returncode:
             self._remove_candidate_dir(cand, folder)
             raise RuntimeError("could not make the candidate for %s: %s" % (piece, made.stderr.strip()))
-        for relative in paths:
-            source = Path(worktree) / relative
-            target = Path(cand) / relative
-            if source.is_file():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(source), str(target))
-        if paths:
-            _git(cand, "add", "-A", "--", *paths)
-        _git(cand, "-c", "user.name=factory", "-c", "user.email=factory" + chr(64) + "localhost.invalid",
-             "commit", "-q", "-m", "factory: %s approved" % piece)
-        commit = _git(cand, "rev-parse", "HEAD").stdout.strip()
+
+        def refuse(text):
+            self._remove_candidate_dir(cand, folder)
+            self._candidate_mark().write_text("{}", encoding="utf-8")
+            raise MergeRefused(text)
+
+        if diff is not None and diff.stdout:
+            applied = subprocess.run(["git", "-C", cand, "apply", "--index", "--binary", "--whitespace=nowarn", "-"],
+                                     input=diff.stdout, capture_output=True, timeout=120)
+            if applied.returncode:
+                refuse("Factory could not apply the piece's tested changes to the project (%s)"
+                       % applied.stderr.decode("utf-8", "replace").strip()[:200])
+        done = _git(cand, "-c", "user.name=factory", "-c", "user.email=factory" + chr(64) + "localhost.invalid",
+                    "commit", "-q", "--allow-empty", "--no-verify", "-m", "factory: %s approved" % piece)
+        if done.returncode:
+            refuse("Factory could not record the merge (%s)" % done.stderr.strip()[:200])
+        found = _git(cand, "rev-parse", "--verify", "HEAD")
+        if found.returncode or not found.stdout.strip():
+            refuse("Factory could not read the merge it made")
+        commit = found.stdout.strip()
+        expected = self._entries(self.repo, head)
+        tested = self._entries(self.repo, tree, list(paths))
+        for name in paths:
+            if name in tested:
+                expected[name] = tested[name]
+            else:
+                expected.pop(name, None)
+        if self._entries(self.repo, commit) != expected:
+            refuse("PROOF: nothing was merged, because the merged files would not be exactly the tested files")
         self.candidate = {"piece": piece, "dir": cand, "root": folder, "commit": commit}
         return commit
 
@@ -715,6 +814,17 @@ def _read_contract_words(repo, cfg):
     return out
 
 
+def _read_check_files(repo, cfg):
+    """{goal: [project files its check and confirmation run]}: locked with the tests (red team 3, item 6)."""
+    sched = importlib.import_module("sched")
+    contracts = importlib.import_module("contracts")
+    try:
+        items = contracts.contract_list(contracts.load_contracts(sched._plan_dir(Path(repo), cfg)))
+    except Exception:
+        return {}
+    return {item["goal"]: contracts.contract_files(item, repo) for item in items if isinstance(item.get("goal"), str)}
+
+
 def role_company(cfg, role):
     """The company of the model a role uses, read from the models list of the settings (None if unknown)."""
     roles = cfg.get("roles") if isinstance(cfg, dict) and isinstance(cfg.get("roles"), dict) else {}
@@ -755,6 +865,7 @@ def build_driver_spec(build_arg, cwd):
     spec_pieces, loop_specs = [], {}
     proofs = _read_proofs(repo)
     contract_words = _read_contract_words(repo, cfg)
+    check_files = _read_check_files(repo, cfg)
     for piece in pieces:
         lists, fields = piece["lists"], piece["fields"]
         spec_pieces.append({"id": piece["id"], "depends_on": lists["depends_on"], "owns_files": lists["owns_files"],
@@ -768,6 +879,7 @@ def build_driver_spec(build_arg, cwd):
             "max_rounds": fields.get("max_rounds", 5), "max_minutes": fields.get("max_minutes", 60),
             "no_progress_rounds": fields.get("no_progress_rounds", 2), "check_cmd": fields.get("check_cmd"),
             "owns_files": lists["owns_files"], "test_files": lists["test_files"],
+            "check_files": sorted({f for c in lists["criteria"] for f in check_files.get(c, [])}),
             "tests_by": fields.get("tests_by"), "purpose": fields.get("purpose"),
             "builder_company": role_company(cfg, "maker"),
             "builder_runner": role_runner(cfg, "maker"),

@@ -137,23 +137,43 @@ def read_junit(path):
         out["problem"] = text
         return out
 
+    data, problem = read_report_bytes(path)
+    if data is None:
+        return refuse(problem)
+    return parse_junit(data)
+
+
+def read_report_bytes(path):
+    """(bytes, None) of a report read once, or (None, plain problem). A link or a non-plain file is refused."""
     path = Path(path)
     try:
         info = os.lstat(str(path))
     except OSError:
-        return refuse("the check wrote no report where Factory asked (FACTORY_RESULTS)")
+        return None, "the check wrote no report where Factory asked (FACTORY_RESULTS)"
     if stat.S_ISLNK(info.st_mode):
-        return refuse("the report is a link to another file, not a report the check wrote")
+        return None, "the report is a link to another file, not a report the check wrote"
     if not stat.S_ISREG(info.st_mode):
-        return refuse("the report is not a plain file")
+        return None, "the report is not a plain file"
     if info.st_size > JUNIT_MAX_BYTES:
-        return refuse("the report is larger than %d MB" % (JUNIT_MAX_BYTES // (1024 * 1024)))
+        return None, "the report is larger than %d MB" % (JUNIT_MAX_BYTES // (1024 * 1024))
     try:
         fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "rb") as stream:
             data = stream.read(JUNIT_MAX_BYTES + 1)
     except OSError:
-        return refuse("the report could not be read")
+        return None, "the report could not be read"
+    return data, None
+
+
+def parse_junit(data):
+    """Read one JUnit XML report from the exact bytes given (the same rules as read_junit)."""
+    out = {"readable": False, "problem": None, "tests": 0, "failures": 0, "errors": 0, "skipped": 0,
+           "passed": 0, "cases": [], "sha256": None}
+
+    def refuse(text):
+        out["problem"] = text
+        return out
+
     out["sha256"] = hashlib.sha256(data).hexdigest()
     if len(data) > JUNIT_MAX_BYTES:
         return refuse("the report is larger than %d MB" % (JUNIT_MAX_BYTES // (1024 * 1024)))
@@ -425,6 +445,7 @@ class _Run(object):
         self.check_exit = None
         self.timed_out = False
         self.report = None
+        self.report_bytes = None
         self.junit = {}
         self.confirm = None
         self.outcome = None
@@ -645,11 +666,65 @@ class _Run(object):
         item = self.step("check", action.get("check_cmd"), timeout, results=True)
         self.check_exit = item["exit_code"]
         self.timed_out = item["timed_out"]
-        self.report = read_junit(self.results)
+        # read once: these exact bytes are classified and these exact bytes are sealed (red team 3, item 13)
+        self.report_bytes, problem = read_report_bytes(self.results)
+        if self.report_bytes is None:
+            self.report = parse_junit(b"")
+            self.report.update(problem=problem, sha256=None)
+        else:
+            self.report = parse_junit(self.report_bytes)
         self.junit = {k: self.report.get(k) for k in ("readable", "problem", "tests", "failures", "errors",
                                                       "skipped", "passed", "sha256")}
         self.junit["cases"] = self.report.get("cases", [])[:200]
         self.junit["file"] = None
+
+    def fresh_seen(self):
+        """True when this run's fresh value appears in what the check printed or in its report (red team 3,
+        item 6). A check that ignores the fresh input never shows it, so it cannot pass or fail."""
+        needle = self.fresh.encode("ascii")
+        if needle in (getattr(self, "report_bytes", None) or b""):
+            return True
+        for suffix in ("out", "err"):
+            try:
+                with open(str(self.root / "logs" / ("check.%s" % suffix)), "rb") as handle:
+                    if needle in handle.read(LOG_KEEP_BYTES * 4):
+                        return True
+            except OSError:
+                continue
+        return False
+
+    def refuse_links_into_build(self):
+        """Refuse to run when a project file is a link into the build folder (the record and its key live
+        there), or a command names a path inside it (red team 3, item 10)."""
+        build = os.path.realpath(str(self.build_dir))
+        inside = lambda value: value == build or value.startswith(build + os.sep)
+        for folder, dirs, files in os.walk(str(self.copy)):
+            dirs[:] = [d for d in dirs if d != ".git" or folder != str(self.copy)]
+            for name in list(dirs) + files:
+                path = os.path.join(folder, name)
+                if os.path.islink(path) and inside(os.path.realpath(path)):
+                    raise RunProblem("the project file %s points into the build folder, which holds the record and "
+                                     "its key, so Factory will not run the check" % os.path.relpath(path, str(self.copy)))
+        words = []
+        for value in self._commands():
+            words.extend(value if isinstance(value, list) else [value])
+        for word in words:
+            if isinstance(word, str) and (build in word or str(self.build_dir) in word):
+                raise RunProblem("a command of the contract names a path inside the build folder, which holds the "
+                                 "record and its key, so Factory will not run the check")
+
+    def _commands(self):
+        subject = self.contract.get("subject") or {}
+        out = [self.settings.get("install_cmd"), subject.get("build_cmd"), subject.get("start_cmd"),
+               (subject.get("ready") or {}).get("cmd"), (self.contract.get("start_state") or {}).get("setup_cmd"),
+               (self.contract.get("action") or {}).get("check_cmd"), (self.contract.get("evidence") or {}).get("confirm_cmd")]
+        found = []
+        for value in out:
+            if isinstance(value, dict):
+                value = value.get("cmd")
+            if value:
+                found.append(value)
+        return found
 
     def run_confirm(self):
         evidence = self.contract.get("evidence") or {}
@@ -686,6 +761,7 @@ class _Run(object):
         self.tested_tree = self.tree
         if mutation is not None:
             self.apply_mutation(mutation)
+        self.refuse_links_into_build()
         self.fingerprint_inputs()
         self.port = free_port()
         if self.run_as:
@@ -709,6 +785,11 @@ class _Run(object):
         self.run_check()
         infra = infra_check(self.run_id) if callable(infra_check) else None
         outcome, reason = classify(self.check_exit, self.report, timed_out=self.timed_out, infra=infra)
+        if outcome in ("pass", "fail") and (self.contract.get("action") or {}).get("fresh_input") is True \
+                and not self.fresh_seen():
+            outcome, reason = "couldnt_tell", (
+                "Couldn't tell: the contract gives the check a fresh input each run (FACTORY_FRESH), but neither "
+                "the check's output nor its report shows it, so Factory cannot tell the check used it.")
         if outcome in ("pass", "fail"):
             confirm = self.run_confirm()
             if confirm is not None and outcome == "pass":
@@ -752,16 +833,13 @@ class _Run(object):
                     handle.write(lib.redact(text))
                 item[stream + "_file"] = "%s/%s" % (self.evidence_rel, name)
                 item[stream + "_sha256"] = _sha_file(target)
-        if self.report is not None and self.report.get("readable") is not None and self.root is not None:
-            try:
-                info = os.lstat(str(self.results))
-                if stat.S_ISREG(info.st_mode) and info.st_size <= JUNIT_MAX_BYTES:
-                    target = self.evidence / "junit.xml"
-                    shutil.copyfile(str(self.results), str(target))
-                    self.junit["file"] = "%s/junit.xml" % self.evidence_rel
-                    self.junit["sha256"] = _sha_file(target)
-            except OSError:
-                pass
+        data = getattr(self, "report_bytes", None)
+        if data is not None and len(data) <= JUNIT_MAX_BYTES:
+            target = self.evidence / "junit.xml"
+            with open(str(target), "xb") as handle:
+                handle.write(data)  # the bytes that were classified, never the file read again
+            self.junit["file"] = "%s/junit.xml" % self.evidence_rel
+            self.junit["sha256"] = hashlib.sha256(data).hexdigest()
 
     def manifest(self, gateway_lines):
         from contracts import contract_hash

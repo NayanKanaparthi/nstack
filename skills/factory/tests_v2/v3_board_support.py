@@ -9,10 +9,11 @@ evidence and a sealed manifest), and real breaks of app.py run through the same 
 Stand-ins, named on purpose (the board is the unit under test, not these):
 - goal_result lines are appended with factorylib.append in the shape SPEC section 7 names, because the
   engine that writes them (Phase B) is being built in parallel.
-- The gateway is not started. For the goal that uses an outside service, the normal runs are handed
-  the gateway's call lines (the shape gateway.py records) to seal into their manifests, and in the
-  wrong reply and service down runs the app's own reply is changed (a real edit of app.py in the run's
-  copy, like a wrong answer arriving from the service), so the real check fails. The gateway itself
+- The gateway is not started. For the goal that uses an outside service, the runs are handed the
+  gateway's call lines (the shape gateway.py records: a forwarded call in the normal runs, a reply it
+  changed in the wrong reply run, a refused call with 503 in the service down run) to seal into their
+  manifests, and in the wrong reply and service down runs the app's own reply is changed (a real edit
+  of app.py in the run's copy, like a wrong answer arriving from the service), so the real check fails. The gateway itself
   is tested for real in test_v3_gateway_*.py.
 - The "service down" verdict for one goal comes from runner's own infra_check hook, which is how the
   engine reports a gateway that saw the upstream down.
@@ -121,6 +122,9 @@ def contracts():
             item["subject"] = dict(item["subject"], kind="ai", services=["model"])
             item["faults"] = {"code_break": "fail", "wrong_reply": "fail", "unavailable": "fail",
                               "unrelated": "pass"}
+        if goal == "G1.2":  # its breaks are G1.1's (the same file); this goal shows the service runs
+            item["faults"] = dict(item["faults"], code_break="n/a",
+                                  faults_note="The breaks of app.py are counted for G1.1.")
         if goal == "G2.2":
             item["kind_of_review"] = "security"
         if goal == "G3.1":
@@ -165,6 +169,12 @@ CALL_LINE = {"kind": "gateway_call", "service": "model", "mode": "pass", "method
              "usage": {"calls": 1}, "duration_ms": 120, "excerpt": "", "streamed": False, "changed": False,
              "couldnt_tell": False, "note": None, "outcome": "ok", "limit_reached": False, "limit": None,
              "tls_refused": False}
+
+
+# what the gateway records when it really changed a reply, and when it refused a call (gateway.py)
+WRONG_FAULT = {"mode": "wrong", "changed": True, "outcome": "changed"}
+DOWN_FAULT = {"mode": "unavailable", "status": 503, "upstream_called": False, "request_id": None,
+              "request_id_from": None, "outcome": "unavailable"}
 
 
 def write_plan(repo):
@@ -214,12 +224,12 @@ def make_goal_build(root, home=None, project="toy", build_id="b1", lines=None, t
     by_goal = {goal: [] for goal in CLAIMS}
     items = {item["goal"]: item for item in contracts()}
 
-    def run(goal, mode, mutation=None, infra=None, calls=None):
+    def run(goal, mode, mutation=None, infra=None, calls=None, fault=None):
         contract = items[goal]
         call_lines = None
         if calls:
-            call_lines = lambda run_id: [dict(CALL_LINE, run_id=run_id, request_id="req-%s-%d" % (run_id[-8:], n))
-                                         for n in range(calls)]
+            call_lines = lambda run_id: [dict(dict(CALL_LINE, run_id=run_id, request_id="req-%s-%d" % (run_id[-8:], n)),
+                                              **(fault or {})) for n in range(calls)]
         result = runner.run_contract(contract, commit, mode, {}, mutation, repo=repo, build_dir=folder, settings={}, work_root=work,
                                      infra_check=(lambda _rid: infra) if infra else None,
                                      gateway_lines=call_lines)
@@ -239,8 +249,10 @@ def make_goal_build(root, home=None, project="toy", build_id="b1", lines=None, t
     run("G1.2", "normal", calls=1)
     changed = _break(repo, '"count": items.count(name)', '"count": items.count(name) + 1',
                      "the reply the app passes on is wrong")
-    run("G1.2", "wrong_reply", changed)
-    run("G1.2", "unavailable", changed)
+    run("G1.2", "wrong_reply", changed, calls=1, fault=WRONG_FAULT)
+    run("G1.2", "unavailable", changed, calls=1, fault=DOWN_FAULT)
+    run("G1.2", "unrelated", {"description": "app.py: add one comment line at the end", "file": "app.py",
+                              "line": 0, "operator": "control", "files": {"app.py": control_text}})
     # G2.1: the model service was down
     run("G2.1", "normal", infra="the gateway reported the model service down (upstream answered 503)")
     # G3.1: the check does not see what the contract asks
