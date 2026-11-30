@@ -59,6 +59,7 @@ COMMAND_HELP = (
     ("rules", "list the rules the kit enforces"),
     ("guard", "block edits outside a piece's files"),
     ("bootstrap", "check the pieces built by hand: run-check, audit"),
+    ("breaks", "preview the small deliberate breaks Factory makes to test a check"),
 )
 # One fixed table from command to file. A part that is not built yet says so, and a file added
 # later is found without changing this file (G0.2).
@@ -66,7 +67,7 @@ SEAMS = {
     "graph": "sched", "next": "sched", "loop": "loopview", "reopen": "loop",
     "start": "drive", "drive": "drive", "stop": "drive", "tests": "workspace",
     "roles": "roles", "lock": "lock", "conform": "conform", "notice": "notices",
-    "rules": "rules", "guard": "guard", "bootstrap": "bootstrap",
+    "rules": "rules", "guard": "guard", "bootstrap": "bootstrap", "breaks": "mutate",
 }
 # Help for the engine commands, printed by factory itself: asking for help never runs a command.
 SEAM_HELP = {
@@ -97,6 +98,10 @@ SEAM_HELP = {
               "Check which model each role uses and that the settings are valid."),
     "bootstrap": ("factory bootstrap run-check <piece> --round N | audit [--before <piece>] | tests-first",
                   "Checks for pieces that were built by hand."),
+    "breaks": ("factory breaks preview <file>... [--root DIR] [--seed S] [--limit N] [--exclude PATH] "
+               "[--keep-print] [--json]",
+               "List the small deliberate breaks Factory would make in these files to see whether a check "
+               "notices them. Test files are never broken. Changes nothing."),
 }
 
 MODULES = {
