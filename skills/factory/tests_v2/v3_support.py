@@ -166,3 +166,30 @@ def alive(pid):
     # a zombie child of some other parent still answers kill 0; ask ps for its state
     state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
     return bool(state) and not state.startswith("Z")
+
+
+ENGINE_WAIVER = ("these engine tests check scheduling, rounds and merges with checks that write no test report, "
+                 "so the owner waives the contract runs")
+
+
+def waive_plan_goals(repo, env, reason=ENGINE_WAIVER, plan="GRAPH.yaml"):
+    """The owner waives every goal of the fixture plan with the real `factory contracts waive` command.
+
+    Used by the driver tests whose subject is scheduling, rounds and merges (Factory v3 runs no piece
+    whose goals are neither approved nor waived). Their goals then show as not checked for real."""
+    import contracts
+    text = (Path(repo) / plan).read_text()
+    goals = []
+    for piece in contracts._sched().parse_pieces(text):
+        for goal in piece["lists"].get("criteria") or []:
+            if goal not in goals:
+                goals.append(goal)
+    if not goals:
+        return None
+    clean = dict(env)
+    clean.pop("FACTORY_STARTED_BY", None)
+    done = subprocess.run([sys.executable, str(FACTORY), "contracts", "waive"] + goals + ["--reason", reason],
+                          cwd=str(repo), env=clean, capture_output=True, text=True, timeout=60)
+    if done.returncode != 0:
+        raise AssertionError("the owner's waiver failed: %s" % (done.stderr or done.stdout))
+    return goals

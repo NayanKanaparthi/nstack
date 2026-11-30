@@ -376,6 +376,7 @@ def cmd_run_role(argv):
     p.add_argument("--group")
     p.add_argument("--build")
     p.add_argument("--builder-failures", dest="builder_failures", type=int, default=None)
+    p.add_argument("--text-only", dest="text_only", action="store_true")
     args = p.parse_args(list(argv))
 
     if args.model is not None:
@@ -437,7 +438,11 @@ def cmd_run_role(argv):
     if problem:
         _fail(lib.EXIT.USAGE, problem, "model flag is not true or false")
     restricted = _restricted(model, cfg, runner_name)
-    key = "text_only_cmd" if restricted else "cmd"
+    # --text-only (the contract review): the reviewer gets only the prompt. Its verified text-only command
+    # when the runner has one, and always an empty folder to work in, never the project.
+    text_only = bool(args.text_only) or restricted
+    key = "text_only_cmd" if restricted or (args.text_only and runner.get("text_only_verified") is True
+                                            and runner.get("text_only_cmd")) else "cmd"
     cmd = runner.get(key)
     if not isinstance(cmd, list) or not cmd:
         if restricted:
@@ -475,7 +480,7 @@ def cmd_run_role(argv):
         "iteration": args.iteration, "model": chosen, "effort": effort, "runner": runner_name,
         "argv": argv_out, "input_text": prompt, "input_as_arg": False, "timeout": timeout,
         "group": args.group, "no_expected": not args.call,
-        "extra": {"text_only": True} if restricted else {},
+        "extra": {"text_only": True} if text_only else {},
     }
     if args.override_model:
         _write_deviation(build, args.role, planned, chosen, args.reason.strip())
@@ -489,7 +494,7 @@ def cmd_run_role(argv):
     saved = os.environ.get(NOTIFY_ENV[0])
     os.environ[NOTIFY_ENV[0]] = NOTIFY_ENV[1]
     try:
-        if restricted:
+        if text_only:
             with tempfile.TemporaryDirectory(prefix="factory-text-only-") as empty:
                 spec["cwd"] = empty
                 return agents._execute(build, spec, finalize)

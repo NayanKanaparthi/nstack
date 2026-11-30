@@ -30,7 +30,7 @@ Two human gates. Between them nothing waits on the owner unless a breaker fires.
 | Role | Job | Rule |
 |---|---|---|
 | Orchestrator | Holds the graph, writes every message to other agents, keeps the log. | Writes no product code. [on trust] |
-| Planner | Writes goals, spec, graph, rubric (a checklist of pass or fail items, for example "R1: the export button writes a CSV file") and test plan. | Strongest model available, medium effort. [on trust] |
+| Planner | Writes goals, spec, graph, contracts (one per goal in `CONTRACTS.json`), rubric (a checklist of pass or fail items, for example "R1: the export button writes a CSV file") and test plan. | Strongest model available, medium effort. [on trust] |
 | Plan reviewer | Finds what is missing or wrong in the plan. | A different vendor than the maker. [on trust] |
 | Test writer | Writes tests from the test plan before any code exists. | Fresh session. A different vendor than the maker. [on trust] |
 | Maker | Builds one piece from a small packet. | Never sees the whole plan. [on trust] |

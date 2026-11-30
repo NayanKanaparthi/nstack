@@ -7,7 +7,7 @@ from pathlib import Path
 
 from tests.common import (
     COMMANDS, DEFAULT_PROJECT_CONFIG, FACTORY_PY, FIXTURES, KIT_DIR,
-    FactoryTestCase, read_jsonl, tree_snapshot, write_json, write_jsonl,
+    FactoryTestCase, read_jsonl, tree_snapshot, write_contracts, write_json, write_jsonl,
 )
 
 
@@ -159,6 +159,7 @@ class BuildAndLogTests(FactoryTestCase):
             "  - id: N2\n    owns_files:\n      - two.py\n"
             "  - id: TW\n    owns_files:\n      - tests.py\n"
             "  - id: EMPTY\n    owns_files: []\n")
+        write_contracts(self.project)
         result = self.run_factory("new", "shout", "--title", "Shout flag", "--stop",
                                   "GATE B=17:30", "--from-graph", str(graph), "--skip", "TW")
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -12,6 +12,12 @@ the clock, stopping processes, locking tests, hashing files, asking the owner) l
     now() -> float seconds        stop_process(pid)      process_alive(pid) -> bool
     files_hash(paths) -> hex      lock_test(path, sha256) open_decision(question) -> dict or None
     record(item)                  (optional) called for every record as it is made
+    contract_block(node) -> None or {"question"}   (Factory v3) contracts not approved as they are now:
+                                  no agent runs; the piece waits for the owner (no stop is written)
+    contract_gate(node, round, content_hash) -> proof.run_gate() result   (Factory v3) after the kit
+                                  check passes and before the checker: the round is approved only when
+                                  every goal passed its contract or was waived (the real hooks always
+                                  provide both; workspace.py)
 
 ``spec`` is a plain dict: node, plain_name, repo, build_dir, criteria {id: text}, max_rounds,
 max_minutes, no_progress_rounds, owns_files, test_files, tests_by, builder_company,
@@ -49,6 +55,8 @@ REASON_WORDS = {
     "no_separate_checker": "the checker was not separate from the builder",
     "no_test_file": "the tests it needs were never written",
     "tests_unnamed": "the tests do not name their criteria",
+    "call_limit": "it reached your limit on real calls to outside services",
+    "contract_not_approved": "its contracts are not approved",
 }
 
 # stops whose reason alone does not say what went wrong in the last try
@@ -461,13 +469,16 @@ class _Loop(object):
                   "Do not edit any test file."]
         return "\n".join(lines) + "\n"
 
-    def checker_prompt(self, passed, failed, output):
+    def checker_prompt(self, passed, failed, output, contract_summary=None):
         lines = ["Piece: %s" % self.name, "Round: %d" % self.round, "", "Criteria:"]
         for cid in self.criteria:
             lines.append("- %s: %s" % (cid, self._criterion_text(cid)))
         lines += ["", "Kit check passed: %s" % (", ".join(passed) or "none"),
                   "Kit check failed: %s" % (", ".join(failed) or "none"), "",
                   "Last lines of the check output:"] + _tail(output)
+        if contract_summary:
+            # Written by Factory from its own counts (proof.checker_summary): never captured output.
+            lines += [""] + [str(x) for x in contract_summary]
         lines += ["", 'Reply with one JSON object: {"verdict": "approved" or "rejected", '
                       '"rubric_pass": [ids], "rubric_fail": [ids], "reasons": {id: short reason}}. '
                       'Every criterion goes in exactly one list. Give one short reason for each failed criterion in "reasons".']
@@ -658,7 +669,25 @@ class _Loop(object):
         if content_hash is None:
             self.verdict("rejected", "kit", [], list(ids), sent + [self._missing_note()])
             return self._finish_round([], ids)
-        reply = self._ask_checker(passed, failed, output)
+        summary = None
+        gate_fn = getattr(self.hooks, "contract_gate", None)
+        if callable(gate_fn):
+            # Factory runs every goal's approved contract itself before any checker sees the round.
+            gate = gate_fn(self.node, self.round, content_hash)
+            if isinstance(gate, dict):
+                if not gate.get("ok"):
+                    g_pass = [c for c in ids if c in set(gate.get("passed") or [])]
+                    g_fail = [c for c in ids if c not in g_pass]
+                    self.verdict("rejected", "kit", g_pass, g_fail, sent + list(gate.get("sent_back") or []),
+                                 gate=gate.get("gate"))
+                    if gate.get("stop"):
+                        self.stop = gate["stop"]
+                        self.gate_question = gate.get("question")
+                        self._finish_round(g_pass, g_fail)
+                        return None
+                    return self._finish_round(g_pass, g_fail)
+                summary = gate.get("summary")
+        reply = self._ask_checker(passed, failed, output, summary)
         if self.stop:
             self._abort_round("the time limit was reached during the check")
             return None
@@ -723,8 +752,8 @@ class _Loop(object):
 
     _checker_session = None
 
-    def _ask_checker(self, passed, failed, output):
-        prompt = self.checker_prompt(passed, failed, output)
+    def _ask_checker(self, passed, failed, output, contract_summary=None):
+        prompt = self.checker_prompt(passed, failed, output, contract_summary)
         for attempt in (1, 2):
             answer = self.call("checker", "checker", prompt, rejected_rounds=self.rejected)
             self._checker_session = answer.get("session")
@@ -838,6 +867,8 @@ class _Loop(object):
         return self._sentence(_redact(tech))
 
     def question(self, reason, failed_ids):
+        if reason in ("call_limit", "contract_not_approved") and getattr(self, "gate_question", None):
+            return self.gate_question
         why = REASON_WORDS.get(reason, "it hit a stop rule")
         lib = _factorylib()
 
@@ -929,6 +960,10 @@ class _Loop(object):
             lines.append("- %s: %s" % (c, t))
             if proofs.get(c):
                 lines.append("  Proof: %s" % proofs[c])
+            contract = (self.spec.get("criteria_contract") or {}).get(c)
+            if contract:
+                lines.append("  Contract (Factory runs this check itself and breaks the code on purpose to see "
+                             "that the tests notice): %s" % contract)
         if self.test_files:
             lines.append("Write the tests in exactly these files, and no others:")
             lines += ["- %s" % path for path in self.test_files]
@@ -980,8 +1015,19 @@ class _Loop(object):
 
     # -- main --------------------------------------------------------------
 
+    def _contract_wait(self, question):
+        """The contracts are not approved (or changed): no agent runs and no stop is written, so the
+        piece starts again by itself once the owner approves them. The driver asks the owner."""
+        result = {"records": self.records, "rounds": self.round, "piece_state": "waiting",
+                  "contract_block": question}
+        return result
+
     def run(self):
         self.hooks.now()  # the piece's own start; calls are timed one by one
+        block_fn = getattr(self.hooks, "contract_block", None)
+        found = block_fn(self.node) if callable(block_fn) else None
+        if found:
+            return self._contract_wait(found.get("question") if isinstance(found, dict) else str(found))
         violation = self._startup_lock_check()
         if violation:
             return self._lock_stop(violation)
@@ -1008,6 +1054,8 @@ class _Loop(object):
                 outcome = self.play_round(failed_ids)
                 if self.stop == lockpolicy.STOP_REASON and self.lock_violation:
                     return self._lock_stop(self.lock_violation)
+                if self.stop == "contract_not_approved":
+                    return self._contract_wait(getattr(self, "gate_question", None))
                 if outcome == "approved":
                     return self._end(None, [])
                 latest = [r for r in self.records if r["kind"] == "verdict"]

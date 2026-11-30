@@ -40,6 +40,29 @@ def write_jsonl(path, values):
     Path(path).write_text("".join(json.dumps(value, sort_keys=True) + "\n" for value in values))
 
 
+def contract_for(goal):
+    """A whole acceptance contract for one goal (Factory v3): `factory new --from-graph` needs
+    CONTRACTS.json next to GRAPH.yaml. Plans without criteria get an empty list."""
+    return {
+        "goal": goal, "version": 1,
+        "claim": "The fixture behaviour for %s gives the exact expected words." % goal,
+        "not_claimed": "Anything else.",
+        "subject": {"kind": "cli", "services": []},
+        "start_state": {"note": "A fresh copy of the fixture project."},
+        "action": {"check_cmd": "python3 -m unittest -q", "fresh_input": False,
+                   "fresh_input_note": "The fixture has fixed words."},
+        "expect": {"must": ["The exact expected words for %s" % goal], "must_not": []},
+        "judge": {"how": "Exact words compared with the expected words.", "repeats": 2},
+        "faults": {"code_break": "fail", "wrong_reply": "n/a", "unavailable": "n/a", "unrelated": "pass",
+                   "faults_note": "No outside service."},
+        "evidence": {}, "kind_of_review": None,
+    }
+
+
+def write_contracts(folder, goals=()):
+    write_json(Path(folder) / "CONTRACTS.json", {"version": 1, "contracts": [contract_for(g) for g in goals]})
+
+
 def tree_snapshot(root):
     root = Path(root)
     return {

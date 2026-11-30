@@ -6,7 +6,7 @@ import shutil
 from pathlib import Path
 
 from tests.common import (
-    DEFAULT_PROJECT_CONFIG, FIXTURES, FactoryTestCase, write_json, write_jsonl,
+    DEFAULT_PROJECT_CONFIG, FIXTURES, FactoryTestCase, write_contracts, write_json, write_jsonl,
 )
 
 
@@ -139,6 +139,7 @@ class PlanCreationContractTests(PageFixtureCase):
     def setUp(self):
         super().setUp()
         self.write_project_config(DEFAULT_PROJECT_CONFIG)
+        write_contracts(self.project)  # the graphs these tests write have no criteria
 
     def test_T_PG_19_and_20_graph_creates_exact_plan_without_changing_seeding(self):
         """T-PG-19..20: staged graph writes plan.json and the same eight expected calls."""

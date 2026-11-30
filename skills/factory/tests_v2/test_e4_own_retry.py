@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests_v2 import v3_support
+
 
 TESTS_DIR = Path(__file__).resolve().parent
 FACTORY = TESTS_DIR.parent / "scripts" / "factory.py"
@@ -112,6 +114,7 @@ class E4OwnRetryCase(unittest.TestCase):
         (self.repo / "GRAPH.yaml").write_text("nodes:\n" + "\n".join(nodes) + "\n")
         self.git("add", "factory.json", "GOALS.md", "GRAPH.yaml")
         self.git("commit", "-q", "-m", "fixture plan")
+        v3_support.waive_plan_goals(self.repo, self.env)  # Factory v3: the owner's waiver, see v3_support
 
     def run_drive(self):
         try:

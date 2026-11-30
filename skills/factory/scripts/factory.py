@@ -356,6 +356,17 @@ def _store_plan(build_dir, plan):
         print(notice, file=sys.stderr)
 
 
+CONTRACTS_NEEDED = "Write CONTRACTS.json for every goal; see factory contracts help"
+
+
+def _require_contracts(graph_path):
+    """Factory v3: a plan the engine runs needs CONTRACTS.json next to GRAPH.yaml. No setting turns this off."""
+    folder = Path(graph_path).parent
+    if not (folder / "CONTRACTS.json").is_file():
+        _fail(lib.EXIT.NO, "the plan folder %s has no CONTRACTS.json. %s." % (folder, CONTRACTS_NEEDED),
+              "plan has no contracts")
+
+
 def _seed_expected(build_dir, pieces):
     path = build_dir / "expected.jsonl"
     present = set()
@@ -408,6 +419,8 @@ def cmd_new(argv):
               "has a headline and stop times.", "--adopt needs a title and a stop time")
     pieces = _graph_pieces(args.from_graph, set(args.skip)) if args.from_graph else None
     plan = _graph_plan(args.from_graph, set(args.skip), allowed) if args.from_graph else None
+    if args.from_graph:
+        _require_contracts(args.from_graph)
 
     build_dir = lib.build_dir_of(project, args.build_id)
     trace = build_dir / "trace.jsonl"
@@ -900,6 +913,22 @@ def render_status(data):
         for row in rows:
             cells = [row[i].ljust(widths[i]) for i in range(6)] + [row[6]]
             lines.append("  " + "   ".join(cells).rstrip())
+    goals = data.get("goal_results") or []
+    if goals:
+        lines += ["", "GOALS (each checked by Factory against its approved contract)"]
+        width = max(len(str(row.get("goal") or "")) for row in goals)
+        for row in goals:
+            text = "  %s   %s" % (str(row.get("goal") or "").ljust(width), row.get("label") or "")
+            if row.get("result") == "not_checked" and row.get("waiver"):
+                text += " (owner's reason: %s)" % row["waiver"]
+            if row.get("badges"):
+                text += ". Badges: %s" % ", ".join(row["badges"])
+            lines.append(text)
+            for reason in (row.get("reasons") or [])[:2]:
+                lines.append("      %s" % reason)
+        summary = (data.get("goal_results_summary") or {}).get("line")
+        if summary:
+            lines.append("  " + summary)
     evals = data.get("evals") or []
     if evals:
         rows = [(item["name"], "%d of %d right (%d%%)" % (

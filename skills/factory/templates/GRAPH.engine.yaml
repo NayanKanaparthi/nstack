@@ -8,7 +8,9 @@
 # line like [A, B] or one item per line, each starting with a dash, as below.
 # owns_files must name at least one file: the builder may change only these.
 # criteria are ids from GOALS.md and look like G1.1, G1.2, G2.1. Every criterion
-# belongs to exactly one piece.
+# belongs to exactly one piece, and has one contract in CONTRACTS.json next to this
+# file (start from templates/CONTRACTS.json). factory new --from-graph refuses a plan
+# folder without CONTRACTS.json.
 # tests_by, maker and checker are role names from the roles block of factory.json.
 # Numbers below (rounds, minutes) are example picks. Change them for your project.
 

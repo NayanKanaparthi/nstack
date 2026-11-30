@@ -15,6 +15,8 @@ import time
 import unittest
 from pathlib import Path
 
+from tests_v2 import v3_support
+
 
 TESTS_DIR = Path(__file__).resolve().parent
 KIT_DIR = TESTS_DIR.parent
@@ -129,6 +131,7 @@ class RealDriveCase(unittest.TestCase):
         (self.repo / "GRAPH.yaml").write_text("nodes:\n" + "\n".join(nodes) + "\n")
         self._git("add", "factory.json", "GOALS.md", "GRAPH.yaml")
         self._git("commit", "-q", "-m", "fixture plan")
+        v3_support.waive_plan_goals(self.repo, self.env)  # Factory v3: the owner's waiver, see v3_support
         self.base_commit = self._git("rev-parse", "HEAD").stdout.strip()
 
     def run_factory(self, *args, timeout=15):

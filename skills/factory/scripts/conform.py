@@ -118,7 +118,10 @@ def main(argv):
         "items": [lib.departure_text(item) for item in dep["items"]],
         "unexplained_items": [lib.departure_text(item) for item in dep["unexplained_items"]],
     }
-    ok = not (missing or unplanned or duplicate or unfinished or deviations["unexplained"])
+    proof = __import__("proof")
+    contract_counts = proof.record_counts([r for r in trace_rows if isinstance(r, dict)])
+    unproven = list((contract_counts or {}).get("merged_without_proof") or [])
+    ok = not (missing or unplanned or duplicate or unfinished or deviations["unexplained"] or unproven)
     result = {
         "build": "%s/%s" % (chosen.project, chosen.id),
         "ok": ok,
@@ -128,6 +131,7 @@ def main(argv):
         "duplicate": duplicate,
         "unfinished": unfinished,
         "deviations": deviations,
+        "contracts": contract_counts,
     }
     if want_json:
         sys.stdout.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
@@ -139,6 +143,10 @@ def main(argv):
                              ("duplicate", duplicate), ("unfinished", unfinished)):
             for item in items:
                 out.append("  %s: %s" % (title, item))
+        if contract_counts:
+            out.append("  " + proof.counts_text(contract_counts))
+            for item in unproven:
+                out.append("  merged without proof: %s" % item)
         out.append("  rule departures: %d (%d unexplained)" % (deviations["total"], deviations["unexplained"]))
         for item in deviations["items"]:
             out.append("    " + item)

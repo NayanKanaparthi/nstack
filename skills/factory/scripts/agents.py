@@ -18,6 +18,7 @@ import argparse
 import codecs
 import contextlib
 import fcntl
+import importlib
 import io
 import json
 import os
@@ -1735,15 +1736,21 @@ def cmd_check(argv):
                     suffix, len(group)))
         counts.update({"expected": len(expected), "logged": len(agent_spans), "matched": matched,
                        "missing": len(missing), "unplanned": len(unplanned), "duplicate": len(duplicate)})
-    findings = missing + unplanned + duplicate + unfinished
+    proof = importlib.import_module("proof")
+    contract_counts = proof.record_counts(lib.raw_lines(build.dir))
+    unproven = ["Merged without proof: %s" % item for item in (contract_counts or {}).get("merged_without_proof") or []]
+    findings = missing + unplanned + duplicate + unfinished + unproven
     summary = ("Expected %(expected)d, logged %(logged)d, matched %(matched)d, missing %(missing)d, "
                "unplanned %(unplanned)d, duplicate %(duplicate)d, unfinished %(unfinished)d." % counts)
     if args.json:
         print(json.dumps({"ok": not findings, "counts": counts, "missing": missing,
-                          "unplanned": unplanned, "duplicate": duplicate, "unfinished": unfinished}, indent=2))
+                          "unplanned": unplanned, "duplicate": duplicate, "unfinished": unfinished,
+                          "contracts": contract_counts, "unproven": unproven}, indent=2))
     else:
         for line in findings:
             print(line)
+        if contract_counts:
+            print(proof.counts_text(contract_counts))
         print(summary)
         if not args.orphans_only:
             print(lib.CALL_COUNT_NOTE)

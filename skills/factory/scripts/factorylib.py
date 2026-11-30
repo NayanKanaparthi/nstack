@@ -46,7 +46,7 @@ RECORD_KINDS = ("incident", "deviation", "verdict", "check", "tests_run", "test_
 KINDS += RECORD_KINDS
 # Written only by the kit (contracts.py, runner.py). Kept out of KINDS on purpose, so
 # `factory log event --kind ...` can never write an approval or a run result by hand.
-CONTRACT_KINDS = ("contract_approval", "contract_run")
+CONTRACT_KINDS = ("contract_approval", "contract_run", "goal_result")
 STATUSES = ("running", "done", "failed", "stopped")
 CLOSED_STATUSES = ("done", "failed", "stopped")
 FAILURE_CLASSES = ("spec-ambiguity", "test-wrong", "impl-bug", "env-tooling", "flaky",
@@ -4187,7 +4187,15 @@ def board(build_dir, now_value=None, cfg=None):
         # the phase was never moved on, but pieces were built
         shown_phase = "Building"
 
+    goal_rows = _goal_board(build_dir)
+    by_piece = {}
+    for row in goal_rows["goals"]:
+        by_piece.setdefault(row.get("piece"), []).append(row)
+    for piece in plan_out.get("pieces") or []:
+        piece["goal_results"] = by_piece.get(piece.get("id"), [])
     return {
+        "goal_results": goal_rows["goals"],
+        "goal_results_summary": goal_rows["summary"],
         "build": {
             "project": project, "id": build_id, "title": title, "state": state,
             "state_label": state_label, "phase": current_phase, "phase_label": shown_phase,
@@ -4211,6 +4219,15 @@ def board(build_dir, now_value=None, cfg=None):
         "deviations": _deviation_counts(build_dir),
         "generated": now_text,
     }
+
+
+def _goal_board(build_dir):
+    """Each goal's newest contract result and badges (Factory v3, proof.goal_board). Never raises."""
+    try:
+        import importlib
+        return importlib.import_module("proof").goal_board(build_dir)
+    except Exception:
+        return {"goals": [], "summary": {"total": 0, "line": None}}
 
 
 def list_builds(factory_home=None, now_value=None, cfg=None):

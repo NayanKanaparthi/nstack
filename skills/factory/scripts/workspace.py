@@ -177,13 +177,20 @@ class _LoopHooks(object):
         open_gate(self.owner.build_name, self.piece, question, "Give it more tries, or stop it.")
         return None
 
+    def contract_block(self, node):
+        return self.owner.contract_block(self.piece)
 
-def open_gate(build_name, piece, question, recommend):
+    def contract_gate(self, node, round_number, content_hash):
+        """Factory runs every goal this piece owns against its approved contract (proof.run_gate)."""
+        return self.owner.contract_gate(self.piece, round_number, content_hash)
+
+
+def open_gate(build_name, piece, question, recommend, name=None):
     """Open one owner question on a stopped piece through `factory gate open` (the one gate path)."""
     lib = importlib.import_module("factorylib")
     try:
         return subprocess.run([sys.executable, str(SCRIPT_DIR / "factory.py"), "gate", "open", "--name",
-                               "%s stopped" % piece, "--question", str(question), "--recommend",
+                               name or "%s stopped" % piece, "--question", str(question), "--recommend",
                                str(recommend), "--node", piece, "--build", build_name],
                               capture_output=True, text=True, timeout=60,
                               env=dict(os.environ, FACTORY_BUILD=build_name, FACTORY_ONE_WAIT_LINE="1"))
@@ -212,6 +219,48 @@ class RealHooks(object):
     def open_question(self, piece, question, recommend):
         """The driver's question for a piece that could not start (same gate path as other stops)."""
         return open_gate(self.build_name, piece, question, recommend)
+
+    # -- contracts (Factory v3): approved before a piece starts, run by Factory before approval -----
+
+    def plan_folder(self):
+        sched = importlib.import_module("sched")
+        return sched._plan_dir(Path(self.repo), self.cfg)
+
+    def _goals(self, piece):
+        plan = (self.spec.get("loop_specs") or {}).get(piece) or {}
+        return list(plan.get("criteria") or [])
+
+    def contract_block(self, piece):
+        """None, or {"reason", "question"} when the piece's contracts are not approved as they are now."""
+        proof = importlib.import_module("proof")
+        plan = (self.spec.get("loop_specs") or {}).get(piece) or {}
+        return proof.block_reason(self.build_dir, self.plan_folder(), self._goals(piece), self.cfg,
+                                  plan.get("plain_name"))
+
+    def open_contract_question(self, piece, question):
+        """Ask the owner once: no second question while one about this piece's contracts is open."""
+        lib = importlib.import_module("factorylib")
+        name = "%s contracts" % piece
+        for span in lib.read_build(self.build_dir)["spans"]:
+            if span.get("kind") == "wait" and span.get("gate") == name and span.get("status") == "running":
+                return None
+        return open_gate(self.build_name, piece, question,
+                         "Read them with factory contracts show, then approve them if they are right.", name=name)
+
+    def contract_gate(self, piece, round_number, content_hash):
+        proof = importlib.import_module("proof")
+        plan = (self.spec.get("loop_specs") or {}).get(piece) or {}
+        ctx = {"build_dir": str(self.build_dir), "repo": self.repo, "worktree": self.worktrees.get(piece, self.repo),
+               "folder": str(self.plan_folder()), "settings": self.cfg, "node": piece,
+               "plain_name": plan.get("plain_name"), "goals": self._goals(piece),
+               "owned": list(plan.get("owns_files") or []), "tests": list(plan.get("test_files") or []),
+               "round": round_number, "content_hash": content_hash}
+        return proof.run_gate(ctx)
+
+    def proof_problem(self, piece, content_hash):
+        """The merge guard: None when every goal of the piece passed its contract or was waived."""
+        proof = importlib.import_module("proof")
+        return proof.proof_problem(self.build_dir, piece, self._goals(piece), content_hash)
 
     # -- plain summaries -----------------------------------------------------
 
@@ -587,6 +636,8 @@ class RealHooks(object):
                    "content_hash": final.get("content_hash"), "records": records, "already_recorded": True}
         if result.get("loop_stop"):
             outcome["loop_stop"] = result["loop_stop"]
+        if result.get("contract_block"):
+            outcome["contract_block"] = result["contract_block"]
         if result.get("launch_failed"):
             outcome["verdict"] = "rejected"
             outcome["launch_failed"] = result["launch_failed"]
@@ -632,6 +683,38 @@ def _read_proofs(repo):
     return found
 
 
+def _read_contract_words(repo, cfg):
+    """{goal: one line from its contract} for the test writer: claim, what must be seen, how it is judged."""
+    sched = importlib.import_module("sched")
+    try:
+        data = json.loads((sched._plan_dir(Path(repo), cfg) / "CONTRACTS.json").read_text(encoding="utf-8"))
+        items = [c for c in data.get("contracts") or [] if isinstance(c, dict)]
+    except (OSError, ValueError, AttributeError):
+        return {}
+    out = {}
+    for item in items:
+        goal = item.get("goal")
+        if not isinstance(goal, str):
+            continue
+        expect = item.get("expect") if isinstance(item.get("expect"), dict) else {}
+        judge = item.get("judge") if isinstance(item.get("judge"), dict) else {}
+        action = item.get("action") if isinstance(item.get("action"), dict) else {}
+        parts = [str(item.get("claim") or "").strip()]
+        must = [str(x) for x in expect.get("must") or [] if x]
+        if must:
+            parts.append("Must see: %s." % "; ".join(must))
+        must_not = [str(x) for x in expect.get("must_not") or [] if x]
+        if must_not:
+            parts.append("Must not see: %s." % "; ".join(must_not))
+        if judge.get("how"):
+            parts.append("Judged by: %s" % judge["how"])
+        if action.get("check_cmd"):
+            parts.append("Factory runs: %s (the tests must write a JUnit XML report to $FACTORY_RESULTS when it is set)."
+                         % (action["check_cmd"] if isinstance(action["check_cmd"], str) else " ".join(action["check_cmd"])))
+        out[goal] = " ".join(p for p in parts if p)[:800]
+    return out
+
+
 def role_company(cfg, role):
     """The company of the model a role uses, read from the models list of the settings (None if unknown)."""
     roles = cfg.get("roles") if isinstance(cfg, dict) and isinstance(cfg.get("roles"), dict) else {}
@@ -671,6 +754,7 @@ def build_driver_spec(build_arg, cwd):
     kit = lib.kit_dir()
     spec_pieces, loop_specs = [], {}
     proofs = _read_proofs(repo)
+    contract_words = _read_contract_words(repo, cfg)
     for piece in pieces:
         lists, fields = piece["lists"], piece["fields"]
         spec_pieces.append({"id": piece["id"], "depends_on": lists["depends_on"], "owns_files": lists["owns_files"],
@@ -680,6 +764,7 @@ def build_driver_spec(build_arg, cwd):
             "plain_name": fields.get("plain_name") or piece["id"],
             "criteria": {c: goals.get(c, c) for c in lists["criteria"]},
             "criteria_proof": {c: proofs[c] for c in lists["criteria"] if c in proofs},
+            "criteria_contract": {c: contract_words[c] for c in lists["criteria"] if c in contract_words},
             "max_rounds": fields.get("max_rounds", 5), "max_minutes": fields.get("max_minutes", 60),
             "no_progress_rounds": fields.get("no_progress_rounds", 2), "check_cmd": fields.get("check_cmd"),
             "owns_files": lists["owns_files"], "test_files": lists["test_files"],

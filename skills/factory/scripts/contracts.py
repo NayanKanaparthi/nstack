@@ -7,6 +7,8 @@ The owner approves it; the approval line on the record holds the sha256 of each 
 JSON, so a contract changed after approval is "changed" until the owner says yes again.
 
 Functions Phase B calls: load_contracts, check_contracts, contract_hash, approval_state, find_contract.
+The engine (proof.py) runs the approved contracts; `review` sends them, in plain words, to the plan
+reviewer (another company than the maker, text only) and keeps its notes in the build folder.
 Python 3.9, standard library only. Nothing here deletes or rewrites a file.
 """
 
@@ -311,6 +313,9 @@ def check_one(contract):
         for key in FAULT_KEYS:
             if faults.get(key) not in FAULT_VALUES:
                 bad('"faults.%s" must be one of %s' % (key, ", ".join(FAULT_VALUES)))
+        if faults.get("code_break") == "pass":
+            bad('"faults.code_break" must be "fail" (a deliberate break in the code must make the check fail) '
+                'or "n/a" with a reason')
         if faults.get("unrelated") not in (None, "pass") and faults.get("unrelated") in FAULT_VALUES:
             bad('"faults.unrelated" must be "pass": an unrelated change must never make the check fail')
         if any(faults.get(key) == "n/a" for key in FAULT_KEYS) and not _text(faults.get("faults_note")):
@@ -469,12 +474,19 @@ def show_text(contracts, states=None):
 
 USAGE = ("factory contracts check [plan folder or CONTRACTS.json] [--json]\n"
          "       factory contracts show [plan folder] [--build project/id]\n"
-         "       factory contracts approve [G1.1 ...] --by owner --note \"...\" [--plan folder] [--build project/id]\n"
-         "       factory contracts waive G1.1 --reason \"...\" [--plan folder] [--build project/id]\n"
+         "       factory contracts review [plan folder] [--build project/id]\n"
+         "       factory contracts approve [G1.1 ...] --by owner --note \"...\" [--call-limit N] [--call-limit service=N]"
+         " [--plan folder] [--build project/id]\n"
+         "       factory contracts waive G1.1 [G1.2 ...] --reason \"...\" [--plan folder] [--build project/id]\n"
          "       factory contracts run G1.1 [--commit HEAD] [--mode normal] [--plan folder] [--build project/id] [--json]")
 HELP = ("Each goal's acceptance contract, in CONTRACTS.json next to GOALS.md and GRAPH.yaml. check refuses "
-        "contracts that are not whole or that only judge that the thing responded or had no error. approve "
-        "and waive are for the owner only. run checks one goal for real on one commit, in a fresh copy.")
+        "contracts that are not whole or that only judge that the thing responded or had no error. review sends "
+        "them in plain words to the plan reviewer (another company than the maker, text only) to attack them, "
+        "and keeps its notes in the build folder. approve and waive are for the owner only; when a contract "
+        "uses an outside service, approve needs --call-limit N, the most real calls per service for the whole "
+        "build, which the gateway enforces. The engine runs no piece whose contracts are not approved as they "
+        "are now, and approves a piece only when every goal it owns passed its contract or was waived. run "
+        "checks one goal for real on one commit, in a fresh copy.")
 
 
 class _Parser(argparse.ArgumentParser):
@@ -525,9 +537,10 @@ def _cmd_show(args):
     return lib.EXIT.OK
 
 
-def _decide(build, decision, by, goals_hashes, note=None, reason=None, folder=None):
+def _decide(build, decision, by, goals_hashes, note=None, reason=None, folder=None, extra=None):
     fields = {"kind": APPROVAL_KIND, "decision": decision, "by": by, "contracts": goals_hashes,
               "start": lib.now()}
+    fields.update(extra or {})
     if note:
         fields["note"] = note
     if reason:
@@ -559,11 +572,88 @@ def _cmd_approve(args):
         if item is None:
             raise Problem("there is no contract for %s. Nothing was written." % goal)
         hashes[goal] = contract_hash(item)
+    services = []
+    for item in [find_contract(items, goal) for goal in goals]:
+        for name in (item.get("subject") or {}).get("services") or []:
+            if name not in services:
+                services.append(name)
+    base, per = _call_limits(args.call_limit, services)
     build = lib.select_build(args.build)
-    _decide(build, "approved", OWNER, hashes, note=args.note, folder=folder)
+    if services and base is None and set(per) != set(services):
+        earlier = None
+        try:
+            import proof
+            earlier = proof.approved_call_limits(build.dir, services)
+        except Exception:
+            earlier = None
+        if earlier is None:
+            raise Problem("the contracts use outside services (%s), so the approval needs --call-limit N: the most "
+                          "real calls per service for the whole build. The gateway stops there and Factory asks you. "
+                          "Nothing was written." % ", ".join(services))
+    extra = {}
+    if base is not None:
+        extra["call_limit"] = base
+    if per:
+        extra["call_limits"] = per
+    _decide(build, "approved", OWNER, hashes, note=args.note, folder=folder, extra=extra)
+    closed = _close_contract_questions(build)
     print("factory: the owner approved %d contract%s: %s" % (len(hashes), "" if len(hashes) == 1 else "s",
                                                            ", ".join(sorted(hashes))))
+    if base is not None or per:
+        print("factory: limit on real calls for this build: %s" % ", ".join(
+            ["%s %d" % (name, per.get(name, base)) for name in services] or ["%d per service" % base]))
+    if closed:
+        print("factory: %d open question%s about these contracts %s answered." % (
+            closed, "" if closed == 1 else "s", "was" if closed == 1 else "were"))
     return lib.EXIT.OK
+
+
+def _call_limits(values, services):
+    """(base, {service: N}) from --call-limit N and --call-limit service=N. Raises Problem when unreadable."""
+    base, per = None, {}
+    for value in values or []:
+        name, equals, number = str(value).partition("=")
+        if not equals:
+            name, number = None, value
+        try:
+            count = int(str(number).strip())
+        except ValueError:
+            raise Problem("--call-limit must be a whole number, or service=number (got %s). Nothing was written."
+                          % json.dumps(value))
+        if count < 0:
+            raise Problem("--call-limit must be 0 or more. Nothing was written.")
+        if name is None:
+            base = count
+        else:
+            name = name.strip()
+            if name not in services:
+                raise Problem("--call-limit names the service %s, which no contract uses (%s). Nothing was written."
+                              % (json.dumps(name), ", ".join(services) or "none"))
+            per[name] = count
+    return base, per
+
+
+def _close_contract_questions(build):
+    """Answer the driver's open questions about contracts: the owner just approved them."""
+    count = 0
+    try:
+        spans = lib.read_build(build.dir)["spans"]
+    except Exception:
+        return 0
+    for span in spans:
+        gate = span.get("gate")
+        if (span.get("kind") == "wait" and span.get("status") == "running" and isinstance(gate, str)
+                and gate.endswith(" contracts")):
+            end = lib.now()
+            closing = {"span_id": span["span_id"], "status": "done", "end": end,
+                       "answer": "The owner approved the contracts.", "plain": "You approved the checks.",
+                       "plain_source": "auto"}
+            start = lib.to_epoch(span.get("start"))
+            if start is not None:
+                closing["duration_s"] = max(0, int(lib.to_epoch(end) - start))
+            lib.append(build.dir, closing)
+            count += 1
+    return count
 
 
 def _cmd_waive(args):
@@ -574,15 +664,97 @@ def _cmd_waive(args):
         raise Problem("a waiver needs --reason saying why this goal cannot be checked for real yet. "
                       "Nothing was written.")
     folder = plan_folder(os.getcwd(), args.plan)
-    items = contract_list(load_contracts(folder))
-    item = find_contract(items, args.goal)
+    try:
+        items = contract_list(load_contracts(folder))
+    except Problem:
+        items = []  # a goal can be waived before its contract is written
     criteria = plan_criteria(folder) or []
-    if item is None and args.goal not in criteria:
-        raise Problem("the plan has no goal %s. Nothing was written." % args.goal)
+    hashes = {}
+    for goal in args.goals:
+        item = find_contract(items, goal)
+        if item is None and goal not in criteria:
+            raise Problem("the plan has no goal %s. Nothing was written." % goal)
+        hashes[goal] = contract_hash(item) if item else None
     build = lib.select_build(args.build)
-    _decide(build, "waived", OWNER, {args.goal: contract_hash(item) if item else None}, reason=args.reason,
-            folder=folder)
-    print("factory: %s is marked not checked for real. Reason: %s" % (args.goal, args.reason))
+    _decide(build, "waived", OWNER, hashes, reason=args.reason, folder=folder)
+    print("factory: %s %s marked not checked for real. Reason: %s" % (
+        ", ".join(args.goals), "is" if len(args.goals) == 1 else "are", args.reason))
+    return lib.EXIT.OK
+
+
+REVIEW_ROLE = "plan-reviewer"
+REVIEW_DIR = "contracts-review"
+REVIEW_ASK = """You review acceptance contracts for a software build. Each contract below says, in plain words,
+how one goal will be checked for real before the work counts as done. Factory runs each check itself, breaks
+the code on purpose to see whether the check notices, and can make an outside service answer wrongly or not
+at all. Attack these contracts. You only have the text below; do not look for files.
+
+Look for:
+1. Weak judging: a check that would pass when the goal is not met (it only looks at a status, that
+   something came back, that nothing crashed, or compares the result with itself).
+2. Missing negative cases: wrong input, empty input, a service that answers wrongly or not at all.
+3. Missing forbidden effects: what must never happen (duplicates, data changed elsewhere, secrets shown).
+4. Narrow slicing: a goal cut so small that every contract can pass while the product still does not work.
+5. Anything else that would let a check pass for the wrong reason.
+
+Answer with a numbered list. For each finding give the goal, how bad it is (blocker, major or minor), what is
+wrong, and the change you suggest. End with one line: "Verdict: ready" or "Verdict: needs changes".
+"""
+
+
+def _cmd_review(args):
+    """Send the contracts in plain words to the plan reviewer, text only, and keep its notes."""
+    import subprocess
+    import workspace
+    folder = plan_folder(os.getcwd(), args.where)
+    data, problems = _load_checked(folder)
+    if problems:
+        sys.stderr.write("factory: the contracts have problems, so they were not sent for review. Fix them first:\n")
+        for text in problems:
+            sys.stderr.write("  - %s\n" % text)
+        return lib.EXIT.NO
+    build = lib.select_build(args.build)
+    cfg = lib.load_config_full(Path(os.getcwd()))[0]
+    roles = cfg.get("roles") if isinstance(cfg.get("roles"), dict) else {}
+    if not isinstance(roles.get(REVIEW_ROLE), dict):
+        raise Problem("the settings have no %s role, so nobody can review the contracts. Add it to roles in "
+                      "factory.json (a model from another company than the maker)." % REVIEW_ROLE)
+    maker = workspace.role_company(cfg, "maker")
+    reviewer = workspace.role_company(cfg, REVIEW_ROLE)
+    if not reviewer or not maker or reviewer == maker:
+        raise Problem("the contract review must come from another company than the maker (maker: %s, plan "
+                      "reviewer: %s). Change the plan-reviewer role in factory.json." % (maker or "unknown",
+                                                                                         reviewer or "unknown"))
+    items = contract_list(data)
+    states = approval_state(build.dir, items)
+    text = REVIEW_ASK + "\nThe contracts:\n\n" + show_text(items, states) + "\n"
+    where = build.dir / REVIEW_DIR
+    where.mkdir(parents=True, exist_ok=True)
+    number = 1 + len([p for p in where.glob("review-*.md")])
+    prompt = where / ("prompt-%d.md" % number)
+    with open(str(prompt), "x", encoding="utf-8") as handle:
+        handle.write(text)
+    call = "contracts.%s.%d" % (REVIEW_ROLE, number)
+    argv = [sys.executable, str(SCRIPT_DIR / "factory.py"), "run", "--role", REVIEW_ROLE, "--text-only",
+            "--call", call, "--label", "Contract review", "--input", str(prompt),
+            "--build", "%s/%s" % (build.project, build.id)]
+    if args.timeout:
+        argv += ["--timeout", str(int(args.timeout))]
+    done = subprocess.run(argv, cwd=os.getcwd(), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    notes = where / ("review-%d.md" % number)
+    with open(str(notes), "x", encoding="utf-8") as handle:
+        handle.write("# Contract review %d\n\nBy the %s role (another company than the maker), text only.\n\n"
+                     % (number, REVIEW_ROLE))
+        handle.write(lib.redact(done.stdout or "").rstrip() + "\n")
+    if done.returncode != 0:
+        said = (done.stderr or "").strip() or (done.stdout or "").strip()
+        sys.stderr.write("factory: the contract review did not finish (exit %d): %s\n" % (
+            done.returncode, lib.redact(said)[-300:]))
+        sys.stderr.write("factory: what it said so far is in %s\n" % notes)
+        return lib.EXIT.NO
+    print(lib.redact(done.stdout or "").rstrip())
+    print("\nfactory: the plan reviewer's notes are in %s. Read them, change CONTRACTS.json where they are right, "
+          "then the owner approves with factory contracts approve --by owner --note \"...\"." % notes)
     return lib.EXIT.OK
 
 
@@ -629,14 +801,19 @@ def _parser():
     approve.add_argument("goals", nargs="*")
     approve.add_argument("--by", required=True)
     approve.add_argument("--note")
+    approve.add_argument("--call-limit", dest="call_limit", action="append", default=[])
     approve.add_argument("--plan")
     approve.add_argument("--build")
     waive = sub.add_parser("waive", allow_abbrev=False)
-    waive.add_argument("goal")
+    waive.add_argument("goals", nargs="+")
     waive.add_argument("--reason")
     waive.add_argument("--by", default=OWNER)
     waive.add_argument("--plan")
     waive.add_argument("--build")
+    review = sub.add_parser("review", allow_abbrev=False)
+    review.add_argument("where", nargs="?")
+    review.add_argument("--build")
+    review.add_argument("--timeout", type=float)
     run = sub.add_parser("run", allow_abbrev=False)
     run.add_argument("goal")
     run.add_argument("--commit", default="HEAD")
@@ -655,9 +832,9 @@ def main(argv):
     try:
         args = _parser().parse_args(argv)
         handler = {"check": _cmd_check, "show": _cmd_show, "approve": _cmd_approve, "waive": _cmd_waive,
-                   "run": _cmd_run}.get(args.action)
+                   "run": _cmd_run, "review": _cmd_review}.get(args.action)
         if handler is None:
-            raise Problem("contracts does not know %s (use check, show, approve, waive or run)" % argv[0])
+            raise Problem("contracts does not know %s (use check, show, review, approve, waive or run)" % argv[0])
         return handler(args)
     except Problem as exc:
         sys.stderr.write("factory: %s\n" % exc)

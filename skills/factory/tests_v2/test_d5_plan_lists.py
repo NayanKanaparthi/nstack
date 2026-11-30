@@ -3,10 +3,13 @@
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+from tests.common import write_contracts
 
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -155,6 +158,10 @@ class PlanCase(unittest.TestCase):
         base.mkdir(parents=True, exist_ok=True)
         (base / "GRAPH.yaml").write_text(graph)
         (base / "GOALS.md").write_text(goals)
+        # Factory v3: new --from-graph needs CONTRACTS.json; one whole contract per criterion of the plan
+        found = sorted(set(re.findall(r"\bG\d+\.\d+\b", "\n".join(
+            line for line in graph.splitlines() if "criteria" in line or line.strip().startswith("- G")))))
+        write_contracts(base, found)
         return base
 
 

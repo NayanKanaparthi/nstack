@@ -11,6 +11,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests_v2 import v3_support
+
 
 TESTS_DIR = Path(__file__).resolve().parent
 KIT_DIR = TESTS_DIR.parent
@@ -93,6 +95,7 @@ class E4CompanyCase(unittest.TestCase):
         )
         self._git("add", "GOALS.md", "GRAPH.yaml")
         self._git("commit", "-q", "-m", "fixture plan")
+        v3_support.waive_plan_goals(self.repo, self.env)  # Factory v3: the owner's waiver, see v3_support
 
     def configure(self, diagnosis_company):
         runner = [PYTHON, str(AGENT), str(self.fixture), "{model}"]

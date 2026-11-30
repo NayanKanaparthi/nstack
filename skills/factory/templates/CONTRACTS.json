@@ -1,0 +1,57 @@
+{
+  "about": "CONTRACTS (engine format), one contract per goal id in GOALS.md, next to GOALS.md and GRAPH.yaml. Goes with GRAPH.engine.yaml and GOALS.engine.md. The planner drafts it with the plan; factory contracts check and factory contracts review run; the owner approves with factory contracts approve --by owner --note \"...\" (add --call-limit N when a contract uses an outside service). Factory runs check_cmd itself in a fresh copy and reads the JUnit XML report the check writes to $FACTORY_RESULTS. Every value below is an example for the export plan; change it for your project.",
+  "version": 1,
+  "contracts": [
+    {
+      "goal": "G1.1",
+      "version": 1,
+      "claim": "Exporting a list gives a spreadsheet file with a header row and one row per list item, in order.",
+      "not_claimed": "Very large lists, other file formats.",
+      "subject": {"kind": "library", "build_cmd": "python3 -m py_compile src/export.py", "services": []},
+      "start_state": {"note": "A list of three items made fresh each run."},
+      "action": {"check_cmd": "python3 -m pytest -q tests/test_export.py --junitxml \"$FACTORY_RESULTS\"",
+                 "fresh_input": true, "fresh_input_note": "The item names include FACTORY_FRESH.", "timeout_s": 120},
+      "expect": {"must": ["The file has the header row and one row per item, in the same order"],
+                 "must_not": ["A row for an item that is not in the list"]},
+      "judge": {"how": "Exact rows of the file compared with the fresh items.", "repeats": 2},
+      "faults": {"code_break": "fail", "wrong_reply": "n/a", "unavailable": "n/a", "unrelated": "pass",
+                 "faults_note": "No outside service."},
+      "evidence": {},
+      "kind_of_review": null
+    },
+    {
+      "goal": "G1.2",
+      "version": 1,
+      "claim": "Exporting an empty list gives a file with only the header row.",
+      "not_claimed": "Lists with blank items.",
+      "subject": {"kind": "library", "build_cmd": "python3 -m py_compile src/export.py", "services": []},
+      "start_state": {"note": "An empty list."},
+      "action": {"check_cmd": "python3 -m pytest -q tests/test_export.py --junitxml \"$FACTORY_RESULTS\"",
+                 "fresh_input": false, "fresh_input_note": "An empty list is always the same.", "timeout_s": 120},
+      "expect": {"must": ["The file holds the header row and nothing after it"],
+                 "must_not": ["A second row"]},
+      "judge": {"how": "Exact file text compared with the header row alone.", "repeats": 2},
+      "faults": {"code_break": "fail", "wrong_reply": "n/a", "unavailable": "n/a", "unrelated": "pass",
+                 "faults_note": "No outside service."},
+      "evidence": {},
+      "kind_of_review": null
+    },
+    {
+      "goal": "G2.1",
+      "version": 1,
+      "claim": "The page shows the Export button, and the message that the file is ready once it is.",
+      "not_claimed": "How the page looks.",
+      "subject": {"kind": "library", "build_cmd": "python3 -m py_compile src/page.py", "services": []},
+      "start_state": {"note": "A list with one fresh item."},
+      "action": {"check_cmd": "python3 -m pytest -q tests/test_page.py --junitxml \"$FACTORY_RESULTS\"",
+                 "fresh_input": true, "fresh_input_note": "The item name includes FACTORY_FRESH.", "timeout_s": 120},
+      "expect": {"must": ["The page text holds the Export button", "After the export the page says the file is ready"],
+                 "must_not": ["The ready message before the export"]},
+      "judge": {"how": "Exact button label and message text compared, before and after the export.", "repeats": 2},
+      "faults": {"code_break": "fail", "wrong_reply": "n/a", "unavailable": "n/a", "unrelated": "pass",
+                 "faults_note": "No outside service."},
+      "evidence": {},
+      "kind_of_review": "person"
+    }
+  ]
+}

@@ -118,6 +118,7 @@ class _Driver(object):
         self.own_calls = bool(getattr(hooks, "records_own_calls", False))
         self.maker_numbers = self._seed_numbers()
         self.unblocks = self._unblock_counts()
+        self.contract_waits = {}  # piece -> plain reason its contracts are not approved (checked live)
 
     # -- records -----------------------------------------------------------
 
@@ -427,6 +428,8 @@ class _Driver(object):
                     self.ask_launch_question(piece, failed_launch)
             return
         stopped_here = any(r.get("kind") == "loop_stop" for r in records)
+        if outcome.get("contract_block") and not verdict_here:
+            return  # no agent ran: the piece waits for the owner's approval, asked in start_ready
         if not verdict_here and not outside and not (stopped_here and self.is_held(piece)):
             number = outcome.get("round") if isinstance(outcome.get("round"), int) else number + 1
             self.add("verdict", node=piece, round=number, verdict=outcome.get("verdict") or "rejected",
@@ -500,9 +503,23 @@ class _Driver(object):
                     queue.append(dep)
         return [p["id"] for p in self.pieces if p["id"] in needed and self.is_held(p["id"])]
 
+    def proof_problem(self, piece):
+        """The merge guard (Factory v3): a plain reason when a goal of the piece has not passed its
+        contract (or been waived by the owner) for exactly the approved files, else None."""
+        guard = getattr(self.hooks, "proof_problem", None)
+        if not callable(guard):
+            return None
+        return guard(piece, (self.latest_verdict(piece) or {}).get("content_hash"))
+
     def merge_and_test(self, piece, worktree, paths, merged=None):
         if merged is None and self.red_pieces(piece):
             return  # never stack new work on a project whose tests are failing; it waits, approved
+        if merged is None:
+            problem = self.proof_problem(piece)
+            if problem:
+                self.add("verdict", node=piece, round=self.top_round(piece), verdict="rejected", judged_by="kit",
+                         rubric_pass=[], rubric_fail=["PROOF"], sent_back=[problem])
+                return
         if merged is None:
             commit = self.hooks.merge_files(piece, worktree, paths)
             self.add("merge", node=piece, commit=commit, paths=list(paths))
@@ -568,6 +585,22 @@ class _Driver(object):
             shutdown()  # no loop thread may start another launch, and no child is left alive
             self.running.clear()
 
+    def contract_block(self, piece):
+        """None, or why the piece's contracts are not approved as they are now (read live each time)."""
+        check = getattr(self.hooks, "contract_block", None)
+        found = check(piece) if callable(check) else None
+        if not found:
+            self.contract_waits.pop(piece, None)
+            return None
+        self.contract_waits[piece] = found.get("reason") if isinstance(found, dict) else str(found)
+        asker = getattr(self.hooks, "open_contract_question", None)
+        if callable(asker) and isinstance(found, dict) and found.get("question"):
+            try:
+                asker(piece, found["question"])
+            except Exception:  # the wait is on the board either way; a lost question must not end the driver
+                pass
+        return found
+
     def start_ready(self):
         ready = [p["id"] for p in self.pieces if self.startable(p["id"])]
         ready.sort(key=lambda pid: (-self.unblocks[pid], self.order[pid]))
@@ -575,6 +608,8 @@ class _Driver(object):
         for piece in ready:
             if len(self.running) >= self.limit:
                 break
+            if self.contract_block(piece):
+                continue  # no agent starts before the owner approved this piece's contracts as they are
             self.start_piece(piece)
             started.append(piece)
         return started
@@ -606,6 +641,8 @@ class _Driver(object):
                     parts.append("%s stopped on a loop rule%s%s" % (
                         pid, " (%s)" % reason if reason else "",
                         ". What went wrong in the last try: %s" % str(detail).rstrip(".") if detail else ""))
+            elif pid in self.contract_waits and not self.is_approved(pid):
+                parts.append("%s waits for you to approve its contracts (%s)" % (pid, self.contract_waits[pid]))
             elif self.is_approved(pid):
                 blockers = self.red_pieces(pid)
                 parts.append("%s is approved but not merged%s" % (
