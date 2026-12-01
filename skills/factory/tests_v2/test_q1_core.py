@@ -163,7 +163,7 @@ class ActualModelRecordTests(Q1Case):
 
 class ReleaseOrderTests(Q1Case):
     def release(self):
-        return self.run_factory("step", "release.steps.publish")
+        return self.run_factory("step", "release.steps.publish", "--owner-unsandboxed")
 
     def open_release_gate(self, work_id):
         opened = self.run_factory(

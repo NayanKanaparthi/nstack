@@ -5,7 +5,9 @@ Factory starts one gateway process per run. For every outside service the settin
 listens on 127.0.0.1 at a fresh port, and the project is handed that address instead of the real
 one. The gateway holds the owner's real key (the project never sees it), forwards each call to the
 real service over a verified secure connection, writes one record line per call with the
-service's own request id, and enforces the owner's call limit for the whole build.
+service's own request id, and enforces the owner's call limit for the whole build. Each run's gateway has
+its own secret token: the address the project is handed ends with it (http://127.0.0.1:PORT/factory-...),
+and a request without it is refused, so another run or an agent cannot use this run's gateway.
 
 Modes, per run and per service:
   pass         forward the call and return the real reply.
@@ -40,10 +42,12 @@ Python 3.9, standard library only.
 import argparse
 import fcntl
 import hashlib
+import hmac
 import http.client
 import json
 import os
 import re
+import secrets as token_source
 import select
 import signal
 import socket
@@ -630,8 +634,30 @@ class _Handler(BaseHTTPRequestHandler):
 
     # -- one call -------------------------------------------------------
 
+    def _token_path(self):
+        """The request's path without this run's token prefix, or None when the request does not carry it
+        (red team 6, H3: another run's code or an agent cannot use this run's gateway). Refused requests are
+        not written in this run's record."""
+        token = getattr(self.server, "token", None)
+        if not token:
+            return self.path
+        prefix = "/" + token
+        head = (self.path or "")[:len(prefix)]
+        rest = (self.path or "")[len(prefix):]
+        if not hmac.compare_digest(head.encode("latin-1", "replace"), prefix.encode("ascii")):
+            return None
+        if rest and rest[0] not in "/?":
+            return None
+        return rest if rest.startswith("/") else "/" + rest
+
     def _handle(self):
         service = self.server.service
+        path = self._token_path()
+        if path is None:
+            self.close_connection = True
+            return self._plain(403, "Forbidden: this gateway serves one Factory run only, and the request did "
+                                    "not carry its token")
+        self.path = path
         started = time.monotonic()
         line = {"method": self.command, "path": self.path.split("?", 1)[0][:300]}
 
@@ -890,8 +916,10 @@ def _serve():
         for service in services:
             server = _Server(("127.0.0.1", 0), _Handler)
             server.service = service
+            server.token = cfg.get("token")
             servers.append(server)
-            urls[service.name] = "http://127.0.0.1:%d" % server.server_address[1]
+            urls[service.name] = "http://127.0.0.1:%d" % server.server_address[1] + (
+                "/" + server.token if server.token else "")
     except (GatewayError, OSError) as exc:
         sys.stdout.write(json.dumps({"ready": False, "error": str(exc)}) + "\n")
         sys.stdout.flush()
@@ -948,7 +976,8 @@ def keys_for(settings, modes, env=None):
 
 def start(settings, mode, run_id, record_path, build_dir=None, limits=None, env=None, timeout_s=20,
           max_life_s=6 * 3600):
-    """Start the gateway for one run. Returns (process, {service: base_url}).
+    """Start the gateway for one run. Returns (process, {service: base_url}); each base_url carries this
+    run's token as its first path part, and the gateway refuses requests without it.
 
     settings: the Factory settings (their "services" block is used). mode: pass, wrong or
     unavailable, or a dict {service: mode}. record_path: the JSON lines file for this run's calls.
@@ -975,7 +1004,10 @@ def start(settings, mode, run_id, record_path, build_dir=None, limits=None, env=
     keys = keys_for(settings, modes, env)
     cfg = {"services": services, "modes": modes, "run_id": run_id, "record_path": str(record_path),
            "count_path": str(count_dir / COUNT_FILE), "limits": limits or {}, "parent_pid": os.getpid(),
-           "max_life_s": max_life_s, "keys": keys}
+           "max_life_s": max_life_s, "keys": keys,
+           # each run's own token: the project's base URL starts with it, and the gateway refuses every
+           # request without it (red team 6, H3)
+           "token": "factory-" + token_source.token_urlsafe(24)}
     proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--serve"],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             env=gateway_env(settings, env), close_fds=True, start_new_session=True)

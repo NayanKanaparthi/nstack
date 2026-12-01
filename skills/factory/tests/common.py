@@ -88,8 +88,10 @@ def board_strings(value, key=""):
 
 
 def SANDBOX_TEST_SETTINGS(folder):
-    """Machine settings for a test: the sandbox stays on, and sandboxed commands may also write `folder`."""
-    return {"sandbox": {"mode": "on", "write": [str(folder)]}}
+    """Machine settings for a test: the sandbox stays on, and sandboxed commands may also write `folder`.
+    Agents start with a scrubbed environment (red team 6, H5); the test's stand-in programs keep the names
+    they are set up with (STUB_..., FAKE_..., SPY_..., FX_...), as an owner would list a name in agent_env."""
+    return {"sandbox": {"mode": "on", "write": [str(folder)], "agent_env": ["STUB_*", "FAKE_*", "SPY_*", "FX_*"]}}
 
 
 class FactoryTestCase(unittest.TestCase):

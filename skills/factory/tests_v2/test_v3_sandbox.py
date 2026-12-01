@@ -283,17 +283,22 @@ class ProjectAttacks(Root):
         ssh = os.path.join(sandbox.owner_home(), ".ssh")
         self.assert_denied(attempt(self.box, "import os; os.listdir(%r)" % ssh, self.cwd), "listing ~/.ssh")
 
-    def test_this_computer_is_reachable_and_factorys_ports_are_not(self):
+    def test_this_runs_own_ports_are_reachable_and_factorys_ports_are_not(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), _Hello)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
         code = ("import urllib.request\nprint(urllib.request.build_opener(urllib.request.ProxyHandler({}))"
                 ".open('http://127.0.0.1:%d/', timeout=10).read().decode())" % server.server_address[1])
-        done = attempt(self.box, code, self.cwd)
+        # red team 6, H3: a port this run was given is reachable; tests_v2/test_v3_sandbox_rt6.py shows that
+        # any other port on this computer is not
+        box = sandbox.for_project(self.settings, self.build, [str(self.run_root)], reach=[server.server_address[1]])
+        self.addCleanup(box.close)
+        done = attempt(box, code, self.cwd)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("hello", done.stdout)
+        allowed = self.box.profile.index("(allow network-outbound")
         for port in (4242, 7878):  # checked in the profile only: these ports are never touched by a test
-            self.assertIn('(remote ip "localhost:%d")' % port, self.box.profile.split("(deny network-outbound\n")[-1])
+            self.assertGreater(self.box.profile.index('(remote ip "localhost:%d")' % port), allowed)
 
     def test_only_approved_hosts_are_reached_through_factorys_proxy(self):
         box = sandbox.for_project({}, self.build, [str(self.run_root)], ["example.com"])
@@ -566,8 +571,10 @@ class RealAgentsSignIn(Root):
             self.skipTest("%s is not installed" % argv[0])
         box = sandbox.for_agent({}, self.build, str(self.copy), str(self.tmp), program)
         argv, _had = sandbox.codex_own_sandbox(argv)
+        # as Factory starts it (red team 6, H5): the scrubbed environment, and for codex only its three
+        # ~/.codex entries (sandbox.AGENT_PROGRAMS)
         return subprocess.run(box.wrap(argv), cwd=str(self.copy), input=text, capture_output=True, text=True,
-                              timeout=240, env=dict(os.environ, TMPDIR=str(self.tmp)))
+                              timeout=240, env=sandbox.agent_env({}, program, str(self.tmp)))
 
     def test_claude_signs_in_and_answers(self):
         done = self.run_agent("claude", ["claude", "-p", "--setting-sources", "project,local", "--model", "haiku",

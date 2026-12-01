@@ -1202,6 +1202,80 @@
       "claims": [
         "Each piece's copy lives outside the build folder and outside the Factory home, in `<Factory home>-copies/<project>/<build>/<piece>`, and contract runs use a fresh folder in the system's temporary folder."
       ]
+    },
+    {
+      "id": "sandbox-every-project-path",
+      "status": "enforced",
+      "text": "Every path that runs project code runs it inside the project sandbox with the short environment: eval runs (factory eval run), eval measures and every other factory step except release steps, factory run --kind command, bootstrap's engine-test runs; preflight's model probes run under the agent sandbox. None can read the record key or the owner's exported keys.",
+      "tests": [
+        "test_c1_an_eval_run_cannot_read_the_record_key_or_the_owners_keys",
+        "test_c1_an_eval_measure_cannot_read_the_record_key_or_the_owners_keys",
+        "test_c1_bootstrap_runs_the_repositorys_code_inside_the_sandbox",
+        "test_c1_factory_run_kind_command_runs_inside_the_sandbox",
+        "test_c1_a_preflight_model_probe_runs_under_the_agent_profile"
+      ],
+      "claims": []
+    },
+    {
+      "id": "release-owner-run-unsafe",
+      "status": "enforced",
+      "text": "Release steps run outside the sandbox only when the owner passes --owner-unsandboxed; their record lines say owner-run and not evidence, they never count as a test result, and the board warns that they ran outside the sandbox.",
+      "tests": [
+        "test_c1_a_release_step_needs_the_owners_flag_and_is_never_evidence"
+      ],
+      "claims": []
+    },
+    {
+      "id": "sandbox-git-metadata",
+      "status": "enforced",
+      "text": "Project commands and agents cannot write the copy's .git file or folder, any .git inside it or above it, the git folder a worktree's .git points to, or move the copy away; Factory's own git commands run outside the sandbox.",
+      "tests": [
+        "test_c2_a_project_command_cannot_write_git_metadata",
+        "test_c2_a_project_command_in_a_copy_is_protected_by_default",
+        "test_c2_an_agent_cannot_write_git_metadata_and_factorys_git_still_works",
+        "test_c2_an_install_that_rewrites_git_stops_the_contract_run"
+      ],
+      "claims": []
+    },
+    {
+      "id": "sandbox-own-run-ports",
+      "status": "enforced",
+      "text": "A project command reaches only its own run's ports on this computer (its app, its spare ports, its gateway and its proxy); each gateway and proxy refuses a request without its own run's secret token, so a second run cannot use the first run's gateway or proxy.",
+      "tests": [
+        "test_h3_a_second_run_cannot_reach_the_first_runs_gateway_or_proxy",
+        "test_h3_any_other_port_on_this_computer_is_closed",
+        "test_h3_the_gateway_refuses_a_request_without_its_runs_token",
+        "test_h3_the_proxy_refuses_a_request_without_its_runs_token",
+        "test_this_runs_own_ports_are_reachable_and_factorys_ports_are_not"
+      ],
+      "claims": []
+    },
+    {
+      "id": "sandbox-no-deputies",
+      "status": "enforced",
+      "text": "Inside the sandbox nothing listens on a network port except a project's own app and spare ports, and nothing submits launchd jobs, runs osascript or the schedulers, sends Apple events, opens other apps, uses the clipboard or Spotlight, connects to ssh-agent, gpg-agent or Docker sockets, or (project code, and agents other than the one that signs in with it) uses the keychain service.",
+      "tests": [
+        "test_h4_a_project_listens_only_on_its_own_app_port",
+        "test_h4_an_agent_cannot_listen_on_any_port",
+        "test_h4_no_osascript_and_no_scheduler",
+        "test_h4_no_launchd_job",
+        "test_h4_no_clipboard",
+        "test_h4_no_opening_another_app",
+        "test_h4_sensitive_services_are_refused",
+        "test_h4_no_ssh_agent_or_private_socket"
+      ],
+      "claims": []
+    },
+    {
+      "id": "agent-scrubbed-environment",
+      "status": "enforced",
+      "text": "Agents start with a scrubbed environment (no exported service keys, SSH_AUTH_SOCK, cloud settings, FACTORY_HOME or build name; the owner may add names with sandbox.agent_env), and codex may read only ~/.codex itself, auth.json and config.toml and write only installation_id.",
+      "tests": [
+        "test_h5_an_agent_starts_with_no_exported_keys_or_agent_sockets",
+        "test_h5_the_owner_can_add_a_name_an_agent_program_needs",
+        "test_h5_codex_reads_only_its_sign_in_and_settings_and_writes_only_its_installation_id"
+      ],
+      "claims": []
     }
   ]
 }

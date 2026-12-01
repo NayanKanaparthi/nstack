@@ -561,6 +561,7 @@ class _Run(object):
         results.mkdir()
         self.results = results / "junit.xml"
         self.copy = self.root / "copy"
+        self.port = free_port()
         self.make_box()
 
     def make_box(self):
@@ -572,8 +573,11 @@ class _Run(object):
         subject = (self.contract.get("subject") or {}) if isinstance(self.contract, dict) else {}
         hosts = subject.get("hosts") if isinstance(subject.get("hosts"), list) else []
         try:
+            # red team 6, H3 and C2: the run reaches only its own app port, spare ports, gateway and proxy on this
+            # computer, listens only on its own ports, and never writes the copy's git metadata
             self.box = sandbox.for_project(self.settings, self.build_dir, [self.root], hosts,
-                                           "the contract's commands")
+                                           "the contract's commands", listen=[self.port],
+                                           reach=sandbox.loopback_ports(self.env_extra.values()), work=[self.copy])
         except sandbox.SandboxError as exc:
             raise RunProblem(str(exc))
 
@@ -1014,7 +1018,8 @@ class _Run(object):
             self.apply_mutation(mutation)
         self.refuse_links_into_build()
         self.fingerprint_inputs()
-        self.port = free_port()
+        if self.port is None:
+            self.port = free_port()
         if self.run_as:
             self.open_up_for_run_as()
         subject = self.contract.get("subject") or {}

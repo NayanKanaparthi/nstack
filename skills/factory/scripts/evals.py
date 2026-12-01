@@ -17,6 +17,7 @@ main(argv) -> int takes what follows the word `eval`. Python 3.9, standard libra
 """
 
 import copy
+import importlib
 import json
 import math
 import os
@@ -647,12 +648,14 @@ def _write_stdin(stream, data):
 
 
 def run_example(cmd, cwd, env, text, timeout, grace):
-    """One example: {output, exit_code, time_s, cost, timed_out, too_large}."""
+    """One example: {output, exit_code, time_s, cost, timed_out, too_large}. cmd: a text run with sh -c,
+    or the full argument list (the command wrapped in Factory's sandbox)."""
     started = time.monotonic()
     result = {"output": "", "exit_code": None, "time_s": 0.0, "cost": None,
               "timed_out": False, "too_large": False}
     try:
-        process = subprocess.Popen(["sh", "-c", cmd], cwd=cwd, env=env, stdin=subprocess.PIPE,
+        argv = ["sh", "-c", cmd] if isinstance(cmd, str) else list(cmd)
+        process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     except OSError:
         result.update({"exit_code": 127, "time_s": round(time.monotonic() - started, 3)})
@@ -872,6 +875,33 @@ def _span_target_text(summary):
     return "; ".join("%s%s" % (t["key"], t["target"]) for t in summary["targets"])
 
 
+def _run_boxed(ctx, setting, example, set_id, grace):
+    """One example through the project's command, inside Factory's sandbox with the short environment (a
+    fresh HOME and TMPDIR, no keys), like every project command (red team 6, C1). It may write only the
+    project folder (never its .git) and its own temporary folder, and reach no network. When the sandbox
+    is on and cannot be used, the example is not run: it fails with the reason."""
+    copies = importlib.import_module("copies")
+    sandbox = importlib.import_module("sandbox")
+    build_dir = ctx.build.dir if ctx.build is not None else None
+    folders = copies.command_folder(build_dir, prefix="factory-eval-")
+    box = None
+    try:
+        try:
+            args, _shell, env, box = copies.boxed(setting["cmd"], str(ctx.project), folders, build_dir, ctx.cfg,
+                                                  {"FACTORY_EVAL_ID": example["id"], "FACTORY_EVAL_SET": set_id},
+                                                  "the eval command")
+        except sandbox.SandboxError as exc:
+            sys.stderr.write("factory: %s\n" % exc)
+            return {"output": "", "exit_code": 126, "time_s": 0.0, "cost": None, "timed_out": False,
+                    "too_large": False}
+        return run_example(args, str(ctx.project), env, input_text(example["input"]),
+                           setting["example_timeout_s"], grace)
+    finally:
+        if box is not None:
+            box.close()
+        copies.drop_folder(folders)
+
+
 def cmd_run(ctx, no_log):
     setting = ctx.set
     set_id = setting["id"]
@@ -902,11 +932,7 @@ def cmd_run(ctx, no_log):
                 start_fields.update({"status": "running", "start": lib.now()})
                 span_id = lib.append(build_dir, start_fields)
             for example in examples:
-                env = dict(os.environ)
-                env["FACTORY_EVAL_ID"] = example["id"]
-                env["FACTORY_EVAL_SET"] = set_id
-                ran = run_example(setting["cmd"], str(ctx.project), env, input_text(example["input"]),
-                                  setting["example_timeout_s"], grace)
+                ran = _run_boxed(ctx, setting, example, set_id, grace)
                 passed, reason = judge(setting, example, ran)
                 rows.append({"example": example, "ran": ran, "pass": passed, "reason": reason})
         except _Interrupted as exc:
