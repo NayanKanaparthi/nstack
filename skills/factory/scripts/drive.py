@@ -356,7 +356,7 @@ class _Driver(object):
         base = self.head_commit()
         worktree = self.worktrees.get(piece)
         if worktree is None:
-            destination = str(self.build_dir / "work" / piece)
+            destination = str(importlib.import_module("copies").copy_folder(self.build_dir, piece))
             worktree = self.hooks.create_worktree(piece, base, destination)
             self.worktrees[piece] = worktree
         round_number = self.top_round(piece) + 1
@@ -570,8 +570,8 @@ class _Driver(object):
                 for line in self.lines:
                     if line.get("kind") == "drive_start" and line.get("node") == pid and line.get("base"):
                         base = line["base"]
-                worktree = self.hooks.create_worktree(pid, base or self.head_commit(),
-                                                      str(self.build_dir / "work" / pid))
+                worktree = self.hooks.create_worktree(pid, base or self.head_commit(), str(
+                    importlib.import_module("copies").copy_folder(self.build_dir, pid)))
                 self.worktrees[pid] = worktree
             paths = list(self.hooks.changed_paths(pid, worktree))
             outside = self.outside_paths(pid, paths)

@@ -170,13 +170,22 @@ class _LoopHooks(object):
             return {"output": "Factory refused to run the piece's check: %s.\n" % problem, "exit_code": 126,
                     "passed": [], "failed": names, "unnamed": False}
         report = folders["results"]
+        box = None
         try:
-            done = subprocess.run(cmd, shell=True, cwd=folder, capture_output=True, text=True, timeout=1800,
-                                  env=copies.project_env(folders, {"FACTORY_RESULTS": str(report)}))
+            try:
+                args, shell, env, box = copies.boxed(cmd, folder, folders, self.owner.build_dir, self.owner.cfg,
+                                                     {"FACTORY_RESULTS": str(report)}, "the piece's check")
+            except importlib.import_module("sandbox").SandboxError as exc:
+                return {"output": "Factory refused to run the piece's check: %s\n" % exc, "exit_code": 126,
+                        "passed": [], "failed": names, "unnamed": False}
+            done = subprocess.run(args, shell=shell, cwd=folder, capture_output=True, text=True, timeout=1800,
+                                  env=env)
             output = (done.stdout or "") + (done.stderr or "")
             result = {"output": output, "exit_code": done.returncode}
             junit = self.owner.read_results(report, names)
         finally:
+            if box is not None:
+                box.close()
             copies.drop_folder(folders)
         if junit is not None:  # the check wrote a JUnit report: it decides, in any language
             result.update({"passed": junit["passed"], "failed": junit["failed"], "unnamed": junit["unnamed"],
@@ -437,6 +446,12 @@ class RealHooks(object):
 
     def create_worktree(self, piece, base_commit, destination):
         dest = Path(destination)
+        runner = importlib.import_module("runner")
+        if runner.inside_folder(dest, self.build_dir):
+            # the build folder holds the record and its key; no agent or project command works in it
+            raise RuntimeError("could not make the work copy for %s: %s is inside the build folder; piece copies "
+                               "live in %s" % (piece, dest, importlib.import_module("copies").copies_root(
+                                   self.build_dir)))
         if (dest / ".git").exists():
             self.worktrees[piece] = str(dest)
             # the copy is still on the commit it was made from: that is its real starting point
@@ -504,7 +519,8 @@ class RealHooks(object):
         plan = (self.spec.get("loop_specs") or {}).get(piece) or {}
         protected = (list(plan.get("owns_files") or []) + list(plan.get("test_files") or [])
                      + list(plan.get("check_files") or []))
-        result = copies.run_install(worktree, cmd, timeout, protected=protected, build_dir=self.build_dir)
+        result = copies.run_install(worktree, cmd, timeout, protected=protected, build_dir=self.build_dir,
+                                    cfg=self.cfg)
         refused = result.get("refused") or []
         good = result["exit_code"] == 0 and not result["timed_out"] and not refused and not result.get("outside")
         text = cmd if isinstance(cmd, str) else " ".join(str(x) for x in cmd)
@@ -751,9 +767,19 @@ class RealHooks(object):
                 folders = copies.command_folder(self.build_dir, prefix="factory-fast-")
             except copies.OutsideProblem as exc:
                 raise _InstallFailed("Factory refused to run the fast tests: %s." % exc)
-            # the contract runner's short environment, never the owner's (red team 4, item 4)
-            done = subprocess.run(cmd, shell=isinstance(cmd, str), cwd=where, capture_output=True, text=True,
-                                  timeout=900, env=copies.project_env(folders))
+            # the contract runner's short environment, never the owner's (red team 4, item 4), inside
+            # Factory's sandbox when it is on
+            try:
+                args, shell, env, box = copies.boxed(cmd, where, folders, self.build_dir, self.cfg,
+                                                     what="the fast tests")
+            except importlib.import_module("sandbox").SandboxError as exc:
+                raise _InstallFailed(str(exc))
+            try:
+                done = subprocess.run(args, shell=shell, cwd=where, capture_output=True, text=True,
+                                      timeout=900, env=env)
+            finally:
+                if box is not None:
+                    box.close()
             code, output = done.returncode, (done.stdout or "") + (done.stderr or "")
         except _InstallFailed as exc:
             code, output = 1, str(exc)

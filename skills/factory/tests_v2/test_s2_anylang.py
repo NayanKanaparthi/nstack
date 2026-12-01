@@ -18,6 +18,7 @@ import unittest
 from pathlib import Path
 
 from tests_v2 import v3_support
+import copies  # noqa: E402  (v3_support put the kit's scripts on the path)
 
 TESTS_DIR = Path(__file__).resolve().parent
 KIT_DIR = TESTS_DIR.parent
@@ -101,6 +102,7 @@ class Project(unittest.TestCase):
         self.write_json(self.build / "build.json", {"project": "toy", "id": "s2", "title": "S2", "repo": str(self.repo)})
         (self.build / "trace.jsonl").write_text("")
         self.control()
+        v3_support.let_stand_ins_write(self.state, self.tmp)
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -200,7 +202,7 @@ class ResultsInAnyLanguage(Project):
         owner = workspace.RealHooks({"repo": str(self.repo), "build_dir": str(self.build),
                                      "loop_specs": {"P": plan}},
                                     type("B", (), {"project": "toy", "id": "s2"})(), {})
-        owner.create_worktree("P", None, str(self.build / "work" / "P"))
+        owner.create_worktree("P", None, str(copies.copy_folder(self.build, "P")))
         result = workspace._LoopHooks(owner, "P", plan).run_check("P", 1)
         return loop.read_check(result, list(criteria)) + (result,)
 

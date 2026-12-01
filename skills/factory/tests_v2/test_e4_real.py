@@ -58,6 +58,7 @@ class RealDriveCase(unittest.TestCase):
         })
         (self.build / "trace.jsonl").write_text("")
         self.set_control()
+        v3_support.let_stand_ins_write(self.state, self.tmp)
 
     def tearDown(self):
         for process in self._processes:

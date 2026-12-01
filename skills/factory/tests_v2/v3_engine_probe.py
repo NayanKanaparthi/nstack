@@ -44,7 +44,8 @@ def main(path):
     piece = steps.get("piece", "P1")
     plan = spec["loop_specs"][piece]
     head = workspace._git(spec["repo"], "rev-parse", "HEAD").stdout.strip()
-    worktree = hooks.create_worktree(piece, head, str(Path(spec["build_dir"]) / "work" / piece))
+    worktree = hooks.create_worktree(piece, head, str(importlib.import_module("copies").copy_folder(
+        spec["build_dir"], piece)))
     for relative, text in (steps.get("files") or {}).items():
         target = Path(worktree) / relative
         target.parent.mkdir(parents=True, exist_ok=True)

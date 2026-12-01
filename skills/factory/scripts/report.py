@@ -4,6 +4,7 @@
     factory report --for owner [--json] [--build project/id]
     factory report --for owner --message [--dry-run] [--build project/id]
     factory report --check-message <file> [--build project/id]
+    factory report --show-message <outbox file> [--build project/id]
 
 `--for owner` prints the facts the code computes from the build's sealed record: counts, the models
 each role used, the company behind every review and how it ended, test results, goal results,
@@ -16,6 +17,10 @@ computed and the report refuses with one plain message.
 those facts (results per goal, what failed, what was not checked, counts and limits) and saves it
 as a new file in the build's outbox folder, with its fingerprint on the record. Only messages made
 this way reach the outbox. `--dry-run` prints the message and saves nothing.
+
+`--show-message` is the one way to read an outbox message before sending it: right before use it checks
+the record (every line sealed, the chain and its anchor whole) and that the file's fingerprint is the one on
+its sealed owner_message line, then prints it; a changed or unknown file is refused and nothing is printed.
 
 `--check-message` reads a draft written by hand or by an agent and checks it against the facts. It
 never saves the draft. Each number must name what it counts in words the facts use (for example
@@ -31,6 +36,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -110,9 +116,18 @@ CLAIMS = (
      "the build must be finished, every goal must have passed, every planned test must have passed, every review "
      "must be independent and every departure explained; the release is still your decision"),
     ("secure", r"\bsecure(?:ly|d)?\b|\bsecurity\b|\bsafe(?:ly|ty)?\b|\bvulnerab\w*\b|\bhardened\b",
-     "secure or safe", "Factory does not check security, and the runs are not sandboxed"),
+     "secure or safe", "Factory does not check security, and the runs still run as your own user"),
 )
 CLAIMS = tuple((flag, re.compile(pattern, re.I), label, why) for flag, pattern, label, why in CLAIMS)
+LIMITS_SANDBOXED = (
+    "The checks ran on this computer inside Factory's macOS sandbox, as your own user. Code made to fool them "
+    "could still do so.",
+    "A pass means the goal's locked check reported the expected results in every run. Factory does not judge "
+    "the contract's words, and a pass does not cover cases the check leaves out.",
+    "The record is sealed with a key kept in the build folder. The sandbox keeps agents and project commands out "
+    "of that folder; a program you run yourself outside the sandbox could still read the key.",
+    "Agents can still send the code they were given to their model provider; their network stays open.",
+)
 LIMITS = (
     "The checks ran on this computer, not sandboxed. Code made to fool them could still do so.",
     "A pass means the goal's locked check reported the expected results in every run. Factory does not judge "
@@ -145,6 +160,7 @@ def sealed_record(build_dir):
     problems = []
     previous = ""
     kept = []
+    seals = []
     for number, text in enumerate(raw.split("\n"), 1):
         if not text.strip():
             continue
@@ -166,7 +182,13 @@ def sealed_record(build_dir):
         if not hmac.compare_digest(seal, lib._seal_of(key, previous, line)):
             problems.append("line %d was changed, or a line before it was removed or typed by hand" % number)
         previous = seal
+        seals.append(seal)
         kept.append(text)
+    if key:
+        # the anchor kept outside the build folder: lines removed from the end are found too (red team 5, S-H2)
+        why = lib._anchor_finding(build_dir, seals)
+        if why:
+            problems.append(why.split(": ", 1)[-1])
     if problems:
         more = " (and %d more)" % (len(problems) - 1) if len(problems) > 1 else ""
         raise RecordNotTrusted(
@@ -355,6 +377,7 @@ def facts(build_dir):
         "departures": [lib.departure_text(line) for line in items],
         "warnings": list(goals.get("warnings") or []),
         "flags": flags,
+        "sandboxed": (goals.get("sandbox") or {}).get("label") == lib.SANDBOX_LABEL,
     }
 
 
@@ -455,7 +478,7 @@ def owner_message(data):
                   lib._count_phrase(counts["departures unexplained"], "%d departure unexplained",
                                     "%d departures unexplained")))
     out += ["", "Limits:"]
-    out += ["- " + text for text in LIMITS]
+    out += ["- " + text for text in (LIMITS_SANDBOXED if data.get("sandboxed") else LIMITS)]
     for warning in data["warnings"]:
         out.append("- " + warning.rstrip(".") + ".")
     if not data["flags"]["finished"]:
@@ -574,6 +597,42 @@ def check_message(message, data):
     return problems
 
 
+class MessageNotTrusted(lib.FactoryError):
+    def __init__(self, message):
+        lib.FactoryError.__init__(self, lib.EXIT.NO, message, "outbox message not trusted")
+
+
+def verified_message(build_dir, name):
+    """The text of one outbox message, checked right before use (red team 5, S-H2): the record is whole
+    (sealed_record), a sealed owner_message line names the file, and the file's fingerprint is still the one
+    that line holds. Raises RecordNotTrusted or MessageNotTrusted with a plain message otherwise."""
+    build_dir = Path(build_dir)
+    sealed_record(build_dir)
+    outbox = Path(os.path.realpath(str(build_dir / "outbox")))
+    given = Path(str(name))
+    target = given if given.is_absolute() else (
+        build_dir / given if given.parts[:1] == ("outbox",) else build_dir / "outbox" / given)
+    if os.path.islink(str(target)) or Path(os.path.realpath(str(target))).parent != outbox:
+        raise MessageNotTrusted("factory: report: %s is not a message in the outbox of this build" % name)
+    rel = "outbox/" + target.name
+    line = None
+    for item in lib._trusted_lines(build_dir):
+        if item.get("kind") == "owner_message" and item.get("file") == rel and item.get("generated") is True:
+            line = item
+    if line is None:
+        raise MessageNotTrusted("factory: report: no sealed record line names %s, so it is not a message Factory "
+                                "wrote. Nothing was shown." % rel)
+    try:
+        data = target.read_bytes()
+    except OSError:
+        raise MessageNotTrusted("factory: report: the outbox message %s cannot be read" % rel)
+    if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), str(line.get("sha256") or "")):
+        raise MessageNotTrusted("factory: report: the outbox message %s was changed after Factory wrote it (its "
+                                "fingerprint is not the one on the record). Nothing was shown; do not send it. "
+                                "Write it again with factory report --for owner --message." % rel)
+    return data.decode("utf-8", "replace")
+
+
 def _outbox_name(build_dir):
     folder = Path(build_dir) / "outbox"
     folder.mkdir(parents=True, exist_ok=True)
@@ -589,6 +648,7 @@ def main(argv=None):
     parser.add_argument("--for", dest="audience")
     parser.add_argument("--message", dest="write_message", action="store_true")
     parser.add_argument("--check-message", dest="message")
+    parser.add_argument("--show-message", dest="show")
     parser.add_argument("--dry-run", dest="dry_run", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--build")
@@ -604,6 +664,17 @@ def main(argv=None):
     if extra:
         sys.stderr.write("factory: report: unknown arguments %s (try: factory report --help)\n" % " ".join(extra))
         return lib.EXIT.USAGE
+    if args.show is not None:
+        if args.audience is not None or args.message is not None or args.write_message or args.dry_run:
+            sys.stderr.write("factory: report: --show-message goes on its own (with --build)\n")
+            return lib.EXIT.USAGE
+        try:
+            build = lib.select_build(args.build)
+            sys.stdout.write(verified_message(build.dir, args.show))
+        except lib.FactoryError as exc:
+            sys.stderr.write(exc.line() + "\n")
+            return exc.code
+        return lib.EXIT.OK
     if (args.audience is None) == (args.message is None):
         sys.stderr.write("factory: report: give --for owner to print the facts (add --message to write the message "
                          "to the owner), or --check-message <file> to check a draft against them\n")

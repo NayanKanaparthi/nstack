@@ -119,7 +119,7 @@ The sections below describe the process. From this release the kit can also run 
 - **Plan against record.** `factory.py conform` counts what happened against the plan: helpers open at once, pieces started before their dependency was approved, calls not started by the driver, files outside ownership, locked tests changed, unexplained departures. [enforced by code]
 - **Pieces built by hand.** The first pieces of this engine were built by the orchestrator, before the engine existed. `factory bootstrap run-check` and `factory bootstrap audit` check those by code. The audit has known gaps, listed in the README.
 
-Not yet, next release: the command guard (a guard that read command text was bypassed by shell syntax; a sandbox approach is planned), notices sent by command, the dashboard's loop view, and joining the guard into the engine. Until then, rules that need a guard are on trust. [on trust] The older `factory run --actor` path, in settings with no `models` list, also stays on trust. [on trust]
+Not yet, next release: the command guard (a guard that read command text was bypassed by shell syntax; on macOS the sandbox now limits what agents and project commands can read, write, reach and signal, but not which commands they run), notices sent by command, the dashboard's loop view, and joining the guard into the engine. Until then, rules that need a guard are on trust. [on trust] The older `factory run --actor` path, in settings with no `models` list, also stays on trust. [on trust]
 
 ## Plan review: exit on quality
 

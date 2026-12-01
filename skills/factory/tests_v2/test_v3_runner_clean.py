@@ -19,6 +19,11 @@ from tests_v2 import v3_support as sup
 
 import factorylib as lib  # noqa: E402
 import runner  # noqa: E402
+import sandbox  # noqa: E402
+
+
+def sandbox_on():
+    return sandbox.is_on({})
 
 NODE = shutil.which("node")
 PYTHON3 = shutil.which("python3")
@@ -93,7 +98,7 @@ class Outcomes(RunnerCase):
         self.assertEqual(result["junit"]["tests"], 1)
         self.assertEqual(result["confirm"]["output"], "1")
         self.assertEqual(result["commit"], self.commit)
-        self.assertIn("Not sandboxed", result["labels"])
+        self.assertIn("Sandboxed (macOS)" if sandbox_on() else "Not sandboxed", result["labels"])
         self.assertIn("Same user", result["labels"])
         self.assert_nothing_left(result)
 

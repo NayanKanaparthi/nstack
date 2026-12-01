@@ -706,7 +706,7 @@ const GOAL_PARTS = [
   '1 of 6 not checked for real, by your choice: No test account for payments yet.',
   '1 of 6 not checked yet.',
   '1 of 6 still needs a security review: a pass does not cover that.',
-  'Not sandboxed: the checks ran on this computer, as your own user.',
+  "Sandboxed (macOS): the checks ran on this computer inside Factory's sandbox, as your own user.",
 ];
 
 async function openGoals(browser, home, options) {
@@ -730,6 +730,10 @@ async function goalCases(browser, home) {
     equal(await state.page.locator('[data-fx=proof-headline]').innerText(), '2 of 6 goals passed their checks.');
     equal(await state.page.locator('[data-fx=proof-part]').allInnerTexts(), GOAL_PARTS);
     equal(await state.page.locator('[data-fx=proof-part][data-kind=not_checked] [data-fx=owner-words]').getAttribute('data-exempt-kind'), 'owner-reason');
+    // sandboxed runs: the sandbox line reads as a plain fact, not in the warning colour of "Couldn't tell"
+    const sandboxColour = await state.page.locator('[data-fx=proof-part][data-kind=sandbox]').evaluate((n) => getComputedStyle(n).color);
+    const tellColour = await state.page.locator('[data-fx=proof-part][data-kind=couldnt_tell]').evaluate((n) => getComputedStyle(n).color);
+    check(sandboxColour !== tellColour, `the sandboxed line is shown as a warning: ${sandboxColour}`);
     const order = await state.page.evaluate(() => ['calm', 'sentence', 'proof-summary', 'views'].map((name) =>
       document.querySelector(`[data-fx="${name}"]`).getBoundingClientRect().top));
     check(order[0] < order[1] && order[1] < order[2] && order[2] < order[3], `summary is not near the top: ${order}`);
@@ -782,8 +786,8 @@ async function goalCases(browser, home) {
     // Each badge says in one line what stands behind it, on hover and on keyboard focus.
     const state = await openGoals(browser, home, {path: '/?build=toy/pg-goals&view=goals'});
     const card = state.page.locator('[data-fx=goal][data-goal="G1.2"]');
-    equal(await card.locator('[data-fx=badge] .fx2-badge-l').allInnerTexts(), ['Used the real service', 'Not sandboxed', 'Same user']);
-    equal(await state.page.locator('[data-fx=goal][data-goal="G1.1"] [data-fx=badge] .fx2-badge-l').allInnerTexts(), ["Caught Factory's code changes", 'Not sandboxed', 'Same user']);
+    equal(await card.locator('[data-fx=badge] .fx2-badge-l').allInnerTexts(), ['Used the real service', 'Sandboxed (macOS)']);
+    equal(await state.page.locator('[data-fx=goal][data-goal="G1.1"] [data-fx=badge] .fx2-badge-l').allInnerTexts(), ["Caught Factory's code changes", 'Sandboxed (macOS)']);
     equal(await state.page.locator('[data-fx=goal][data-goal="G2.2"] [data-fx=badge] .fx2-badge-l').allInnerTexts(), ['Needs review: security']);
     const real = card.locator('[data-badge=real_service]');
     const tip = real.locator('[data-fx=badge-tip]');
@@ -793,10 +797,10 @@ async function goalCases(browser, home) {
     equal(await tip.innerText(), 'A real call to the service was recorded, and a wrong reply from it made the check fail.');
     equal(await real.getAttribute('title'), 'Used the real service: A real call to the service was recorded, and a wrong reply from it made the check fail.');
     await state.page.mouse.move(5, 5);
-    const sandbox = card.locator('[data-badge=not_sandboxed]');
+    const sandbox = card.locator('[data-badge=sandboxed]');
     await sandbox.focus();
     check(await sandbox.locator('[data-fx=badge-tip]').isVisible(), 'tip not shown on focus');
-    equal(await sandbox.locator('[data-fx=badge-tip]').innerText(), 'The checks ran on this computer, not sealed off from it, so code made to fool them still could.');
+    equal(await sandbox.locator('[data-fx=badge-tip]').innerText(), "The checks ran inside Factory's macOS sandbox. They could not read the build folder, key files or your private folders, could write only in their own copy, and could reach only this computer and the hosts you approved. They still ran as your own user.");
     // the tip is drawn on top of the card next to it, not under it
     const onTop = await sandbox.locator('[data-fx=badge-tip]').evaluate((node) => {
       const box = node.getBoundingClientRect();
@@ -880,9 +884,9 @@ async function goalCases(browser, home) {
     await state.page.getByText('What do these words mean?', {exact: true}).click();
     equal(await state.page.locator('[data-fx=legend-group]').allTextContents(), ['Words in the build list', 'Words about goals']);
     const titles = await state.page.locator('[data-fx=legend-title]').allInnerTexts();
-    equal(titles.length, 16 + 19);
+    equal(titles.length, 16 + 20);
     for (const word of ['Its check passed', 'Failed', "Couldn't tell", 'Not checked for real', 'Not checked yet', 'Used the real service',
-      "Caught Factory's code changes", 'Not sandboxed', 'Same user', 'Needs review', 'Normal run', 'Break by Factory', 'Thrown out',
+      "Caught Factory's code changes", 'Sandboxed (macOS)', 'Not sandboxed', 'Same user', 'Needs review', 'Normal run', 'Break by Factory', 'Thrown out',
       'Wrong reply', 'Service down', 'Control run', 'Evidence', 'Contract', 'Goal']) check(titles.includes(word), `${word} missing from the word guide`);
     await state.page.locator('[data-fx=legend-group]').nth(1).evaluate((node) => node.scrollIntoView({block: 'start'}));
     await state.page.screenshot({path: shot('T-DB-95-word-guide-goals.png')});

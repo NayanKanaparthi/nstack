@@ -208,6 +208,8 @@ button{background:#1b2029;color:var(--tx);border:1px solid var(--line);border-ra
 .fx2-proof-l li.fx2-pp-couldnttell,.fx2-proof-l li.fx2-pp-sandbox{color:var(--fx2-orange)}
 .fx2-proof-l li.fx2-pp-couldnttell:before,.fx2-proof-l li.fx2-pp-sandbox:before{background:var(--fx2-orange)}
 .fx2-proof-l li.fx2-pp-review:before{background:#bf5af2}
+.fx2-proof-l li.fx2-pp-sandbox.fx2-pp-boxed{color:var(--fx2-l2)}
+.fx2-proof-l li.fx2-pp-sandbox.fx2-pp-boxed:before{background:var(--fx2-green)}
 .fx2-owner{color:var(--fx2-l1);font-style:italic}
 .fx2-proof-b{margin-top:12px;display:inline-block}
 .fx2-views{display:inline-flex;gap:4px;padding:4px;border-radius:999px;background:rgba(255,255,255,.08);margin:0 4px 18px}

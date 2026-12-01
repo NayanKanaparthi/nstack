@@ -48,6 +48,7 @@ class E4RetryCase(unittest.TestCase):
             "project": "toy", "id": "retry", "title": "E4 retry", "repo": str(self.repo),
         })
         (self.build / "trace.jsonl").write_text("")
+        v3_support.let_stand_ins_write(self.state, self.tmp)
 
     def tearDown(self):
         self.temporary.cleanup()

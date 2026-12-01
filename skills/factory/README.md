@@ -48,7 +48,7 @@ How Factory keeps the checks honest:
 
 ## What a pass means, and what it does not
 
-Each goal ends with one of four results: **Its check passed**, **Failed**, **Couldn't tell** (a service was down or a time limit ran out; it counts as neither), or **Not checked for real** (you chose this, with a reason; it is never counted as passed). Badges say what stands behind a pass: **Used the real service**, **Caught Factory's code changes**, **Not sandboxed**, **Same user**, and **Needs review** when a person or a security, accessibility or speed review still has to look.
+Each goal ends with one of four results: **Its check passed**, **Failed**, **Couldn't tell** (a service was down or a time limit ran out; it counts as neither), or **Not checked for real** (you chose this, with a reason; it is never counted as passed). Badges say what stands behind a pass: **Used the real service**, **Caught Factory's code changes**, **Sandboxed (macOS)** (or **Not sandboxed** and **Same user** when the sandbox was off), and **Needs review** when a person or a security, accessibility or speed review still has to look.
 
 A pass means: Factory itself, not an agent, ran the locked check named in the contract you approved, on a fresh copy of the work at the commit it records (its install, build and setup steps may add only files git does not track), and the check reported the expected results in every run. Factory does not judge the contract's words (what it says must and must not be seen, and how it is judged); the check does. The board shows the pass only while that contract is still the one in the plan and the one you approved. The dashboard shows each run in plain words with the files Factory saved from it.
 
@@ -57,11 +57,36 @@ A pass does not mean:
 - **That the goal holds in every case.** A few runs on one computer show what they show. Cases the contract leaves out are not covered.
 - **That the contract's words were checked.** Factory does not read the contract's expect and judge text. A check that reports a pass without really looking, for example one that compares the code's text, can still earn a pass.
 - **That the contract asks for the right thing.** A contract that asks for the wrong thing passes the wrong thing. That is why you approve every contract before building starts.
-- **That the code is safe.** The runs are not sandboxed and run as your own user. Code made to notice Factory and behave well only under test could still fool it, and could reach your files.
+- **That the code is safe.** The runs are sandboxed on macOS (see "The sandbox" below), but they still run as your own user and can read your files that are not on the private list. Code made to notice Factory and behave well only under test could still fool it.
 - **That a real service was used**, unless the goal has the badge Used the real service. Even then, a request id shows a call happened, not that every part of the reply was used.
 - **That a person looked at it.** Goals that need a person, or a security, accessibility or speed review, say so and keep that label after a pass.
 
-An outside red team reviewed this design and gave the exact honest label for a pass: "Factory-observed contract pass; real call recorded; mutation-sensitive; not isolated." On the dashboard that reads: Its check passed, Used the real service, Caught Factory's code changes, Not sandboxed. Factory never shows the word "proven" for a goal, and every build ends with one honest line, for example: "2 of 6 goals passed their checks. 1 of 6 couldn't tell: the model service was down. 1 of 6 not checked for real, by your choice: no test account for payments. Not sandboxed: the checks ran on this computer, as your own user." 
+An outside red team reviewed this design and gave the exact honest label for a pass: "Factory-observed contract pass; real call recorded; mutation-sensitive; not isolated." On the dashboard that reads: Its check passed, Used the real service, Caught Factory's code changes, Sandboxed (macOS). Factory never shows the word "proven" for a goal, and every build ends with one honest line, for example: "2 of 6 goals passed their checks. 1 of 6 couldn't tell: the model service was down. 1 of 6 not checked for real, by your choice: no test account for payments. Sandboxed (macOS): the checks ran on this computer inside Factory's sandbox, as your own user."
+
+## The sandbox (macOS)
+
+On macOS, Factory starts every agent (test writer, builder, checker, reviewers, researcher, summaries) and every project command (installs, builds, piece checks, fast tests, contract runs, setup, start, ready and confirm commands) inside Apple's built-in sandbox, `sandbox-exec`, the same mechanism Claude Code's and Codex's own sandboxes use on macOS. Each command gets rules written for it alone, and everything it starts keeps them.
+
+What it blocks:
+
+- Agents and project commands cannot read or change the Factory home: the build folders, the record and its key, the seals, the outbox and your machine settings. [enforced by code]
+- Agents and project commands cannot read the gateway's key files or your private folders (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.claude`, `~/.codex`, your keychains, browser profiles and the rest of the `sandbox.private` list). [enforced by code]
+- An agent's own program may read only the files it needs to sign in, and never write the files that hold its settings or standing instructions. [enforced by code]
+- Agents and project commands can write only in the folder they work in (a piece's own copy, or the folder a contract run made) and their own temporary folders. [enforced by code]
+- Project commands cannot reach the internet: only this computer, never Factory's own ports, and the hosts you approve, over https through Factory's proxy. [enforced by code]
+- Nothing inside the sandbox can stop or signal Factory or your other programs. [enforced by code]
+- So an agent cannot read the record key, add a sealed line to the record, approve a contract with `factory contracts approve`, or edit a message in the outbox, and a project check cannot read the build folder or the gateway's key. [enforced by code]
+
+What it does not block:
+
+- Agents keep their network, so an agent can still send the code it was given to its model provider.
+- Agents and project commands still run as your own user and can read your other files that are not on the private list.
+- Any program you run can read the environment of your other programs, so a key you export in your shell is not hidden; give the gateway its key in a key file.
+- A codex agent can read and replace codex's own sign-in file (`~/.codex/auth.json`), and a claude agent can ask your keychain for items; macOS asks you first for any item that is not claude's own.
+- Release steps, eval measures and `factory run --kind command` run outside the sandbox: you start those.
+- Apple marks `sandbox-exec` as deprecated, though Claude Code and Codex use it on macOS today.
+
+When the sandbox is on and cannot be used (`sandbox-exec` is missing, or a rule set does not apply), Factory refuses to run the agent or the command and says why, with no quiet fallback. [enforced by code] Only your machine settings file can turn it off, and only with a reason; the board then says Not sandboxed. [enforced by code] On Linux the equivalent is bubblewrap, which is not built yet, so there the board says Not sandboxed.
 
 ## How you use it
 
@@ -95,7 +120,7 @@ Good to know:
 
 - Factory saves approved work to your current git branch as commits named like "factory: <piece> approved". A release step never runs without your yes on the exact work. [enforced by code] Nothing is pushed before then. [on trust]
 - It adds a settings file (`factory.json`) and your plan files to the project. Keep them or commit them; they hold no secrets.
-- Your builds, the record and the dashboard stay on your computer, and the dashboard is shown only to you. What leaves it: the prompts your AI tools send to their own companies; whatever your project's own commands send, because project commands (builds, installs, checks and tests) can reach the internet unless Factory's sandbox is on; and, when research is used, the question you approved in the plan and the goal's approved claim, which go to the researcher's model company and the web services it searches.
+- Your builds, the record and the dashboard stay on your computer, and the dashboard is shown only to you. What leaves it: the prompts your AI tools send to their own companies; when research is used, the question you approved in the plan and the goal's approved claim, which go to the researcher's model company and the web services it searches; and whatever your project's own commands (builds, installs, checks and tests) send, because they can reach the internet when Factory's sandbox is off. With the sandbox on, they reach only this computer and the hosts you approve, over https through Factory's proxy.
 
 ## Words you will see
 
@@ -108,8 +133,8 @@ Good to know:
 | Its check passed | Factory ran the goal's locked check itself and it reported the expected results in every run. Factory does not judge the contract's words; the check does. Not a promise about cases the check leaves out. |
 | Couldn't tell | Factory could not reach a verdict, for example because a service was down. Counts as neither a pass nor a fail. |
 | Not checked for real | You chose not to check a goal for real yet, with a reason. Never counted as passed. |
-| Badges | Used the real service, Caught Factory's code changes, Not sandboxed, Same user, Needs review. Each says in one line what stands behind a pass; the dashboard shows that line when you point at it. |
-| Evidence | The files Factory saved from each run: what the check printed, the test report and a sealed list of everything recorded. The board shows a file only while it matches that sealed list. An agent running as your own user could still reach the key that seals it. |
+| Badges | Used the real service, Caught Factory's code changes, Sandboxed (macOS), Not sandboxed, Same user, Needs review. Each says in one line what stands behind a pass; the dashboard shows that line when you point at it. |
+| Evidence | The files Factory saved from each run: what the check printed, the test report and a sealed list of everything recorded. The board shows a file only while it matches that sealed list. With the sandbox on, agents cannot reach the key that seals it; with it off, an agent running as your own user could. |
 | Piece | One part of the work, small enough for one builder. Pieces that do not depend on each other run side by side. |
 | Try | One go at a piece: build, run the tests, review. A failed try goes back with the reasons. |
 | Test writer | The AI that writes the tests first. It comes from a different company than the builder. [enforced by code] |
@@ -133,8 +158,8 @@ Good to know:
 | Independent work runs side by side | Faster builds without overloading your machine or your accounts | Factory reads the plan, starts every piece that is ready, and never runs more than three helpers at once. Each piece works in its own copy of the project. |
 | Your main project is never broken by a piece | What you have keeps working | Approved work is first combined in a trial copy and the full test suite runs there. Only if it passes does the work join your project. |
 | The right model for each job | Quality where it counts, low cost where it does not | Each role picks the most capable model that answers. The test writer and outside reviewers always come from a different company than the builder. Free or data-keeping models run text only, on tools whose text-only mode is verified. Misspelled or missing settings are refused, never guessed. [enforced by code] |
-| Every goal's result shows what stands behind it | You can see what was checked for real and what was not, without reading code | The dashboard, `factory status` and `factory finish` read only sealed record lines. A badge shows only when the recorded runs back it, a pass shows only while the contract and your approval are the ones it was checked against, saved files are shown only while their fingerprint is unchanged, and every summary says the runs were not sandboxed. |
-| A record you can trust | You can audit what really happened, not what an agent says happened | Every step is recorded: which model really ran, what was checked, who decided what. Each line carries a fingerprint of the line before it, like links in a chain. If anyone edits or slips in a line later, the check names the exact spot where the chain breaks. |
+| Every goal's result shows what stands behind it | You can see what was checked for real and what was not, without reading code | The dashboard, `factory status` and `factory finish` read only sealed record lines. A badge shows only when the recorded runs back it, a pass shows only while the contract and your approval are the ones it was checked against, saved files are shown only while their fingerprint is unchanged, and every summary says whether the runs were sandboxed. |
+| A record you can trust | You can audit what really happened, not what an agent says happened | Every step is recorded: which model really ran, what was checked, who decided what. Each line carries a fingerprint of the line before it, like links in a chain. If anyone edits or slips in a line later, the check names the exact spot where the chain breaks. The count of lines and the last fingerprint are also kept outside the build folder, so lines removed from the end are found too. |
 | Releases wait for your yes on the exact work | Nothing ships that you did not approve, or that was not tested | A release step refuses unless the tests passed on that exact work and your yes was for that exact work. [enforced by code] |
 | Plan versus reality | You see if anything was skipped or added | One report lists what the plan expected but never happened, what happened without being planned, and every departure from the rules. |
 | Popups only when you must decide | You stay focused | Notifications are only used to ask for a decision. |
@@ -193,7 +218,8 @@ Factory needs Python 3.9 or newer and Git, plus at least one AI command line too
 
 ## Planned, and open for contributions
 
-- **A sandboxed command guard.** Agents run commands; a guard should stop risky ones (searching your whole disk, stopping other programs, opening windows, deleting outside the project). Reading the command text is not enough, so the plan is a sandbox.
+- **The sandbox on Linux.** macOS has it now (see "The sandbox"); on Linux the equivalent is bubblewrap, not built yet.
+- **A tighter agent sandbox.** Today an agent may read your files outside the private list and keeps its network; a next step is reading only the project and reaching only its model provider.
 - **Progress notices sent by Factory itself**, by email or chat, each time a piece finishes.
 - **A loop view on the dashboard**: every try of every piece, which pass tests passed or failed, and what was sent back.
 - **The guard joined into the engine**, so every helper Factory starts runs inside it.

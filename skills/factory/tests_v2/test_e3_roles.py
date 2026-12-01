@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from tests_v2 import v3_support  # noqa: E402
 
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -56,6 +57,7 @@ class RolesCase(unittest.TestCase):
         (self.build / "trace.jsonl").write_text("")
         self.config = self.base_config()
         self.write_config()
+        v3_support.let_stand_ins_write(self.state, self.tmp)
 
     def tearDown(self):
         self._temporary.cleanup()

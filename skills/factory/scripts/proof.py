@@ -56,6 +56,7 @@ BADGE_SERVICE = "Used the real service"
 BADGE_BREAKS = "Caught Factory's code changes"
 # Records written before this name say "Tests catch breaks"; the board still reads that old name.
 BADGE_SANDBOX = "Not sandboxed"
+BADGE_SANDBOXED = "Sandboxed (macOS)"
 RESULT_KIND = "goal_result"
 RUN_KIND = "contract_run"
 GATEWAY_DIR = "gateway"
@@ -789,9 +790,13 @@ class _Gate(object):
                 badges.append(BADGE_BREAKS)
             if services and self._used_service(services, normal, faults):
                 badges.append(BADGE_SERVICE)
-        badges.append(BADGE_SANDBOX)
+        # Sandboxed (macOS) replaces Not sandboxed and Same user when the runs were sandboxed (sandbox.py)
+        boxed = BADGE_SANDBOXED in labels
+        badges.append(BADGE_SANDBOXED if boxed else BADGE_SANDBOX)
         for label in labels:
-            if label != BADGE_SANDBOX and label not in badges:
+            if label in (BADGE_SANDBOX, BADGE_SANDBOXED) or (boxed and label == "Same user"):
+                continue
+            if label not in badges:
                 badges.append(label)
         if contract.get("kind_of_review"):
             badges.append("Needs review: %s" % contract["kind_of_review"])
@@ -878,7 +883,8 @@ class _Gate(object):
                 why = ("the owner's limit on real calls was reached" if self.stop
                        else state.get("problem") or "no commit could be made")
                 item = {"goal": goal, "result": "couldnt_tell", "label": RESULT_PLAIN["couldnt_tell"],
-                        "badges": [BADGE_SANDBOX], "counts": {}, "survivors": [], "faults": [],
+                        "badges": [BADGE_SANDBOXED if _sandbox_on(self.settings) else BADGE_SANDBOX],
+                        "counts": {}, "survivors": [], "faults": [],
                         "reasons": ["%s: not run, because %s." % (goal, why)],
                         "reason_plain": ("Your limit on real calls to the outside service was reached." if self.stop
                                          else "Factory could not take the piece's files to run the check."),
@@ -957,6 +963,11 @@ def break_words(mutant):
     if mutant.get("line"):
         where += " line %s" % mutant["line"]
     return "%s (%s)" % (where, OPERATOR_PLAIN.get(mutant.get("operator"), "a small change"))
+
+
+def _sandbox_on(settings):
+    import sandbox
+    return sandbox.is_on(settings)
 
 
 def checker_summary(gate):
@@ -1136,7 +1147,11 @@ def goal_board(build_dir, repo=None):
                                                        " (%s)" % "; ".join(reasons) if reasons else ""))
         if tally["not_run"]:
             bits.append("%d not run yet" % tally["not_run"])
-        line = ". ".join(bits) + ". Local runs on this computer, not sandboxed."
+        boxed = [r for r in rows if r["result"] in RESULTS and r["result"] != "not_checked"]
+        if boxed and all(BADGE_SANDBOXED in r["badges"] for r in boxed):
+            line = ". ".join(bits) + ". Local runs on this computer, inside Factory's macOS sandbox."
+        else:
+            line = ". ".join(bits) + ". Local runs on this computer, not sandboxed."
     summary = dict(tally, total=total, line=line)
     return {"goals": rows, "summary": summary}
 

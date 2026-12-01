@@ -1072,6 +1072,114 @@
       "claims": [
         "For a Python check, `factory contracts check` warns when a locked check file imports a project module that is outside the locked files and is not the code under test."
       ]
+    },
+    {
+      "id": "sandbox-macos",
+      "status": "enforced",
+      "text": "On macOS every agent and every project command runs inside Apple's sandbox-exec with rules Factory writes for it: no reading or writing of the Factory home, build folders, gateway key files or private folders (an agent's program may read only what it needs to sign in), writing only in its own copy and temporary folders, no signals outside the sandbox, and for project commands no network beyond this computer and approved hosts.",
+      "tests": [
+        "test_a_builder_cannot_read_the_record_key",
+        "test_a_builder_cannot_append_a_sealed_approval",
+        "test_a_builder_cannot_run_factory_contracts_approve",
+        "test_a_builder_cannot_edit_the_outbox",
+        "test_a_builder_cannot_read_ssh_or_the_machine_settings",
+        "test_a_builder_cannot_signal_factory_or_other_programs",
+        "test_a_builder_writes_only_its_copy_and_its_temporary_folder",
+        "test_a_program_gets_only_the_paths_it_needs_and_never_its_settings",
+        "test_a_check_cannot_reach_the_internet",
+        "test_a_check_cannot_read_the_build_folder",
+        "test_a_check_cannot_read_the_gateway_key_file",
+        "test_a_check_writes_only_its_own_run_folder",
+        "test_a_check_cannot_read_private_folders",
+        "test_only_approved_hosts_are_reached_through_factorys_proxy",
+        "test_a_real_contract_run_passes_inside_the_sandbox",
+        "test_d_an_honest_strong_check_passes_with_both_badges_and_merges"
+      ],
+      "claims": [
+        "Agents and project commands cannot read or change the Factory home: the build folders, the record and its key, the seals, the outbox and your machine settings.",
+        "Agents and project commands cannot read the gateway's key files or your private folders (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.claude`, `~/.codex`, your keychains, browser profiles and the rest of the `sandbox.private` list).",
+        "An agent's own program may read only the files it needs to sign in, and never write the files that hold its settings or standing instructions.",
+        "Agents and project commands can write only in the folder they work in (a piece's own copy, or the folder a contract run made) and their own temporary folders.",
+        "Project commands cannot reach the internet: only this computer, never Factory's own ports, and the hosts you approve, over https through Factory's proxy.",
+        "Nothing inside the sandbox can stop or signal Factory or your other programs.",
+        "So an agent cannot read the record key, add a sealed line to the record, approve a contract with `factory contracts approve`, or edit a message in the outbox, and a project check cannot read the build folder or the gateway's key.",
+        "Agents cannot read or change the Factory home or the build folder, so never ask an agent to run `factory` commands; you run them.",
+        "With the sandbox on (the default on macOS), every agent and project command runs inside it and cannot read or write the Factory home, so it cannot reach the record key, the record, the outbox or `factory contracts approve`.",
+        "On macOS every agent run (`factory run`, the driver's builders, test writers and checkers, reviewers, the researcher, summaries) and every project command (installs, builds, piece checks, `factory step tests.*`, the fast tests, and every command of a contract run: install, build, setup, start, ready, check and confirm) starts inside `/usr/bin/sandbox-exec` with rules Factory writes for that one command (`scripts/sandbox.py`).",
+        "Project commands: no reading or writing of the Factory home, the build folder, the gateway's key files or the private folders; writing only in the run's own folder (its copy, HOME, TMPDIR, data and results); outbound network only to this computer, never ports 4242 and 7878, plus the approved hosts over https through Factory's proxy (`HTTPS_PROXY`); no signals to programs outside the sandbox.",
+        "Agents: the same denials, except the exact files their own program needs to sign in; writing only in the folder they work in and their own temporary folder; network open except ports 4242 and 7878; no signals outside."
+      ]
+    },
+    {
+      "id": "sandbox-no-quiet-fallback",
+      "status": "enforced",
+      "text": "When the sandbox is on and cannot be used, Factory refuses to run the agent or command and says why; only the owner's machine settings can turn it off, with a reason, and the board then says Not sandboxed.",
+      "tests": [
+        "test_a_missing_sandbox_exec_stops_every_command_and_says_so",
+        "test_a_profile_that_does_not_apply_stops_the_command",
+        "test_factory_run_refuses_an_agent_when_the_sandbox_cannot_be_used",
+        "test_only_the_owners_machine_settings_turn_it_off_and_only_with_a_reason",
+        "test_on_by_default_on_macos_and_off_with_bubblewrap_named_on_linux"
+      ],
+      "claims": [
+        "When the sandbox is on and cannot be used (`sandbox-exec` is missing, or a rule set does not apply), Factory refuses to run the agent or the command and says why, with no quiet fallback.",
+        "Only your machine settings file can turn it off, and only with a reason; the board then says Not sandboxed.",
+        "Settings, in your machine settings file `<Factory home>/config.json` only; the same key in a project's `factory.json` is ignored with a warning, so a file an agent could change never loosens the sandbox",
+        "When the sandbox is on and cannot be used (`sandbox-exec` is missing, or a rule set does not apply), Factory refuses: a contract run is \"Couldn't tell\" with the reason and runs no command, an agent launch fails with exit 126, and a piece check, install or fast test run is refused, each with one plain sentence."
+      ]
+    },
+    {
+      "id": "gateway-key-on-stdin",
+      "status": "enforced",
+      "text": "The gateway gets its keys on its standard input from Factory, never in its environment.",
+      "tests": [
+        "test_a_check_cannot_find_the_key_in_the_gateways_environment",
+        "test_the_gateway_starts_with_only_what_it_needs"
+      ],
+      "claims": [
+        "Factory reads the key and hands it to the gateway on its standard input, so the key is never in the gateway's environment."
+      ]
+    },
+    {
+      "id": "outbox-show-message",
+      "status": "enforced",
+      "text": "factory report --show-message prints an outbox message only while the record is whole and the file's fingerprint matches its sealed owner_message line.",
+      "tests": [
+        "test_the_message_factory_wrote_is_shown",
+        "test_a_changed_message_is_refused_right_before_use",
+        "test_a_message_with_no_sealed_line_is_refused"
+      ],
+      "claims": [
+        "Read each one right before sending with `factory report --show-message <file>`: it prints the message only when its fingerprint is still the one on its sealed record line, and refuses a message changed after Factory wrote it.",
+        "It prints the message only when every line of the record is sealed, the chain and its anchor are whole, and the file's fingerprint is the one on its sealed `owner_message` line; a message changed after Factory wrote it, or one no sealed line names, is refused and nothing is printed."
+      ]
+    },
+    {
+      "id": "record-anchor",
+      "status": "enforced",
+      "text": "After every append the count of sealed lines and the last seal are kept outside the build folder, and reading the record checks them, so lines removed from its end are found.",
+      "tests": [
+        "test_the_anchor_lives_outside_the_build_folder_and_follows_every_append",
+        "test_removing_the_last_lines_of_the_record_is_found",
+        "test_a_missing_anchor_is_found"
+      ],
+      "claims": [
+        "Reading the record checks it, so lines removed from the end of the record are found, and the owner report refuses such a record."
+      ]
+    },
+    {
+      "id": "copies-outside-build",
+      "status": "enforced",
+      "text": "Piece copies and contract run copies live outside the build folder and the Factory home; a copy inside the build folder is refused.",
+      "tests": [
+        "test_a_piece_copy_lives_outside_the_build_folder_and_the_factory_home",
+        "test_factory_refuses_a_piece_copy_inside_the_build_folder",
+        "test_the_driver_puts_each_piece_copy_outside_the_build_folder",
+        "test_piece_checks_installs_and_fast_tests_never_get_the_owners_environment"
+      ],
+      "claims": [
+        "Each piece's copy lives outside the build folder and outside the Factory home, in `<Factory home>-copies/<project>/<build>/<piece>`, and contract runs use a fresh folder in the system's temporary folder."
+      ]
     }
   ]
 }

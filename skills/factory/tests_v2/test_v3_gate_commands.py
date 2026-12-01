@@ -11,6 +11,7 @@ import sys
 import unittest
 
 from tests_v2 import v3b_support as sup
+from tests_v2 import v3_support as v3
 
 REVIEWER = sup.TESTS_DIR / "fakes" / "v3b_reviewer.py"
 
@@ -85,6 +86,7 @@ class Commands(unittest.TestCase):
         cfg["runners"]["fixreview"] = {"cmd": cmd, "text_only_cmd": cmd, "text_only_verified": True,
                                        "retains_data": False}
         (project.repo / "factory.json").write_text(json.dumps(cfg, indent=2))
+        v3.let_stand_ins_write(project.state, project.tmp)  # the stand-in reviewer keeps its notes there
         project.new_build()
         return project, record
 

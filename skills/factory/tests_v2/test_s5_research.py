@@ -37,6 +37,7 @@ if str(SCRIPTS) not in sys.path:
 
 import contracts as contracts_mod  # noqa: E402
 import factorylib as lib  # noqa: E402
+from tests_v2 import v3_support  # noqa: E402
 
 FAKE_KEY = "sk-" + "Zq9" * 9
 PLAIN_QUESTION = "How do small command line tools keep a count of saved items without a database?"
@@ -86,6 +87,7 @@ class ResearchCase(unittest.TestCase):
         self.write_config()
         self.write_contracts()
         self.approve(("G1.1",))
+        v3_support.let_stand_ins_write(self.state, self.tmp)
 
     def contract(self, goal, claim, research):
         return {"goal": goal, "version": 1, "claim": claim, "not_claimed": "Lists that are very large.",
@@ -314,7 +316,8 @@ class OwnerApproved(ResearchCase):
 
     def test_S5_14_an_unreadable_private_patterns_file_stops_research(self):
         """A private patterns file named in the settings that cannot be read fails closed: nothing is sent."""
-        self.write_json(self.state / "config.json", {"private_patterns_file": str(self.tmp / "missing-patterns.txt")})
+        self.write_json(self.state / "config.json", {"private_patterns_file": str(self.tmp / "missing-patterns.txt"),
+                                                     "sandbox": {"mode": "on", "write": [str(self.tmp)]}})
         result = self.factory("research", PLAIN_QUESTION)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("the private patterns file set in the settings cannot be read, so nothing was sent",

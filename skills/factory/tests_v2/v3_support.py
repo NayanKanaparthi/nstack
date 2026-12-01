@@ -205,3 +205,17 @@ def waive_plan_goals(repo, env, reason=ENGINE_WAIVER, plan="GRAPH.yaml"):
     if done.returncode != 0:
         raise AssertionError("the owner's waiver failed: %s" % (done.stderr or done.stdout))
     return goals
+
+
+def let_stand_ins_write(state, folder):
+    """Factory's sandbox stays on (sandbox.py). The stand-in programs a test runs keep their notes in the test's
+    own folder, so the owner's machine settings (<state>/config.json) let sandboxed commands write there too.
+    The Factory home and its build folders stay closed to them: tests_v2/test_v3_sandbox.py checks that."""
+    path = Path(state) / "config.json"
+    Path(state).mkdir(parents=True, exist_ok=True)
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        value = {}
+    value["sandbox"] = {"mode": "on", "write": [str(folder)]}
+    path.write_text(json.dumps(value, indent=2) + "\n")

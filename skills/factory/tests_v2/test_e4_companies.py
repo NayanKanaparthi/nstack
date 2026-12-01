@@ -53,6 +53,7 @@ class E4CompanyCase(unittest.TestCase):
         })
         (self.build / "trace.jsonl").write_text("")
         self._write_plan()
+        v3_support.let_stand_ins_write(self.state, self.tmp)
 
     def tearDown(self):
         self._temporary.cleanup()

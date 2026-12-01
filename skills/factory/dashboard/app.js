@@ -522,6 +522,8 @@
     arr(sum.parts).forEach(function (part) {
       var li = fx(h('li', 'fx2-pp-' + str(part.kind, 'x').replace(/_/g, '')), 'proof-part');
       attr(li, 'data-kind', str(part.kind, ''));
+      // with the sandbox on, the sandbox line is a plain fact, not a warning
+      if (str(part.kind, '') === 'sandbox' && str(part.text, '').indexOf('Sandboxed (macOS)') === 0) li.className += ' fx2-pp-boxed';
       li.appendChild(plain(h('span', '', str(part.text, ''))));
       if (str(part.owner_words, '')) {
         li.appendChild(document.createTextNode(' '));
@@ -579,6 +581,17 @@
     var ph = h('div', 'fx2-plan-h');
     add(ph, h('div', 'fx2-h2', 'Goals'), legendBlock());
     add(box, ph, plain(fx(h('div', 'fx2-sub', str(goals.pass_means, '')), 'pass-means')));
+    var sb = obj(goals.sandbox);
+    if (str(sb.label, '') === 'Sandboxed (macOS)') {
+      // what Factory's macOS sandbox blocks, and what it does not, in plain words (sandbox.py)
+      var sbox = fx(h('div', 'fx2-sub fx2-sandbox'), 'sandbox-note');
+      sbox.appendChild(label(h('b', '', 'Sandboxed (macOS)')));
+      sbox.appendChild(label(h('div', '', 'It blocks:')));
+      arr(sb.blocks).forEach(function (t) { sbox.appendChild(plain(fx(h('div', '', str(t, '')), 'sandbox-blocks'))); });
+      sbox.appendChild(label(h('div', '', 'It does not block:')));
+      arr(sb.does_not_block).forEach(function (t) { sbox.appendChild(plain(fx(h('div', '', str(t, '')), 'sandbox-open'))); });
+      box.appendChild(sbox);
+    }
     var list = h('div', 'fx2-glist');
     goalItems().forEach(function (g) { list.appendChild(goalCard(g)); });
     box.appendChild(list);

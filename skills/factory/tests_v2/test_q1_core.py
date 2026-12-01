@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from tests_v2 import v3_support  # noqa: E402
 
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -98,6 +99,7 @@ class Q1Case(unittest.TestCase):
             "FACTORY_OSASCRIPT_BIN": "/usr/bin/true",
             "PYTHONDONTWRITEBYTECODE": "1",
         })
+        v3_support.let_stand_ins_write(self.state, self.tmp)
 
     def tearDown(self):
         self._temporary.cleanup()

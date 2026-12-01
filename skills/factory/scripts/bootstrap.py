@@ -169,10 +169,19 @@ def _short_env(build_dir, extra=None):
     return folders, copies.project_env(folders, extra)
 
 
-def _run_shell(command, cwd, limit, build_dir=None):
-    folders, env = _short_env(build_dir)
+def _run_shell(command, cwd, limit, build_dir=None, cfg=None):
+    copies = importlib.import_module("copies")
+    folders = copies.command_folder(build_dir, prefix="factory-hand-")
+    box = None
     try:
-        process = subprocess.Popen(command, shell=True, cwd=str(cwd), stdin=subprocess.DEVNULL,
+        # inside Factory's sandbox when it is on (sandbox.py); refused in plain words when it cannot be used
+        try:
+            args, shell, env, box = copies.boxed(command, str(cwd), folders, build_dir,
+                                                 cfg if cfg is not None else lib.load_config(Path(cwd))[0],
+                                                 what="the piece's check")
+        except importlib.import_module("sandbox").SandboxError as exc:
+            return 126, "Factory refused to run the piece's check: %s\n" % exc
+        process = subprocess.Popen(args, shell=shell, cwd=str(cwd), stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    start_new_session=True, env=env)
         try:
@@ -186,7 +195,9 @@ def _run_shell(command, cwd, limit, build_dir=None):
             out, _err = process.communicate()
             return 124, out.decode("utf-8", "replace") + "\n(the check ran over %d seconds and was stopped)" % limit
     finally:
-        importlib.import_module("copies").drop_folder(folders)
+        if box is not None:
+            box.close()
+        copies.drop_folder(folders)
 
 
 def cmd_run_check(argv):
