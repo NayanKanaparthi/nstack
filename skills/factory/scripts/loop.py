@@ -21,7 +21,7 @@ the clock, stopping processes, locking tests, hashing files, asking the owner) l
                                   no agent runs; the piece waits for the owner (no stop is written)
     contract_gate(node, round, content_hash) -> proof.run_gate() result   (Factory v3) after the kit
                                   check passes and before the checker: the round is approved only when
-                                  every goal passed its contract or was waived (the real hooks always
+                                  every goal's check passed or it was waived (the real hooks always
                                   provide both; workspace.py)
 
 ``spec`` is a plain dict: node, plain_name, repo, build_dir, criteria {id: text}, max_rounds,

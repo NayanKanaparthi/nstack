@@ -44,23 +44,24 @@ How Factory keeps the checks honest:
 - A check that skips a test, runs no tests, stops with an error, or runs past its time limit is **"Couldn't tell"**, never a pass. [enforced by code]
 - **Factory changes the code on purpose** in small ways and runs the check again. A check that still passes on too many of those changes does not get the badge **Caught Factory's code changes**. [enforced by code] The badge shows the check notices changes to the code, not that it tests what the code does: a check that compares the code's text with a saved copy could earn it too.
 - **A harmless change must still pass**, so a check that fails on everything is not mistaken for a good one. [enforced by code]
-- **An install that changes the project's own files stops the piece.** [enforced by code] An install may only add files git does not track, such as installed packages, and those are never tested as the work or merged. [enforced by code]
+- **An install that changes the project's own files stops the piece.** [enforced by code] An install may only add files git does not track, such as installed packages, and those are never tested as the work or merged. [enforced by code] In each contract run, Factory takes git's state right before the install; an install, build or setup step that changes, removes or re-modes a file git tracks, or touches an owned, test, check or confirm file, stops the run, and the tested files are recorded after the last of those steps. [enforced by code]
 
 ## What a pass means, and what it does not
 
-Each goal ends with one of four results: **Passed its contract**, **Failed**, **Couldn't tell** (a service was down or a time limit ran out; it counts as neither), or **Not checked for real** (you chose this, with a reason; it is never counted as passed). Badges say what stands behind a pass: **Used the real service**, **Caught Factory's code changes**, **Not sandboxed**, **Same user**, and **Needs review** when a person or a security, accessibility or speed review still has to look.
+Each goal ends with one of four results: **Its check passed**, **Failed**, **Couldn't tell** (a service was down or a time limit ran out; it counts as neither), or **Not checked for real** (you chose this, with a reason; it is never counted as passed). Badges say what stands behind a pass: **Used the real service**, **Caught Factory's code changes**, **Not sandboxed**, **Same user**, and **Needs review** when a person or a security, accessibility or speed review still has to look.
 
-A pass means: Factory itself, not an agent, ran the check named in the contract you approved, on a fresh copy of the work at the commit it records, and every run matched the contract. The board shows the pass only while that contract is still the one in the plan and the one you approved. The dashboard shows each run in plain words with the files Factory saved from it.
+A pass means: Factory itself, not an agent, ran the locked check named in the contract you approved, on a fresh copy of the work at the commit it records (its install, build and setup steps may add only files git does not track), and the check reported the expected results in every run. Factory does not judge the contract's words (what it says must and must not be seen, and how it is judged); the check does. The board shows the pass only while that contract is still the one in the plan and the one you approved. The dashboard shows each run in plain words with the files Factory saved from it.
 
 A pass does not mean:
 
 - **That the goal holds in every case.** A few runs on one computer show what they show. Cases the contract leaves out are not covered.
+- **That the contract's words were checked.** Factory does not read the contract's expect and judge text. A check that reports a pass without really looking, for example one that compares the code's text, can still earn a pass.
 - **That the contract asks for the right thing.** A contract that asks for the wrong thing passes the wrong thing. That is why you approve every contract before building starts.
 - **That the code is safe.** The runs are not sandboxed and run as your own user. Code made to notice Factory and behave well only under test could still fool it, and could reach your files.
 - **That a real service was used**, unless the goal has the badge Used the real service. Even then, a request id shows a call happened, not that every part of the reply was used.
 - **That a person looked at it.** Goals that need a person, or a security, accessibility or speed review, say so and keep that label after a pass.
 
-An outside red team reviewed this design and gave the exact honest label for a pass: "Factory-observed contract pass; real call recorded; mutation-sensitive; not isolated." On the dashboard that reads: Passed its contract, Used the real service, Caught Factory's code changes, Not sandboxed. Factory never shows the word "proven" for a goal, and every build ends with one honest line, for example: "2 of 6 goals passed their contracts. 1 of 6 couldn't tell: the model service was down. 1 of 6 not checked for real, by your choice: no test account for payments. Not sandboxed: the checks ran on this computer, as your own user." 
+An outside red team reviewed this design and gave the exact honest label for a pass: "Factory-observed contract pass; real call recorded; mutation-sensitive; not isolated." On the dashboard that reads: Its check passed, Used the real service, Caught Factory's code changes, Not sandboxed. Factory never shows the word "proven" for a goal, and every build ends with one honest line, for example: "2 of 6 goals passed their checks. 1 of 6 couldn't tell: the model service was down. 1 of 6 not checked for real, by your choice: no test account for payments. Not sandboxed: the checks ran on this computer, as your own user." 
 
 ## How you use it
 
@@ -94,7 +95,7 @@ Good to know:
 
 - Factory saves approved work to your current git branch as commits named like "factory: <piece> approved". A release step never runs without your yes on the exact work. [enforced by code] Nothing is pushed before then. [on trust]
 - It adds a settings file (`factory.json`) and your plan files to the project. Keep them or commit them; they hold no secrets.
-- Your builds, the record and the dashboard stay on your computer, and the dashboard is shown only to you. What leaves it: the prompts your AI tools send to their own companies, and, when research is used, the question you approved in the plan and the goal's approved claim, which go to the researcher's model company and the web services it searches.
+- Your builds, the record and the dashboard stay on your computer, and the dashboard is shown only to you. What leaves it: the prompts your AI tools send to their own companies; whatever your project's own commands send, because project commands (builds, installs, checks and tests) can reach the internet unless Factory's sandbox is on; and, when research is used, the question you approved in the plan and the goal's approved claim, which go to the researcher's model company and the web services it searches.
 
 ## Words you will see
 
@@ -104,7 +105,7 @@ Good to know:
 | Goal | Something the finished work must do, written in plain words. |
 | Pass test | The check a goal's contract names, with one clear right answer. Factory runs it itself. |
 | Contract | What a goal claims and does not claim, how Factory checks it and what result must be seen. You approve it; a contract changed after your yes stops its piece until you approve it again. [enforced by code] |
-| Passed its contract | Factory ran the check itself and every run matched the contract. Not a promise about cases the contract leaves out. |
+| Its check passed | Factory ran the goal's locked check itself and it reported the expected results in every run. Factory does not judge the contract's words; the check does. Not a promise about cases the check leaves out. |
 | Couldn't tell | Factory could not reach a verdict, for example because a service was down. Counts as neither a pass nor a fail. |
 | Not checked for real | You chose not to check a goal for real yet, with a reason. Never counted as passed. |
 | Badges | Used the real service, Caught Factory's code changes, Not sandboxed, Same user, Needs review. Each says in one line what stands behind a pass; the dashboard shows that line when you point at it. |

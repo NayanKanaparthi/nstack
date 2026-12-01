@@ -727,7 +727,7 @@ async function goalCases(browser, home) {
     const state = await openGoals(browser, home);
     const panel = state.page.locator('[data-fx=proof-summary]');
     equal(await panel.count(), 1);
-    equal(await state.page.locator('[data-fx=proof-headline]').innerText(), '2 of 6 goals passed their contracts.');
+    equal(await state.page.locator('[data-fx=proof-headline]').innerText(), '2 of 6 goals passed their checks.');
     equal(await state.page.locator('[data-fx=proof-part]').allInnerTexts(), GOAL_PARTS);
     equal(await state.page.locator('[data-fx=proof-part][data-kind=not_checked] [data-fx=owner-words]').getAttribute('data-exempt-kind'), 'owner-reason');
     const order = await state.page.evaluate(() => ['calm', 'sentence', 'proof-summary', 'views'].map((name) =>
@@ -752,10 +752,14 @@ async function goalCases(browser, home) {
     equal(await state.page.locator('[data-fx=goal]').evaluateAll((nodes) => nodes.map((n) => [n.getAttribute('data-goal'), n.getAttribute('data-result')])),
       [['G1.1', 'passed'], ['G1.2', 'passed'], ['G2.1', 'couldnt_tell'], ['G2.2', 'not_checked'], ['G3.1', 'failed'], ['G3.2', 'not_yet']]);
     equal(await state.page.locator('[data-fx=goal] [data-fx=goal-result]').allInnerTexts(),
-      ['Passed its contract', 'Passed its contract', "Couldn't tell", 'Not checked for real', 'Failed', 'Not checked yet']);
+      ['Its check passed', 'Its check passed', "Couldn't tell", 'Not checked for real', 'Failed', 'Not checked yet']);
     equal(await state.page.locator('[data-fx=goal][data-goal="G1.1"] [data-fx=goal-claim]').innerText(),
       'Adding a fresh item to an empty list answers with that name and a count of one, saved.');
-    equal(await state.page.locator('[data-fx=pass-means]').innerText(), 'A pass means Factory ran the check itself, on this computer, and saw what the contract asks for. It does not cover cases the contract leaves out, and code made to fool the check could still do so.');
+    equal(await state.page.locator('[data-fx=pass-means]').innerText(), "A pass means Factory ran the goal's locked check itself, on this computer, and the check reported the expected results in every run. Factory does not judge the contract's words; the check does. It does not cover cases the check leaves out, and code made to fool the check could still do so.");
+    // red team 5, O-H1: pointing at a pass says what it means; other results carry no such tooltip
+    equal(await state.page.locator('[data-fx=goal][data-goal="G1.1"] [data-fx=goal-result]').getAttribute('title'),
+      "Its check passed: Factory ran the goal's locked check itself and it reported the expected results in every run. Factory does not judge the contract's words; the check does.");
+    equal(await state.page.locator('[data-fx=goal][data-goal="G3.1"] [data-fx=goal-result]').getAttribute('title'), null);
     equal(await state.page.locator('[data-fx=goal][data-goal="G2.1"] [data-fx=goal-why]').innerText(), 'Why: the model service was down.');
     equal(await state.page.locator('[data-fx=goal][data-goal="G2.2"] [data-fx=goal-waiver]').innerText(), 'Your reason: No test account for payments yet.');
     equal(await state.page.locator('[data-fx=goal][data-goal="G3.1"] [data-fx=goal-text]').innerText(),
@@ -768,8 +772,8 @@ async function goalCases(browser, home) {
     equal(await state.page.locator('[data-fx=view-goals]').getAttribute('aria-selected'), 'true');
     await state.page.locator('[data-fx=view-pieces]').click();
     equal(await state.page.locator('[data-fx=goals-view]').count(), 0);
-    equal(await state.page.locator('[data-piece=P1] [data-fx=piece-goals]').innerText(), 'Goals: 2 of 2 passed their contracts');
-    equal(await state.page.locator('[data-piece=P2] [data-fx=piece-goals]').innerText(), 'Goals: 0 of 2 passed their contracts');
+    equal(await state.page.locator('[data-piece=P1] [data-fx=piece-goals]').innerText(), 'Goals: 2 of 2 passed their checks');
+    equal(await state.page.locator('[data-piece=P2] [data-fx=piece-goals]').innerText(), 'Goals: 0 of 2 passed their checks');
     await finishGuards(state);
     await cleanupState(state);
   });
@@ -858,7 +862,7 @@ async function goalCases(browser, home) {
     await state.page.locator('[data-piece=P1]').click();
     const drawer = state.page.locator('[data-fx=drawer]');
     equal(await drawer.locator('[data-fx=piece-goal]').evaluateAll((nodes) => nodes.map((n) => n.getAttribute('data-goal'))), ['G1.1', 'G1.2']);
-    equal(await drawer.locator('[data-fx=piece-goal] > [data-fx=goal-result]').allInnerTexts(), ['Passed its contract', 'Passed its contract']);
+    equal(await drawer.locator('[data-fx=piece-goal] > [data-fx=goal-result]').allInnerTexts(), ['Its check passed', 'Its check passed']);
     check(await drawer.locator('[data-fx=piece-goal][data-goal="G1.2"] [data-fx=evidence-link]').count() >= 4, 'piece drawer evidence links missing');
     const wrong = drawer.locator('[data-fx=piece-goal][data-goal="G1.2"] [data-fx=goal-run][data-mode=wrong_reply]');
     equal(await wrong.locator('b').first().innerText(), 'Wrong reply');
@@ -877,7 +881,7 @@ async function goalCases(browser, home) {
     equal(await state.page.locator('[data-fx=legend-group]').allTextContents(), ['Words in the build list', 'Words about goals']);
     const titles = await state.page.locator('[data-fx=legend-title]').allInnerTexts();
     equal(titles.length, 16 + 19);
-    for (const word of ['Passed its contract', 'Failed', "Couldn't tell", 'Not checked for real', 'Not checked yet', 'Used the real service',
+    for (const word of ['Its check passed', 'Failed', "Couldn't tell", 'Not checked for real', 'Not checked yet', 'Used the real service',
       "Caught Factory's code changes", 'Not sandboxed', 'Same user', 'Needs review', 'Normal run', 'Break by Factory', 'Thrown out',
       'Wrong reply', 'Service down', 'Control run', 'Evidence', 'Contract', 'Goal']) check(titles.includes(word), `${word} missing from the word guide`);
     await state.page.locator('[data-fx=legend-group]').nth(1).evaluate((node) => node.scrollIntoView({block: 'start'}));

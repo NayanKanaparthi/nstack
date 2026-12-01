@@ -1,5 +1,5 @@
 {
-  "about": "CONTRACTS (engine format), one contract per goal id in GOALS.md, next to GOALS.md and GRAPH.yaml. Goes with GRAPH.engine.yaml and GOALS.engine.md. The planner drafts it with the plan; factory contracts check and factory contracts review run; the owner approves with factory contracts approve --by owner --note \"...\" (add --call-limit N when a contract uses an outside service). Factory runs check_cmd itself in a fresh copy and reads the JUnit XML report the check writes to $FACTORY_RESULTS. subject.files names the files that make this goal work (they must be owned by the goal's piece): Factory breaks only those on purpose for this goal, and a piece with more than one goal gets no break credit for a goal that names none. When check_cmd does not run a project file directly (python3 -m pytest, npm test, make check), action.check_files must list every project file it runs (the test files, a runner script, package.json, the Makefile), and evidence.confirm_files does the same for a confirm_cmd; factory contracts check refuses the contract otherwise. Those files are locked with the tests and no piece may own them. With fresh_input true the check must show the FACTORY_FRESH value in its output or report, or the run counts as couldn't tell. Factory does not judge expect.must, expect.must_not or judge.how itself: the locked check does. Every value below is an example for the export plan; change it for your project.",
+  "about": "CONTRACTS (engine format), one contract per goal id in GOALS.md, next to GOALS.md and GRAPH.yaml. Goes with GRAPH.engine.yaml and GOALS.engine.md. The planner drafts it with the plan; factory contracts check and factory contracts review run; the owner approves with factory contracts approve --by owner --note \"...\" (add --call-limit N when a contract uses an outside service). Factory runs check_cmd itself in a fresh copy and reads the JUnit XML report the check writes to $FACTORY_RESULTS. subject.files names the files that make this goal work (they must be owned by the goal's piece): Factory breaks only those on purpose for this goal, and a piece with more than one goal gets no break credit for a goal that names none. When check_cmd does not run a project file directly (python3 -m pytest, npm test, make check), name action.check_dir, the folder that holds the whole check (its runner, its tests and their helpers), or list every project file it runs in action.check_files; evidence.confirm_files does the same for a confirm_cmd; factory contracts check refuses the contract otherwise. check_dir is the recommended way: every file in it, and the project's dependency manifests and lockfiles, are locked with the tests, and no piece may own anything in it. Factory cannot tell whether a check_files list is complete. With fresh_input true the check must show the FACTORY_FRESH value in its output or report, or the run counts as couldn't tell. Factory does not judge expect.must, expect.must_not or judge.how itself: the locked check does. Every value below is an example for the export plan; change it for your project.",
   "version": 1,
   "contracts": [
     {
@@ -11,7 +11,7 @@
                   "files": ["src/export.py"]},
       "start_state": {"note": "A list of three items made fresh each run."},
       "action": {"check_cmd": "python3 -m pytest -q tests/test_export.py --junitxml \"$FACTORY_RESULTS\"",
-                 "check_files": ["tests/test_export.py"],
+                 "check_dir": "tests",
                  "fresh_input": true, "fresh_input_note": "The item names include FACTORY_FRESH.", "timeout_s": 120},
       "expect": {"must": ["The file has the header row and one row per item, in the same order"],
                  "must_not": ["A row for an item that is not in the list"]},
@@ -30,7 +30,7 @@
                   "files": ["src/export.py"]},
       "start_state": {"note": "An empty list."},
       "action": {"check_cmd": "python3 -m pytest -q tests/test_export.py --junitxml \"$FACTORY_RESULTS\"",
-                 "check_files": ["tests/test_export.py"],
+                 "check_dir": "tests",
                  "fresh_input": false, "fresh_input_note": "An empty list is always the same.", "timeout_s": 120},
       "expect": {"must": ["The file holds the header row and nothing after it"],
                  "must_not": ["A second row"]},
@@ -49,7 +49,7 @@
                   "files": ["src/page.py"]},
       "start_state": {"note": "A list with one fresh item."},
       "action": {"check_cmd": "python3 -m pytest -q tests/test_page.py --junitxml \"$FACTORY_RESULTS\"",
-                 "check_files": ["tests/test_page.py"],
+                 "check_dir": "tests",
                  "fresh_input": true, "fresh_input_note": "The item name includes FACTORY_FRESH.", "timeout_s": 120},
       "expect": {"must": ["The page text holds the Export button", "After the export the page says the file is ready"],
                  "must_not": ["The ready message before the export"]},

@@ -120,7 +120,11 @@ class RulesAudit(RulesCase):
         self.assertNotIn("[enforced by code]", listed.stdout)
         enforced = self.factory("rules", "list", "--status", "enforced")
         self.assertIn("locked-tests  [enforced by code]", enforced.stdout)
-        self.assertIn("Proved by: test_G1_14", enforced.stdout)
+        self.assertIn("Checked by: test_G1_14", enforced.stdout)
+        # red team 5: a named test is not a proof; people judge that by reading it
+        self.assertNotIn("Proved by", enforced.stdout)
+        help_text = self.factory("rules", "--help")
+        self.assertNotRegex(help_text.stdout, r"\bproves?\b")
         for build, when in (("one", "2026-11-20T09:00:00Z"), ("two", "2026-11-28T15:30:00Z"),
                             ("one", "2026-11-25T10:00:00Z")):
             result = self.factory(*INCIDENT, "--rule", "maker-checker-apart", "--build", "toy/" + build,

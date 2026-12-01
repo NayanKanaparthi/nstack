@@ -60,9 +60,23 @@ class GoalBoard(unittest.TestCase):
         self.assertEqual(pieces["P1"]["goals"], ["G1.1", "G1.2"])
         self.assertEqual(pieces["P3"]["goals"], ["G3.1", "G3.2"])
 
+    def test_the_pass_is_named_for_the_check_and_says_factory_does_not_judge_the_contract_words(self):
+        """Red team 5, O-H1: Factory does not read expect and judge; the locked check is the authority."""
+        tip = ("Factory ran the goal's locked check itself and it reported the expected results in every run. "
+               "Factory does not judge the contract's words; the check does.")
+        item = self.by_id["G1.1"]
+        self.assertEqual(item["result_label"], "Its check passed")
+        self.assertEqual(item["result_tip"], tip)
+        self.assertNotIn("matched the contract", item["result_text"])
+        meanings = {w["word"]: w["meaning"] for w in self.goals["words"]}
+        self.assertTrue(meanings["Its check passed"].startswith(tip), meanings.get("Its check passed"))
+        self.assertNotIn("Passed its contract", meanings)
+        self.assertIn("Factory does not judge the contract's words", self.goals["pass_means"])
+        self.assertIsNone(self.by_id["G2.1"].get("result_tip"), "only a pass has this tooltip")
+
     def test_a_passed_goal_shows_its_claim_runs_badges_and_evidence(self):
         item = self.by_id["G1.1"]
-        self.assertEqual(item["result_label"], "Passed its contract")
+        self.assertEqual(item["result_label"], "Its check passed")
         self.assertEqual(item["claim"], boards.CLAIMS["G1.1"])
         self.assertEqual(item["claim_from"], "run", "the claim is the one in the sealed run, not a file that may change")
         self.assertEqual([b["label"] for b in item["badges"]], ["Caught Factory's code changes", "Not sandboxed", "Same user"])
@@ -145,7 +159,7 @@ class GoalBoard(unittest.TestCase):
 
     def test_the_honest_summary_counts_each_result_and_says_not_sandboxed(self):
         summary = self.goals["summary"]
-        self.assertEqual(summary["headline"], "2 of 6 goals passed their contracts.")
+        self.assertEqual(summary["headline"], "2 of 6 goals passed their checks.")
         self.assertEqual([p["text"] for p in summary["parts"]], [
             "1 of 6 failed: the check did not see what the contract asks for.",
             "1 of 6 couldn't tell: the model service was down.",
@@ -156,7 +170,7 @@ class GoalBoard(unittest.TestCase):
         ])
         self.assertEqual(summary["parts"][2]["owner_words"], "No test account for payments yet.")
         self.assertEqual(summary["text"],
-                         "2 of 6 goals passed their contracts. 1 of 6 failed: the check did not see what the "
+                         "2 of 6 goals passed their checks. 1 of 6 failed: the check did not see what the "
                          "contract asks for. 1 of 6 couldn't tell: the model service was down. 1 of 6 not checked "
                          "for real, by your choice: No test account for payments yet. 1 of 6 not checked yet. "
                          "1 of 6 still needs a security review: a pass does not cover that. Not sandboxed: the "
@@ -171,7 +185,7 @@ class GoalBoard(unittest.TestCase):
             self.assertNotIn("—", text)
             self.assertNotRegex(text.lower(), r"\bproven\b|\bproves?\b|\bproof\b", text)
         words = [w["word"] for w in self.goals["words"]]
-        for needed in ("Passed its contract", "Failed", "Couldn't tell", "Not checked for real", "Used the real service",
+        for needed in ("Its check passed", "Failed", "Couldn't tell", "Not checked for real", "Used the real service",
                        "Caught Factory's code changes", "Not sandboxed", "Same user", "Needs review", "Normal run",
                        "Break by Factory", "Thrown out", "Wrong reply", "Service down", "Control run", "Evidence",
                        "Contract"):
@@ -295,8 +309,8 @@ class GoalBoard(unittest.TestCase):
         done = sup.factory(self.made["repo"], self.made["env"], "status")
         self.assertEqual(done.returncode, 0, done.stderr)
         lines = done.stdout.splitlines()
-        self.assertTrue(lines[1].startswith("GOALS  2 of 6 goals passed their contracts. 1 of 6 failed"), lines[:3])
-        self.assertIn("  G1.1  Passed its contract   Caught Factory's code changes, Not sandboxed, Same user", done.stdout)
+        self.assertTrue(lines[1].startswith("GOALS  2 of 6 goals passed their checks. 1 of 6 failed"), lines[:3])
+        self.assertIn("  G1.1  Its check passed   Caught Factory's code changes, Not sandboxed, Same user", done.stdout)
         self.assertIn("  G2.1  Couldn't tell: the model service was down", done.stdout)
         self.assertIn("  G2.2  Not checked for real: No test account for payments yet.", done.stdout)
         self.assertIn(lib.WHAT_A_PASS_MEANS, done.stdout)
@@ -333,7 +347,7 @@ def _test_top_card_names_the_unsettled_goals(self):
         """The fixture build has a failed goal, a goal Factory couldn't judge and one not checked yet. The top card
         must not say "Nothing needs you" (found on the screenshot: it did, under a failed goal)."""
         calm = (self.board.get("owner") or {}).get("calm") or {}
-        self.assertEqual(calm.get("title"), "Not every goal passed its contract")
+        self.assertEqual(calm.get("title"), "Not every goal passed its check")
         self.assertEqual(calm.get("tone"), "stalled")
         self.assertIn("1 failed", calm.get("text", ""))
         self.assertIn("could not be judged", calm.get("text", ""))

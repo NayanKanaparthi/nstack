@@ -45,7 +45,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import factorylib as lib  # noqa: E402
 
 OUTCOMES = ("pass", "fail", "couldnt_tell")
-OUTCOME_PLAIN = {"pass": "Passed its contract", "fail": "Failed", "couldnt_tell": "Couldn't tell"}
+OUTCOME_PLAIN = {"pass": "Its check passed", "fail": "Failed", "couldnt_tell": "Couldn't tell"}
 MODES = ("normal", "code_break", "wrong_reply", "unavailable", "unrelated")
 ISOLATION_NOTE = "Local run on this computer. Not sealed off against harmful code."
 JUNIT_MAX_BYTES = 10 * 1024 * 1024
@@ -471,6 +471,8 @@ class _Run(object):
         self.outcome = None
         self.reason = None
         self.background = []
+        self.protected = []
+        self.setup_refused = None
 
     # -- folders and environment -------------------------------------------
 
@@ -763,6 +765,92 @@ class _Run(object):
                         "matched": item["exit_code"] == 0 and not item["timed_out"] and output == expected}
         return self.confirm
 
+    def protected_files(self):
+        """The files no setup step may touch: the caller's (the piece's owned and test files), the goal's
+        subject.files, the files its check and confirmation run, and its whole check_dir."""
+        from contracts import contract_files
+        out = list(self.protected)
+        subject = self.contract.get("subject") or {}
+        out.extend(f for f in subject.get("files") or [] if isinstance(f, str))
+        out.extend(contract_files(self.contract, self.copy))
+        check_dir = (self.contract.get("action") or {}).get("check_dir")
+        if isinstance(check_dir, str) and check_dir.strip():
+            out.append(check_dir)  # a folder entry also covers files added inside it
+        return out
+
+    def refuse_changed_check_dir(self):
+        """Red team 5, O-H2: the check folder (action.check_dir) in the commit under test must be the project's
+        own, file for file, apart from the piece's own test files (locked when written). A file the work added
+        to it or changed in it could be imported by the check, so Factory does not run the check."""
+        from contracts import check_dir_of
+        folder = check_dir_of(self.contract)
+        if not folder:
+            return
+
+        def listing(repo, rev):
+            done = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "-z", "--full-tree", rev, "--",
+                                   folder], capture_output=True, text=True, timeout=120)
+            out = {}
+            for entry in done.stdout.split("\0"):
+                if "\t" in entry:
+                    meta, name = entry.split("\t", 1)
+                    out[name] = meta
+            return out
+
+        ours = listing(self.repo, self.commit)
+        project = listing(self.repo, "HEAD")
+        allowed = set(self.protected)
+        changed = sorted(name for name, meta in ours.items() if project.get(name) != meta and name not in allowed)
+        if changed:
+            shown = ", ".join(changed[:5]) + (" and %d more" % (len(changed) - 5) if len(changed) > 5 else "")
+            raise RunProblem("the work added or changed files in the check folder %s (%s), which holds the whole "
+                             "check and is locked; the check could run them, so Factory did not run it"
+                             % (folder, shown))
+
+    def setup_snapshot(self):
+        import copies
+        return copies.install_snapshot(self.copy, self.protected_files())
+
+    def refuse_setup_changes(self, snapshot, what):
+        """Stop the run when a setup step changed project files, by the same rule as a piece's install."""
+        import copies
+        refused, _made = copies.install_changes(self.copy, snapshot)
+        if not refused:
+            now = self.tracked_tree()
+            if now != self.tested_tree:
+                refused = [(name, "a file git tracks") for name in self.tree_changes(self.tested_tree, now)] or [
+                    ("the tracked files", "a file git tracks")]
+        if refused:
+            shown = ", ".join("%s (%s)" % (name, why) for name, why in refused[:5])
+            more = " and %d more" % (len(refused) - 5) if len(refused) > 5 else ""
+            self.setup_refused = [name for name, _why in refused]
+            raise RunProblem("the %s changed project files, not only installed packages or build output: %s%s. "
+                             "Factory would then test code that is not the recorded commit and not what merges, "
+                             "so it did not run the check" % (what, shown, more))
+
+    def tracked_tree(self):
+        """The git tree of the copy's tracked files as they are on disk now (content, mode, removals), made
+        with a separate index so the copy's own index is left alone."""
+        index = self.root / ("index-" + secrets.token_hex(6))
+        env = dict(os.environ, GIT_INDEX_FILE=str(index))
+        try:
+            for args in (("read-tree", self.tested_tree), ("add", "-u", "--", "."), ("write-tree",)):
+                done = subprocess.run(["git", "-C", str(self.copy)] + list(args), capture_output=True, text=True,
+                                      timeout=300, env=env)
+                if done.returncode != 0:
+                    raise RunProblem("Factory could not read the copy's files after setup (%s)" % (
+                        (done.stderr or "").strip()[:200]))
+            return done.stdout.strip() or None
+        finally:
+            try:
+                index.unlink()
+            except OSError:
+                pass
+
+    def tree_changes(self, old, new):
+        done = _git(self.copy, "diff-tree", "-r", "--name-only", "-z", old, new)
+        return [x for x in done.stdout.split("\0") if x]
+
     def execute(self, candidate, mutation, infra_check):
         from contracts import check_one
         problems = check_one(self.contract) if isinstance(self.contract, dict) else ["the contract is not an object"]
@@ -776,6 +864,7 @@ class _Run(object):
                 raise RunProblem(message)
         self.resolve_commit(candidate)
         self.make_copy()
+        self.refuse_changed_check_dir()
         self.tested_tree = self.tree
         if mutation is not None:
             self.apply_mutation(mutation)
@@ -785,16 +874,24 @@ class _Run(object):
         if self.run_as:
             self.open_up_for_run_as()
         subject = self.contract.get("subject") or {}
+        # red team 5, O-C1: the install, build and setup may only add untracked or ignored output. Git's
+        # state is taken right before the install; a step that changes, removes or re-modes a tracked file,
+        # or touches a protected file, stops the run, and tested_tree is measured after all of them.
+        snapshot = self.setup_snapshot()
         install, install_t = _cmd_and_timeout(self.settings.get("install_cmd"), DEFAULT_TIMEOUTS["install"])
         if install:
             self.must_pass("install", install, install_t, "install step")
+            self.refuse_setup_changes(snapshot, "install step")
         if subject.get("build_cmd"):
             self.must_pass("build", subject["build_cmd"], subject.get("build_timeout_s") or DEFAULT_TIMEOUTS["build"],
                            "build step")
+            self.refuse_setup_changes(snapshot, "build step")
         state = self.contract.get("start_state") or {}
         if state.get("setup_cmd"):
             self.must_pass("setup", state["setup_cmd"], state.get("timeout_s") or DEFAULT_TIMEOUTS["setup"],
                            "setup step")
+            self.refuse_setup_changes(snapshot, "setup step")
+        self.tested_tree = self.tracked_tree()
         if subject.get("start_cmd"):
             began = time.time()
             proc = self.launch("start", subject["start_cmd"], self.env())
@@ -905,7 +1002,8 @@ class _Run(object):
 
 
 def run_contract(contract, candidate_commit, mode, env_extra, mutation=None, *, repo, build_dir, settings=None,
-                 work_root=None, record=True, keep=False, infra_check=None, gateway_lines=None, run_id=None):
+                 work_root=None, record=True, keep=False, infra_check=None, gateway_lines=None, run_id=None,
+                 protected=None):
     """Run one goal's check for real, once, on one commit, and return the result.
 
     contract: one contract from CONTRACTS.json. candidate_commit: any name git can resolve in `repo`.
@@ -916,11 +1014,13 @@ def run_contract(contract, candidate_commit, mode, env_extra, mutation=None, *, 
     infra_check(run_id): None, or a plain reason the run could not tell (service down, rate limited).
     gateway_lines(run_id) or a list: the gateway's call lines, sealed into the manifest.
     settings: the effective factory.json (install_cmd, run_as).
+    protected: extra files no install, build or setup step may touch (the piece's owned and test files).
 
     Returns {"run_id", "goal", "mode", "outcome" (pass | fail | couldnt_tell), "reason", "exit_code",
     "timed_out", "duration_s", "junit", "confirm", "manifest" (path inside build_dir), "manifest_hmac",
     "commit", "tree", "tested_tree", "labels", "approval", "fresh", "port"}."""
     run = _Run(contract, mode, env_extra, repo, build_dir, settings, work_root, run_id)
+    run.protected = [str(x) for x in protected or [] if isinstance(x, str)]
     try:
         try:
             run.make_folders()

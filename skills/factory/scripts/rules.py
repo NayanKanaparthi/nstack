@@ -21,7 +21,7 @@ label in README, SKILL, PROCESS and REFERENCE must sit after a sentence that rul
 rule with that status, enforced rules must name tests that exist, and every on-trust rule must be
 listed under "Rules on trust" in REFERENCE.md. The doc check only finds the test names. `verify`
 also runs every named test of the enforced rules, each in its own process, and fails when one of
-them fails, errors or is skipped. Neither can tell whether a test really proves its rule: people
+them fails, errors or is skipped. Neither can tell whether a test really checks its rule: people
 judge that by reading the test.
 
 Python 3.9, standard library only. Nothing here changes a file.
@@ -420,13 +420,13 @@ HELP = """usage: factory rules list [--status enforced|on-trust] [--json]
        factory rules audit [--json]
        factory rules verify [--rule <id>] [--json]
 
-list   The kit's rules from rules.json: each rule's id, whether code enforces it (and the test
-       that proves it) or it is on trust, and its words.
+list   The kit's rules from rules.json: each rule's id, whether code enforces it (and the named
+       tests that check it) or it is on trust, and its words.
 audit  Every rule that is on trust, with the last time an incident or a departure on any build
        broke it, from sealed record lines only. Changes nothing.
 verify Runs every test the enforced rules name, each in its own process, and fails when one of
-       them fails, errors or is skipped. It shows the tests pass today; whether a test proves its
-       rule is judged by reading it. Slow: some tests run whole builds.
+       them fails, errors or is skipped. It shows the tests pass today; whether a test really checks
+       its rule is judged by reading it. Slow: some tests run whole builds.
 
 An incident is closed with a rule id from this list:
   factory log event --kind incident --rule <id> ...
@@ -471,7 +471,7 @@ def main(argv=None):
                                         indent=2) + "\n")
             return 0
         for rule in rules:
-            tail = " Proved by: %s." % ", ".join(rule["tests"]) if rule["status"] == "enforced" else ""
+            tail = " Checked by: %s." % ", ".join(rule["tests"]) if rule["status"] == "enforced" else ""
             sys.stdout.write("%s  [%s]  %s%s\n" % (rule["id"], _label(rule["status"]).strip("[]"),
                                                     rule["text"], tail))
         return 0

@@ -13,6 +13,7 @@ Python 3.9, standard library only. Nothing here deletes or rewrites a file.
 """
 
 import argparse
+import ast
 import fcntl
 import fnmatch
 import hashlib
@@ -213,6 +214,58 @@ def _file_list(value):
         and not any(ch in f for ch in "*?[") for f in value))
 
 
+def _folder(value):
+    """True for a project folder path: inside the project, no "..", no wildcards, not the project itself."""
+    if not _text(value) or os.path.isabs(value) or any(ch in value for ch in "*?["):
+        return False
+    rel = Path(value.strip().rstrip("/"))
+    return bool(rel.parts) and ".." not in rel.parts and rel.as_posix() not in (".", "")
+
+
+def check_dir_of(contract):
+    """The contract's action.check_dir as a clean relative folder ("checks"), or None."""
+    action = contract.get("action") if isinstance(contract, dict) and isinstance(contract.get("action"), dict) else {}
+    value = action.get("check_dir")
+    if not _folder(value):
+        return None
+    name = Path(value.strip().rstrip("/")).as_posix()
+    return name[2:] if name.startswith("./") else name
+
+
+# The project's dependency manifests and lockfiles: they decide which code a check imports, so they are
+# locked with the check (red team 5, O-H2). requirements*.txt covers requirements-dev.txt and the like.
+MANIFESTS = ("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "requirements*.txt",
+             "pyproject.toml", "poetry.lock", "Pipfile.lock", "go.mod", "go.sum", "Gemfile.lock")
+
+
+def manifest_files(repo):
+    """The dependency manifests and lockfiles at the top of the project, as relative paths, sorted."""
+    root = Path(repo)
+    found = []
+    for pattern in MANIFESTS:
+        for path in sorted(root.glob(pattern)):
+            if path.is_file() and not path.is_symlink():
+                found.append(path.name)
+    return sorted(set(found))
+
+
+def folder_files(repo, folder):
+    """Every file inside the project folder `folder` (recursively, links included as files), sorted. Git's
+    own folders and Python's byte-code caches are left out."""
+    root = Path(repo)
+    top = root / folder
+    if not top.is_dir() or top.is_symlink():
+        return []
+    out = []
+    for here, dirs, files in os.walk(str(top)):
+        dirs[:] = sorted(d for d in dirs if d not in (".git", "__pycache__"))
+        for name in sorted(files):
+            if name.endswith((".pyc", ".pyo")):
+                continue
+            out.append((Path(here) / name).relative_to(root).as_posix())
+    return out
+
+
 # Programs that run a script file named after them (python3 checks/run.py). Anything else (npm test, make,
 # pytest, python3 -m ..., a shell line with ; or |) runs files Factory cannot see in the command.
 _INTERPRETERS = re.compile(r"^(python[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|sh|bash|zsh|dash)$")
@@ -278,7 +331,16 @@ def lock_problems(contract):
                               (evidence.get("confirm_cmd"), evidence.get("confirm_files"), "evidence.confirm_files")):
         if not cmd or direct_script(cmd) or _file_list(files):
             continue
+        if field == "action.check_files" and check_dir_of(contract):
+            continue  # red team 5, O-H2: the whole check folder is locked
         shown = cmd if isinstance(cmd, str) else " ".join(str(x) for x in cmd)
+        if field == "action.check_files":
+            out.append('%s: the command %s does not name the project file it runs, so Factory cannot lock what '
+                       'judges the goal. Name the folder that holds the whole check (its runner, its tests and '
+                       'their helpers) in "action.check_dir" (recommended), or list every project file it runs '
+                       '(the test runner script, the test files, the Makefile for make) in "action.check_files"; '
+                       'they are locked with the tests.' % (goal, json.dumps(shown[:120])))
+            continue
         out.append('%s: the command %s does not name the project file it runs, so Factory cannot lock what '
                    'judges the goal. List every project file it runs (the test runner script, the test files, '
                    'package.json for npm, the Makefile for make) in "%s"; they are locked with the tests.'
@@ -369,6 +431,9 @@ def check_one(contract):
             bad('"action.fresh_input_note" must say why no fresh input is used each run')
         if action.get("timeout_s") is not None and not _is_pos(action["timeout_s"]):
             bad('"action.timeout_s" must be a positive number')
+        if action.get("check_dir") is not None and not _folder(action["check_dir"]):
+            bad('"action.check_dir" must name one project folder (a path inside the project, no "..", no '
+                'wildcards) that holds the whole check, for example "checks"')
         if action.get("check_files") is not None and not _file_list(action["check_files"]):
             bad('"action.check_files" must list project files (paths inside the project, no folders or "..") '
                 'that the check runs, for example ["checks/run.py", "tests/test_export.py"]')
@@ -527,7 +592,92 @@ def contract_files(contract, repo):
             name = Path(name[2:] if name.startswith("./") else name).as_posix()
             if name not in out:
                 out.append(name)
+    # red team 5, O-H2: every file of the check folder, and the project's dependency manifests and lockfiles
+    folder = check_dir_of(contract)
+    extra = (folder_files(repo, folder) if folder else []) + manifest_files(repo)
+    for name in extra:
+        if name not in out:
+            out.append(name)
     return sorted(out)
+
+
+def _module_files(repo, base, dotted, names):
+    """The project files an import of `dotted` (and `from dotted import names`) may load, looked up from
+    the project folder `base` (relative). Best effort: plain files and packages only."""
+    root = Path(repo)
+    found = []
+    parts = [p for p in dotted.split(".") if p] if dotted else []
+    candidates = []
+    for count in range(1, len(parts) + 1):
+        stem = Path(base, *parts[:count]) if base else Path(*parts[:count])
+        candidates += [stem.with_suffix(".py"), stem / "__init__.py"]
+    stem = Path(base, *parts) if base else Path(*parts) if parts else Path(base or ".")
+    for name in names or []:
+        if name != "*":
+            candidates.append(stem / (name + ".py"))
+    for rel in candidates:
+        rel = Path(os.path.normpath(rel.as_posix()))
+        if ".." in rel.parts:
+            continue
+        target = root / rel
+        if target.is_file() and not target.is_symlink():
+            name = rel.as_posix()
+            if name not in found:
+                found.append(name)
+    return found
+
+
+def import_warnings(contract, repo, pieces=None):
+    """Best-effort warnings for a Python check (red team 5, O-H2): a locked check file that imports a project
+    module which is not locked with it (not in check_files, check_dir or the files the command names) and is
+    not the code under test (subject.files or a piece's owned files). A builder could change such a helper
+    to make the check pass. Never a refusal: imports made at run time, by path or by plugins are not seen."""
+    if not isinstance(contract, dict) or repo is None:
+        return []
+    goal = contract.get("goal") if isinstance(contract.get("goal"), str) else "a contract"
+    locked = contract_files(contract, repo)
+    folder = check_dir_of(contract)
+    subject = contract.get("subject") if isinstance(contract.get("subject"), dict) else {}
+    under_test = [f for f in subject.get("files") or [] if isinstance(f, str)]
+    owned = [entry for piece in pieces or [] for entry in piece.get("owns_files") or []]
+    root = Path(repo)
+    seen, out = [], []
+    for name in locked:
+        if not name.endswith(".py"):
+            continue
+        try:
+            tree = ast.parse((root / name).read_text(encoding="utf-8"), filename=name)
+        except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+            continue
+        here = Path(name).parent.as_posix()
+        here = "" if here == "." else here
+        for node in ast.walk(tree):
+            targets = []
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    targets += _module_files(repo, "", alias.name, None) + _module_files(repo, here, alias.name, None)
+            elif isinstance(node, ast.ImportFrom):
+                names = [alias.name for alias in node.names]
+                if node.level:
+                    base = Path(here) if here else Path(".")
+                    for _ in range(node.level - 1):
+                        base = base.parent
+                    base = "" if base.as_posix() == "." else base.as_posix()
+                    targets += _module_files(repo, base, node.module or "", names)
+                else:
+                    targets += (_module_files(repo, "", node.module or "", names)
+                                + _module_files(repo, here, node.module or "", names))
+            for target in targets:
+                if (target in locked or target in seen or target in under_test or _owned_by(owned, target)
+                        or (folder and target.startswith(folder + "/"))):
+                    continue
+                seen.append(target)
+                out.append('%s: the check file %s imports %s, a project file that is not locked with the check '
+                           '(not in action.check_files or action.check_dir) and is not the code under test, so a '
+                           'builder could change it to make the check pass. If it is part of the check, put it in '
+                           'the check folder named by action.check_dir, or add it to action.check_files.'
+                           % (goal, name, target))
+    return out
 
 
 def _plan_problems(items, pieces, repo):
@@ -545,6 +695,19 @@ def _plan_problems(items, pieces, repo):
             for name in files:
                 if isinstance(name, str) and not _owned_by(piece.get("owns_files"), name):
                     out.append('%s: "subject.files" names %s, which the piece %s does not own' % (goal, name, piece["id"]))
+        folder = check_dir_of(item)
+        if folder:
+            if repo is not None and not (Path(repo) / folder).is_dir():
+                out.append('%s: "action.check_dir" names %s, which is not a folder in the project' % (goal, folder))
+            for other in pieces:
+                hits = [str(e).rstrip("/") for e in other.get("owns_files") or []
+                        if str(e).rstrip("/") == folder or str(e).rstrip("/").startswith(folder + "/")
+                        or folder.startswith(str(e).rstrip("/") + "/")
+                        or _owned_by([e], folder + "/__any_file__")]
+                if hits:
+                    out.append("%s: the check folder %s is owned in part by %s (%s). A builder could add or change "
+                               "a file the check runs: no piece may own anything in the check folder"
+                               % (goal, folder, other["id"], ", ".join(hits)))
         if repo is not None:
             for name in contract_files(item, repo):
                 owners = [p["id"] for p in pieces if _owned_by(p.get("owns_files"), name)]
@@ -873,7 +1036,7 @@ HELP = ("Each goal's acceptance contract, in CONTRACTS.json next to GOALS.md and
         "break credit). approve and waive are for the owner only, and are refused while the build's driver or an "
         "agent call runs or from under an agent program; when a contract uses an outside service, approve needs "
         "--call-limit N, the most real calls per service for the whole build, which the gateway enforces. The engine runs no piece whose contracts are not approved as they "
-        "are now, and approves a piece only when every goal it owns passed its contract or was waived. run "
+        "are now, and approves a piece only when the check of every goal it owns passed or the goal was waived. run "
         "checks one goal for real on one commit, in a fresh copy.")
 
 
@@ -899,6 +1062,9 @@ def _cmd_check(args):
     folder = plan_folder(os.getcwd(), args.where)
     data, problems = _load_checked(folder)
     warnings = small_code_warnings(data, plan_pieces(folder), project_root(folder), folder) if not problems else []
+    if not problems:
+        for item in contract_list(data):
+            warnings.extend(import_warnings(item, project_root(folder), plan_pieces(folder)))
     if args.json:
         print(json.dumps({"ok": not problems, "problems": problems, "notes": plan_notes(data, plan_pieces(folder)),
                           "warnings": warnings, "goals": [c.get("goal") for c in contract_list(data)]},

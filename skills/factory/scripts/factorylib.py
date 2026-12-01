@@ -3933,13 +3933,18 @@ GOAL_RESULT_KIND = "goal_result"
 GOAL_LINE_KINDS = ("contract_run", "contract_approval", GOAL_RESULT_KIND)
 GOAL_RESULTS = ("passed", "failed", "couldnt_tell", "not_checked")
 GOAL_RESULT_LABELS = {
-    "passed": "Passed its contract",
+    "passed": "Its check passed",
     "failed": "Failed",
     "couldnt_tell": "Couldn't tell",
     "not_checked": "Not checked for real",
     "undecided": "No result yet",
     "not_yet": "Not checked yet",
 }
+# Red team 5, O-H1: Factory does not read the contract's expect and judge words; the goal's locked check
+# is the authority. The pass is named for what Factory saw, and this is its tooltip and word guide entry.
+PASS_TIP = ("Factory ran the goal's locked check itself and it reported the expected results in every run. "
+            "Factory does not judge the contract's words; the check does.")
+GOAL_RESULT_TIPS = {"passed": PASS_TIP}
 _RESULT_ALIASES = {
     "passed": "passed", "pass": "passed", "passed_its_contract": "passed",
     "failed": "failed", "fail": "failed",
@@ -3971,8 +3976,7 @@ GOAL_WORDS = [
     ("Goal", "Something the finished work must do. Each goal has its own contract."),
     ("Contract", "What the goal claims, how Factory checks it and what result must be seen. You approve it "
                  "before building, and an agent cannot change it."),
-    ("Passed its contract", "Factory ran the check itself, and every run matched the contract. It is not "
-                            "a promise about cases the contract does not cover."),
+    ("Its check passed", PASS_TIP + " It is not a promise about cases the check does not cover."),
     ("Failed", "Factory ran the check itself, and a run did not match the contract. The goal says which."),
     ("Couldn't tell", "Factory could not reach a verdict, for example because a service was down or a time "
                       "limit ran out. It counts as neither a pass nor a fail."),
@@ -4000,9 +4004,10 @@ GOAL_WORDS = [
                  "sealed list of everything recorded. The board shows a file only while it matches the sealed "
                  "list. An agent running as your own user could still reach the key that seals it."),
 ]
-WHAT_A_PASS_MEANS = ("A pass means Factory ran the check itself, on this computer, and saw what the "
-                     "contract asks for. It does not cover cases the contract leaves out, and code made "
-                     "to fool the check could still do so.")
+WHAT_A_PASS_MEANS = ("A pass means Factory ran the goal's locked check itself, on this computer, and the check "
+                     "reported the expected results in every run. Factory does not judge the contract's words; "
+                     "the check does. It does not cover cases the check leaves out, and code made to fool the "
+                     "check could still do so.")
 _EVIDENCE_NAME_RE = re.compile(r"^evidence/([A-Za-z0-9._-]{1,120})/([A-Za-z0-9._-]{1,120})$")
 EVIDENCE_MAX_BYTES = 12 * 1024 * 1024
 _GOAL_ID_RE = re.compile(r"^G(\d+)\.(\d+)$")
@@ -4523,7 +4528,7 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
         result = "undecided" if runs else "not_yet"
     normal = [v for v in views if v["mode"] == "normal"]
     if result == "passed" and not any(v["outcome"] == "pass" for v in normal):
-        notes.append(("result", "The record says this goal passed its contract, but no normal run of it "
+        notes.append(("result", "The record says this goal passed its check, but no normal run of it "
                                 "passed, so it is shown as couldn't tell."))
         result = "couldnt_tell"
         reasons.append("the recorded result does not match the recorded runs")
@@ -4532,12 +4537,12 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
         missing = _pass_gaps(views, contract, faults, services)
         stale = _stale_gap(round_runs, approvals[-1] if approvals else None, current_hash, current_known)
         if missing:
-            notes.append(("adds_up", "The record says this goal passed its contract, but its sealed runs do not "
+            notes.append(("adds_up", "The record says this goal passed its check, but its sealed runs do not "
                                      "add up to a pass (%s), so it is shown as couldn't tell." % missing[0]))
             result = "couldnt_tell"
             reasons.append(ADDS_UP_REASON)
         elif stale:
-            notes.append(("stale", "The record says this goal passed its contract, but %s, so the pass is out of "
+            notes.append(("stale", "The record says this goal passed its check, but %s, so the pass is out of "
                                    "date and it is shown as couldn't tell." % stale[1]))
             result = "couldnt_tell"
             reasons.append(stale[0])
@@ -4627,7 +4632,7 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
 
     # plain words for the result
     if result == "passed":
-        text = "Factory ran the check itself, and every run matched the contract."
+        text = "Factory ran the goal's locked check itself, and it reported the expected results in every run."
     elif result == "failed":
         bad = [v for v in views if v["tone"] == "bad"]
         given = latest.get("reason_plain") if latest and isinstance(latest.get("reason_plain"), str) else ""
@@ -4694,6 +4699,7 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
         "not_claimed": redact_plain(not_claimed)[:400] if isinstance(not_claimed, str) else None,
         "claim_from": contract_from, "piece": piece,
         "result": result, "result_label": GOAL_RESULT_LABELS[result], "result_text": text,
+        "result_tip": GOAL_RESULT_TIPS.get(result),
         "reasons": reasons[:4], "badges": badges, "approval": approval,
         "waiver": waiver, "runs": views, "counts": counts, "count_lines": count_lines,
         "earlier_runs": earlier, "review": review,
@@ -4842,9 +4848,9 @@ def goals_summary(items):
           ("passed", "failed", "couldnt_tell", "not_checked", "undecided", "not_yet")}
     passed = len(by["passed"])
     if total == 1:
-        headline = "%d of 1 goal passed its contract." % passed
+        headline = "%d of 1 goal passed its check." % passed
     else:
-        headline = "%d of %d goals passed their contracts." % (passed, total)
+        headline = "%d of %d goals passed their checks." % (passed, total)
     parts = []
     if by["failed"]:
         count = len(by["failed"])
@@ -5211,7 +5217,7 @@ def board(build_dir, now_value=None, cfg=None):
             n = sum(1 for g in unsettled if g.get("result") == key)
             if n:
                 parts.append("%d %s" % (n, word))
-        owner["calm"] = {"title": "Not every goal passed its contract", "tone": "stalled",
+        owner["calm"] = {"title": "Not every goal passed its check", "tone": "stalled",
                          "text": "Of the goals, %s. Open the goals to see why." % ", ".join(parts),
                          "hint": "Ask Claude what to do next, for example: try the failed goals again."}
     deadline_names = {item["label"] for item in stops}

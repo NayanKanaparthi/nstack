@@ -315,8 +315,7 @@ def run_install(worktree, cmd, timeout, protected=None, build_dir=None):
     if problem:
         return {"exit_code": 126, "timed_out": False, "output": "Factory refused the install: " + problem,
                 "seconds": 0.0, "made": {}, "refused": [], "outside": problem}
-    before = _status_codes(worktree)
-    guarded = _protected_state(worktree, protected)
+    snapshot = install_snapshot(worktree, protected)
     try:
         folders = command_folder(build_dir, prefix="factory-install-")
     except OutsideProblem as exc:
@@ -345,6 +344,25 @@ def run_install(worktree, cmd, timeout, protected=None, build_dir=None):
             _stop_group(proc)  # anything the install left running in its group
     finally:
         drop_folder(folders)
+    refused, made = install_changes(worktree, snapshot)
+    return {"exit_code": proc.returncode, "timed_out": timed_out, "output": output or "",
+            "seconds": round(time.time() - began, 3), "made": made, "refused": refused}
+
+
+def install_snapshot(worktree, protected=None):
+    """The state of a copy right before an install (or any other setup step): what git shows as changed or
+    not tracked, and every protected file (`protected`: owned, test, check and confirm files; a folder
+    covers every file inside it). Compared afterwards by install_changes. Used by the piece installs here
+    and by the contract runs (runner, red team 5, O-C1): the same rule for both."""
+    return {"status": _status_codes(worktree), "protected": list(protected or []),
+            "guarded": _protected_state(worktree, protected)}
+
+
+def install_changes(worktree, snapshot):
+    """(refused, made) since `snapshot`: refused lists (path, why) for every tracked file the step added,
+    changed (content or mode) or removed, and every protected file it touched; made lists what it added
+    that git does not track ({path: sha256}). A setup step may only make untracked or ignored output."""
+    before = snapshot["status"]
     after = _status_codes(worktree)
     changed = sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
     tracked = _tracked(worktree)
@@ -353,7 +371,8 @@ def run_install(worktree, cmd, timeout, protected=None, build_dir=None):
         inside = [t for t in tracked if t == name.rstrip("/") or t.startswith(name.rstrip("/") + "/")]
         if inside or (after.get(name) or before.get(name) or ("??", None))[0] != "??":
             refused.append((name, "a file git tracks"))
-    now = _protected_state(worktree, protected)
+    guarded = snapshot["guarded"]
+    now = _protected_state(worktree, snapshot["protected"])
     for name in sorted(set(guarded) | set(now)):
         if guarded.get(name) != now.get(name) and not any(r[0] == name for r in refused):
             refused.append((name, "a file the piece owns, a test or a file its checks run"))
@@ -361,8 +380,7 @@ def run_install(worktree, cmd, timeout, protected=None, build_dir=None):
     for name in changed:
         if name in after and after[name][0] == "??" and not any(r[0] == name for r in refused):
             made[name] = after[name][1]
-    return {"exit_code": proc.returncode, "timed_out": timed_out, "output": output or "",
-            "seconds": round(time.time() - began, 3), "made": made, "refused": refused}
+    return refused, made
 
 
 def install_changed_problem(plain_name, cmd, result):

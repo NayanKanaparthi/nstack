@@ -223,7 +223,7 @@
     {
       "id": "lock-change-judged",
       "status": "on trust",
-      "text": "A checker who did not make a lock change judges whether the test still proves its goal.",
+      "text": "A checker who did not make a lock change judges whether the test still checks its goal.",
       "claims": [
         "Have a checker who did not make the edit judge whether the test still proves its goal.",
         "A checker who did not make the edit judges whether the changed test still proves its goal.",
@@ -264,7 +264,7 @@
       "status": "on trust",
       "text": "A contract's `action.check_files` and `evidence.confirm_files` list every project file its commands run. Factory cannot tell whether the list is complete; a file left off it is not locked.",
       "claims": [
-        "Factory cannot tell whether the list is complete; a file left off it is not locked."
+        "Factory cannot tell whether a `check_files` list is complete; a file left off it is not locked."
       ]
     },
     {
@@ -365,7 +365,7 @@
       "claims": [
         "The checks are written by a test writer from a different AI company than the builder, and Factory runs them itself.",
         "A builder saying \"everything passes\" counts for nothing.",
-        "After a round passes the piece's own check, Factory runs each goal's contract itself (normal runs, its own breaks, wrong and missing service replies, a harmless change) and approves and merges the piece only when every goal passed its contract or was waived."
+        "After a round passes the piece's own check, Factory runs each goal's contract itself (normal runs, its own breaks, wrong and missing service replies, a harmless change) and approves and merges the piece only when the locked check of every goal passed or the goal was waived."
       ]
     },
     {
@@ -539,7 +539,7 @@
     {
       "id": "merge-needs-contracts",
       "status": "enforced",
-      "text": "A piece is approved and merged only when every goal it owns passed its contract or was waived, and the merge guard fails closed.",
+      "text": "A piece is approved and merged only when the locked check of every goal it owns passed or the goal was waived, and the merge guard fails closed.",
       "tests": [
         "test_the_driver_never_merges_an_approval_without_passing_contract_results",
         "test_a_fake_test_trap_the_wrong_answer_run_exposes_a_check_that_ignores_the_reply",
@@ -547,8 +547,8 @@
         "FailClosed"
       ],
       "claims": [
-        "After a round passes the piece's own check, Factory runs each goal's contract itself (normal runs, its own breaks, wrong and missing service replies, a harmless change) and approves and merges the piece only when every goal passed its contract or was waived.",
-        "A piece is approved and merged only when every goal it owns passed its contract, checked by Factory itself, or you waived that goal with a reason.",
+        "After a round passes the piece's own check, Factory runs each goal's contract itself (normal runs, its own breaks, wrong and missing service replies, a harmless change) and approves and merges the piece only when the locked check of every goal passed or the goal was waived.",
+        "A piece is approved and merged only when the locked check of every goal it owns passed, run by Factory itself, or you waived that goal with a reason.",
         "The driver refuses to merge a piece whose goals do not all have a current passed or waived result for the approved files, even if an approval is on the record."
       ]
     },
@@ -1014,15 +1014,63 @@
     {
       "id": "check-files-named",
       "status": "enforced",
-      "text": "A check or confirm command that does not run a project file directly must list every project file it runs in action.check_files or evidence.confirm_files; contracts check, approval and the gate refuse without them, and the files are locked and owned by no piece.",
+      "text": "A check or confirm command that does not run a project file directly must name action.check_dir or list every project file it runs in action.check_files (evidence.confirm_files for a confirm command); contracts check, approval and the gate refuse without them, and the files are locked and owned by no piece.",
       "tests": [
         "test_contracts_check_refuses_an_indirect_check_without_check_files",
         "test_contracts_check_refuses_check_files_that_a_piece_owns",
         "test_a_confirm_command_that_runs_a_module_needs_confirm_files",
-        "test_the_named_check_files_are_locked_and_a_builder_that_changes_one_stops_the_piece"
+        "test_the_named_check_files_are_locked_and_a_builder_that_changes_one_stops_the_piece",
+        "test_an_indirect_check_with_check_dir_is_whole_and_without_either_list_is_refused"
       ],
       "claims": [
-        "When a command does not run a project file directly (`python3 -m ...`, `npm test`, `make check`, `pytest`), `action.check_files` (and `evidence.confirm_files` for `confirm_cmd`) must list every project file it runs; `factory contracts check`, approval and the gate refuse without them."
+        "When a command does not run a project file directly (`python3 -m ...`, `npm test`, `make check`, `pytest`), the contract must name `action.check_dir` or `action.check_files` (and `evidence.confirm_files` for `confirm_cmd`); `factory contracts check`, approval and the gate refuse without them."
+      ]
+    },
+    {
+      "id": "contract-run-setup-guard",
+      "status": "enforced",
+      "text": "In each contract run, Factory takes git's state right before the install; an install, build or setup step that changes, removes or re-modes a tracked file, or touches an owned, test, check or confirm file, stops the run with a plain reason, and the tested tree is recorded after the last setup step.",
+      "tests": [
+        "test_an_install_that_fixes_the_code_in_the_contract_run_never_passes_or_merges",
+        "test_an_install_that_changes_a_tracked_file_stops_the_run_with_a_plain_reason",
+        "test_an_install_that_removes_a_tracked_file_stops_the_run",
+        "test_an_install_that_changes_a_tracked_files_mode_stops_the_run",
+        "test_a_mode_change_on_a_file_the_break_already_changed_stops_the_run",
+        "test_an_install_that_adds_a_file_to_the_tests_folder_stops_the_run",
+        "test_control_install_output_git_does_not_track_is_allowed_and_tested_tree_is_the_commit"
+      ],
+      "claims": [
+        "In each contract run, Factory takes git's state right before the install; an install, build or setup step that changes, removes or re-modes a file git tracks, or touches an owned, test, check or confirm file, stops the run, and the tested files are recorded after the last of those steps.",
+        "Each contract run checks its own install, build and setup steps by the same rule: a change, removal or mode change of a tracked file, or a change to an owned, test, check or confirm file, stops that run with a plain reason.",
+        "Factory takes git's state right before the install; an install, build or setup step that changes, removes or re-modes a file git tracks, or touches an owned, test, check or confirm file, stops the run as \"Couldn't tell\" with a plain reason that names the files, and the tested tree is recorded after the last setup step.",
+        "In each contract run the install, build and setup steps follow the same rule, so the tested tree is the recorded commit's tree."
+      ]
+    },
+    {
+      "id": "check-dir-locked",
+      "status": "enforced",
+      "text": "Every file in a contract's check folder (action.check_dir) is locked with the project's dependency manifests and lockfiles, no piece may own anything in the check folder, and a contract run refuses work that added or changed a file in it other than the piece's own test files.",
+      "tests": [
+        "test_check_dir_files_and_the_dependency_manifests_are_locked",
+        "test_an_omitted_helper_in_the_check_folder_is_locked_and_a_builder_that_changes_it_stops_the_piece",
+        "test_a_file_the_work_adds_to_the_check_folder_stops_the_contract_runs",
+        "test_control_the_same_work_without_the_added_file_passes",
+        "test_no_piece_may_own_anything_in_the_check_folder"
+      ],
+      "claims": [
+        "Every file in it is locked, no piece may own anything in it, and a contract run refuses work that added or changed a file in it, other than the piece's own test files.",
+        "The project's dependency manifests and lockfiles (package.json, package-lock.json, pnpm-lock.yaml, yarn.lock, requirements*.txt, pyproject.toml, poetry.lock, Pipfile.lock, go.mod, go.sum, Gemfile.lock) are locked with the check."
+      ]
+    },
+    {
+      "id": "check-import-scan",
+      "status": "enforced",
+      "text": "For a Python check, factory contracts check warns when a locked check file imports a project module that is outside the locked files and is not the code under test.",
+      "tests": [
+        "test_a_python_check_importing_an_unlocked_project_module_gets_a_warning"
+      ],
+      "claims": [
+        "For a Python check, `factory contracts check` warns when a locked check file imports a project module that is outside the locked files and is not the code under test."
       ]
     }
   ]

@@ -106,7 +106,7 @@ SEAM_HELP = {
              "add locks test files, and change is the only way to change one: after a planner call that rules "
              "the test wrong and a test writer call that edits it."),
     "rules": ("factory rules list [--status enforced|on-trust] [--json] | audit [--json]",
-              "The kit's rules: which ones code enforces (and the test that proves each) and which are on "
+              "The kit's rules: which ones code enforces (and the named tests that check each) and which are on "
               "trust. audit lists every rule on trust with the last time an incident broke it."),
     "roles": ("factory roles check",
               "Check which model each role uses and that the settings are valid."),

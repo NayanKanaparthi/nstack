@@ -7,7 +7,7 @@ it runs the goal's owner-approved contract in clean runs (runner.run_contract): 
 a wrong answer and being unavailable (gateway), and one harmless control change, in an order shuffled
 by a seed from the gate's run id. Then it decides one result per goal and writes it on the record:
 
-    Passed its contract   every normal run passed, every fault run did what the contract asks, the
+    Its check passed      every normal run passed, every fault run did what the contract asks, the
                           harmless change passed, and (when the contract asks for breaks) the check
                           caught enough of them (the "Caught Factory's code changes" badge).
     Failed                a normal run failed, or a fault run did the opposite of the contract (a
@@ -50,7 +50,7 @@ import factorylib as lib  # noqa: E402
 import contracts as contracts_mod  # noqa: E402
 
 RESULTS = ("passed", "failed", "couldnt_tell", "not_checked")
-RESULT_PLAIN = {"passed": "Passed its contract", "failed": "Failed", "couldnt_tell": "Couldn't tell",
+RESULT_PLAIN = {"passed": "Its check passed", "failed": "Failed", "couldnt_tell": "Couldn't tell",
                 "not_checked": "Not checked for real", "not_run": "Not run yet"}
 BADGE_SERVICE = "Used the real service"
 BADGE_BREAKS = "Caught Factory's code changes"
@@ -599,7 +599,8 @@ class _Gate(object):
                 result = runner.run_contract(contract, self.commit, RUNNER_MODE[plan["what"]], env_extra, mutation,
                                              repo=self.repo, build_dir=self.build_dir, settings=self.settings,
                                              record=False, infra_check=infra if services else None,
-                                             gateway_lines=lines_of if services else None, run_id=run_id)
+                                             gateway_lines=lines_of if services else None, run_id=run_id,
+                                             protected=self.owned + self.tests)
         finally:
             if proc is not None:
                 gateway.stop(proc)
@@ -1148,7 +1149,7 @@ def record_counts(lines, plan=None):
     """What `factory conform` and `factory check` report about contracts, from the record's lines.
 
     contract runs by outcome and by what was run, the newest goal result per goal, and every merge of
-    a piece whose goals had not all passed their contracts (or been waived) when it was merged. `plan`:
+    a piece whose goals had not all passed their checks (or been waived) when it was merged. `plan`:
     {piece: [goals]} from the plan (plan_goal_map); with it every goal the piece owns must have had a
     passing or waived result for the merged files before the merge (red team 3, item 14). Only for builds
     that use contracts (any contract line on the record); None otherwise."""
@@ -1181,7 +1182,7 @@ def record_counts(lines, plan=None):
             if absent:
                 bad_merges.append("%s was merged while %s had no contract result" % (node, ", ".join(absent)))
             if wrong:
-                bad_merges.append("%s was merged while %s had not passed its contract" % (node, ", ".join(wrong)))
+                bad_merges.append("%s was merged while the check of %s had not passed" % (node, ", ".join(wrong)))
             if other:
                 bad_merges.append("%s was merged while the result for %s was for other files" % (node, ", ".join(other)))
     results = {key: sum(1 for l in newest.values() if l.get("result") == key) for key in RESULTS}

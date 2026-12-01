@@ -4,7 +4,7 @@ Use this file with `templates/GRAPH.engine.yaml`. The older template, `GOALS.md`
 
 Each criterion is one row of the table below, with an id that looks like `G<number>.<number>` (for example `G1.1`). The same ids go in the `criteria` list of exactly one piece in the graph. Write the plain words so that someone who was not in the room could check them.
 
-Each criterion also needs one contract in `CONTRACTS.json` next to this file (start from `templates/CONTRACTS.json`): it says how Factory checks the goal for real. A piece is approved only when every goal it owns passed its contract or the owner waived it.
+Each criterion also needs one contract in `CONTRACTS.json` next to this file (start from `templates/CONTRACTS.json`): it says how Factory checks the goal for real. A piece is approved only when the locked check of every goal it owns passed or the owner waived the goal.
 
 In the Proof column, name the file and the function the test should use, for example `src/export.py`, function `export_rows`. The test writer writes its tests against those names, so the builder and the tests agree on where the code lives.
 

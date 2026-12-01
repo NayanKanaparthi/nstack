@@ -98,10 +98,10 @@ CLAIMS = (
      "every planned test step and every planned piece must have a result, and every result must have passed"),
     ("all_goals_passed", r"\bprove[dn]?\b|\bproof\b|\bverified\b|\bconfirmed\b|"
      r"\b(?:every|all)(?: of)?(?: the)? (?:requirements?|goals?|criteria|acceptance criteria)\b(?! (?:still|not))",
-     "proven, verified or every requirement", "every goal must have passed its contract"),
+     "proven, verified or every requirement", "every goal's check must have passed"),
     ("works", r"\bcorrect(?:ly|ness)?\b|\bbug[- ]free\b|\bworks\b|\bsucceed(?:s|ed)?\b|\bsuccess(?:ful|fully)?\b|"
      r"\bflawless(?:ly)?\b", "correct, works or succeeded",
-     "every goal must have passed its contract and every planned test must have passed"),
+     "every goal's check must have passed and every planned test must have passed"),
     ("finished", r"\bdone\b|\bcomplete[ds]?\b|\bcompletion\b|\bfinished\b",
      "done, complete or finished", "the build must be closed with factory finish"),
     ("ready_to_ship", r"\bready to (?:ship|release|deploy|merge|launch|go)\b|\b(?:can|could|should) (?:ship|be shipped|"
@@ -115,7 +115,8 @@ CLAIMS = (
 CLAIMS = tuple((flag, re.compile(pattern, re.I), label, why) for flag, pattern, label, why in CLAIMS)
 LIMITS = (
     "The checks ran on this computer, not sandboxed. Code made to fool them could still do so.",
-    "A pass covers only what each goal's contract claims, not cases the contract leaves out.",
+    "A pass means the goal's locked check reported the expected results in every run. Factory does not judge "
+    "the contract's words, and a pass does not cover cases the check leaves out.",
     "The record is sealed with a key kept in the build folder. An agent running as your own user could read "
     "that key, so the seals show careless changes, not every deliberate one.",
 )

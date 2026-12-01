@@ -137,13 +137,13 @@ class Traps(GateCase):
         # the checker saw Factory's own summary of the runs, never captured output
         checker = [e for e in project.events() if e["role"] == "checker" and e["piece"] == "Shout"][-1]["prompt"]
         summary = checker[checker.index("Factory's own contract runs"):]
-        self.assertIn("Goal G2.1, Passed its contract.", summary)
+        self.assertIn("Goal G2.1, Its check passed.", summary)
         self.assertIn("Wrong answer for upper: as the contract asks.", summary)
         for raw in ("test_G2_1", "Traceback", "FACTORY_FRESH", "HEY", "OK"):
             self.assertNotIn(raw, summary)
         status = project.factory("status")
-        self.assertIn("G2.1  Passed its contract   Used the real service, Caught Factory's code changes", status.stdout)
-        self.assertIn("2 of 2 goals passed their contracts", status.stdout)
+        self.assertIn("G2.1  Its check passed   Used the real service, Caught Factory's code changes", status.stdout)
+        self.assertIn("2 of 2 goals passed their checks", status.stdout)
         conform = json.loads(project.factory("conform", "--json").stdout)
         self.assertEqual(conform["contracts"]["merged_without_proof"], [])
         self.assertEqual(conform["contracts"]["goal_results"]["passed"], 2)
@@ -193,7 +193,7 @@ class Traps(GateCase):
         self.assertEqual(self.result_of(project, "G1.1")["result"], "passed")
         status = project.factory("status").stdout
         self.assertIn("G2.1  Not checked for real: no test account for the capitals service", status)
-        self.assertIn("1 of 2 goals passed their contracts. 1 of 2 not checked for real, by your choice", status)
+        self.assertIn("1 of 2 goals passed their checks. 1 of 2 not checked for real, by your choice", status)
         board = json.loads(project.factory("status", "--json").stdout)
         self.assertEqual(board["goal_results_summary"]["not_checked"], 1)
         pieces = {p["id"]: p for p in board["plan"]["pieces"]}

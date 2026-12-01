@@ -500,6 +500,10 @@
     var line = fx(h('div', (cls || 'fx2-gres') + ' fx2-gres-' + tone), 'goal-result');
     attr(line, 'data-result', str(g.result, ''));
     line.appendChild(label(h('span', '', str(g.result_label, 'No result yet'))));
+    if (str(g.result_tip, '')) {
+      attr(line, 'title', str(g.result_label, '') + ': ' + g.result_tip);
+      attr(line, 'aria-label', str(g.result_label, '') + ': ' + g.result_tip);
+    }
     return line;
   }
 
@@ -709,7 +713,7 @@
     var list = arr(p.goals).map(findGoal).filter(function (g) { return !!g; });
     if (!list.length) return null;
     var passed = list.filter(function (g) { return g.result === 'passed'; }).length;
-    var text = 'Goals: ' + passed + ' of ' + list.length + (list.length === 1 ? ' passed its contract' : ' passed their contracts');
+    var text = 'Goals: ' + passed + ' of ' + list.length + (list.length === 1 ? ' passed its check' : ' passed their checks');
     return label(fx(h('div', 'fx2-pgl' + (passed === list.length ? ' fx2-pgl-ok' : ''), text), 'piece-goals'));
   }
 
