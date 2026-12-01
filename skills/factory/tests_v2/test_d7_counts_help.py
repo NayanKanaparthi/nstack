@@ -54,14 +54,15 @@ class SameCounts(SummaryCase):
 
 class HelpListsInstalled(SummaryCase):
     def test_D7_6_help_lists_only_installed_commands(self):
-        """D7.6 guard, notice and rules are not installed: help does not list them as commands."""
+        """D7.6 guard and notice are not installed: help does not list them as commands. The rule list
+        (issue 34) is installed now, so rules is listed."""
         result = self.factory("--help")
         self.assertEqual(result.returncode, 0, result.stderr)
         listed = set(re.findall(r"^  ([a-z][a-z0-9-]*)\s", result.stdout, re.M))
-        for name in ("guard", "notice", "rules"):
+        for name in ("guard", "notice"):
             self.assertNotIn(name, listed)
-        self.assertIn("Planned, not installed yet: notice, rules, guard.", result.stdout)
-        for name in ("drive", "reopen", "conform", "roles", "finish", "plain"):
+        self.assertIn("Planned, not installed yet: notice, guard.", result.stdout)
+        for name in ("drive", "reopen", "conform", "roles", "finish", "plain", "rules", "report", "lock"):
             self.assertIn(name, listed)
         refused = self.factory("guard")
         self.assertEqual(refused.returncode, 2)

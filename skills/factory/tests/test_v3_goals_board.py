@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -265,7 +266,11 @@ class GoalBoard(unittest.TestCase):
     def test_the_dashboard_server_serves_evidence_as_plain_text_read_only(self):
         spec = importlib.util.spec_from_file_location("fx_c_dash_server", str(KIT / "dashboard" / "server.py"))
         server = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(server)
+        previous, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        try:
+            spec.loader.exec_module(server)  # no cache left in the kit's dashboard folder
+        finally:
+            sys.dont_write_bytecode = previous
         old = os.environ.get("FACTORY_HOME")
         os.environ["FACTORY_HOME"] = str(self.made["home"])
         try:

@@ -17,7 +17,7 @@ Version 0.1.0.
 - Computes bottlenecks and a short report card from the log, with no model call.
 - Shows the board in a terminal (`factory status`) or in your browser (`factory dashboard`), and closes a build with `factory finish`. Once Factory has checked goals against their contracts, all three show one honest line about them first (see "Goal results on the board").
 
-Rule labels. Every rule the docs state is marked `[enforced by code]` (a named test in this kit fails if the rule breaks) or `[on trust]` (an instruction to the agents that no code checks). The table and the list under Known limits name each one.
+Rule labels. Every rule the docs state is marked `[enforced by code]` (a named test in this kit fails if the rule breaks) or `[on trust]` (an instruction to the agents that no code checks). The kit's rule list, `rules.json`, holds every rule with its id, its status, the tests that prove it and the doc sentences that state it; `factory rules list` prints it. The tables and the list under Known limits name each one. A test in the kit (`tests/test_doc_claims.py`) fails when a sentence in README, SKILL, PROCESS or REFERENCE carries a label the list does not back, claims an on-trust rule as enforced, states a rule with no label, or when an on-trust rule is missing from Known limits. [enforced by code]
 
 Project specifics (tests, eval metrics, release steps, optional rules file) live in a settings file, not in the kit.
 
@@ -39,7 +39,7 @@ Until now the kit only logged what the orchestrator did. This release adds an en
 - **Release steps wait** for the release decision to be answered yes for this exact commit, and for green tests on that commit. [enforced by code]
 - **Popups only for decisions.** A desktop notice fires only when a real decision is open.
 - **One privacy list.** The kit's scan and the public export check read their patterns from one list.
-- **`factory.py conform`** compares the plan with what happened and counts the facts: helpers open at once, pieces started before their dependency was approved, calls not started by the driver, files outside a piece's ownership, locked tests changed, and rule departures nobody explained.
+- **`factory.py conform`** compares the plan with what happened and counts the facts: helpers open at once, pieces started before their dependency was approved, calls not started by the driver, files outside a piece's ownership, locked tests changed, and rule departures nobody explained. [enforced by code]
 - **The bootstrap audit.** `factory bootstrap audit` checks the pieces that were built by hand before the engine existed.
 - **`factory.py reopen <piece> --reason "why"`** answers a stopped piece, or opens a finished one again. The round count carries on.
 - **Research before planning and when stuck.** `factory research "<question>" [--for plan | --for piece <id>]` asks the `researcher` role to look up, on the web, how others solve a problem. It must return 2 to 4 options (what it is, whether it fits this project now, cost or risk, source links) and one recommendation; a reply without two source links is asked again once, then recorded as research returned no sources. The notes are saved as `research/<id>.md` in the build folder and one `research` line on the record holds the question, the calls and the links. The researcher runs its runner's `research_cmd` (web search and web reading only; on Claude the kit itself forces web tools only and no MCP servers) in a new empty folder. Only plain public words are sent: the prompt is built from the question, the goal, the plain failure reason and the declared tech stack, and it must pass the privacy scan plus a code check; anything else is not sent and you are told what kind of thing was found. When a goal fails twice in the build, the engine runs research on the plain failure reason first and hands the quoted notes, not web pages, to the outside diagnosis and the next builder round. Links are kept as text; Factory never opens them. [enforced by code]
@@ -53,11 +53,11 @@ These are not in this release. Do not rely on them.
 - **Notices sent by command (not yet).** The kit does not send you a message when a piece finishes. `factory.py notice` is not installed.
 - **The page's full loop view (not yet).** The dashboard shows every try of every piece with a plain summary and what happened next, but not which goals passed in each round or the exact text sent back. Use `factory.py loop` in the terminal for that.
 - **Joining the guard into the engine (not yet).** The guard does not ride on the helpers the driver launches.
-- `factory.py rules` (the single list of rules) is also not installed yet. The rule list in these docs is kept by hand and checked by the doc tests.
+- `factory rules` reads the rule list (`rules.json`): `list` prints every rule with its status, and `audit` lists the rules on trust with the last time each was broken. It reports; it does not stop an agent.
 
 ## Where you still have to trust the process
 
-- The older path, `factory run --actor ... --model ...`, in settings that have no `models` list, launches as it always did: no free-model guard, no role check. The engine uses only the role path, which is strict. [on trust]
+- The engine uses only the role path, which is strict. The older path, `factory run --actor ... --model ...`, in settings that have no `models` list, launches as it always did: no free-model guard, no role check. [on trust]
 - Anything that needs a guard inside your own Claude Code session is on trust. The kit cannot stop your session or the orchestrator from running a risky command. [on trust]
 - The model checks reach only what the runner reports. A runner that does not name its model is recorded as `not observable`.
 - An owner-approved departure from the rules can still explain some later events in the bootstrap audit (a known gap, listed under Known limits).
@@ -69,7 +69,7 @@ You need a git project, one main agent tool signed in, and ideally a second comp
 1. **Settings.** In the project folder run `factory init`, then open `factory.json` and set three things.
    - `tests.fast.cmd`: the command that runs your quick tests, with its `timeout_s`. The kit runs it before and after every merge.
    - `models`: one entry per model, each with `name`, `runner`, `company`, `level` (a number, higher is more capable), and the marks `free` and `keeps_data`, each exactly `true` or `false`. A model from a free tier that may keep what you send gets `"free": true, "keeps_data": true`.
-   - `roles`: for `planner`, `maker`, `checker`, `plan-reviewer`, `test-writer`, `stuck-diagnosis` and `final-reviewer`, give the `runner`, a `model` that is in your `models` list, and an `effort` (`low`, `medium`, `high` or `xhigh`). A role without an effort cannot start, so `roles check` and `preflight` refuse it: `roles.test-writer.effort is missing (for example "medium")`. Outside roles must name another company than the maker.
+   - `roles`: for `planner`, `maker`, `checker`, `plan-reviewer`, `test-writer`, `stuck-diagnosis` and `final-reviewer`, give the `runner`, a `model` that is in your `models` list, and an `effort` (`low`, `medium`, `high` or `xhigh`). A role without an effort cannot start, so `roles check` and `preflight` refuse it: `roles.test-writer.effort is missing (for example "medium")`. Outside roles must name another company than the maker. [enforced by code]
    - Under `runners`, each runner needs a `text_only_cmd` and `"text_only_verified": true` only if you have confirmed that command cannot edit files or run commands. A free or data-keeping model is refused on a runner without it.
    - Optional, for research: a `researcher` role (a paid runner you trust; the example uses Claude, and its Codex runner also carries a `research_cmd` with live search if you point the role there), a `research_cmd` on that runner that allows only web search and web reading, `"research_verified": true` once you have confirmed that, and a `research` block: `in_build` (true runs research when a goal fails twice; false turns it off), `stack` (your declared tech stack in plain words, sent with every question) and `timeout_s`. Copy the shape from `factory.example.json`.
    - Check it: `factory.py roles check` and `factory preflight`. Two different files are read here. The engine takes roles and models from `factory.json`. Preflight checks the runners in the machine file (`machine.example.json` shows the shape), so it may warn that it ignores the `models` list. That warning is expected and does not mean the engine ignores it.
@@ -88,7 +88,7 @@ The release gate stays yours: no release step runs until you have said yes for t
 
 `log end`, `log event`, `run` and `step` take `--plain` (a one to three sentence summary in plain words), `--stop-reason` (`on_purpose`, `usage_limit`, `stuck`, `error`), and `--next-step`; `run` also takes `--plain-file` and `--group`. `factory plain` writes summaries for steps that have none (`--dry-run`, `--limit`, `--timeout`, `--fallback-only`). `factory new --from-graph` writes `plan.json` from the graph's `stages:` block, and `--stop-plain "GATE B=Release decision"` names a deadline in plain words. `gate open --node <piece>` ties a question to a piece.
 
-Engine commands (this release): `graph check`, `next`, `loop`, `start`, `drive`, `stop`, `reopen`, `tests`, `roles` (`roles check`, `roles resolve`), `run --role`, `conform` and `bootstrap` (`run-check`, `audit`, `tests-first`). Run any of them with `--help` where it has one. Not installed yet: `notice`, `rules`, `guard`; each says `is not installed` and does nothing, and `factory --help` lists them only under "Planned, not installed yet".
+Engine commands (this release): `graph check`, `next`, `loop`, `start`, `drive`, `stop`, `reopen`, `tests`, `roles` (`roles check`, `roles resolve`), `run --role`, `conform` and `bootstrap` (`run-check`, `audit`, `tests-first`). Also `lock` (`lock add`, `lock change`, see "Locking tests on a build run by hand"), `rules` (`rules list`, `rules audit`, see "Rules and incidents") and `report` (`report --for owner`, `report --check-message`, see "Messages to the owner"). Run any of them with `--help` where it has one. Not installed yet: `notice`, `guard`; each says `is not installed` and does nothing, and `factory --help` lists them only under "Planned, not installed yet".
 
 `factory finish` closes a build: `factory finish --build demo/alpha` names the build (without it, the newest one), `--leftover B2="not needed after all"` gives a reason for each call or piece you leave open on purpose (repeat it for more than one), and `--plain "..."` sets the one plain sentence shown for the close. An open question to you can never be a leftover. The summary writer (`factory plain`, which the driver starts in the background) is not build work, so its calls never keep a build from closing; a summary call still open past its time limit is closed as timed out. When something is still open and has no reason, the command prints what is open, writes nothing and exits with 1. It does not refuse when `factory check` fails; run `factory check` first. [on trust]
 
@@ -118,6 +118,43 @@ A project that calls an outside service (a model provider or any web API) can de
 `factory services check` lists each service: whether the gateway can carry it (anything that is not http or https, or that pins its certificate, is listed as "not routed"), where its key comes from and whether it is there, and its limit. `--connect` also makes a real connection to each service, without the key. `--json` prints the same as data.
 
 Known limits of the gateway: nothing on this computer stops project code from calling a service directly instead of through the given address; a streamed reply, or one that is not JSON, is passed through unchanged in the "wrong reply" runs, and that run counts as "couldn't tell"; the changed sentence used in those runs comes from a short list in the kit.
+
+## Locking tests on a build run by hand
+
+The engine locks its own tests. On a build run by hand, lock them yourself from the project folder, before the maker starts:
+
+```
+factory lock add tests/test_export.py tests/test_import.py --node N1
+```
+
+`factory lock add` records the sha256 of each file on the record (a line `factory log event` cannot write) and keeps a copy in the build folder under `locks/`. Adding a file to a piece that already has locked tests needs `--reason "..."`. A file that is already locked with other content is refused. From then on, `factory step tests.*`, a checker launch (`factory run --actor checker`, `factory log start --actor checker`), `factory gate open`, `factory check` and `factory conform` compare every locked file with its fingerprint first. When one changed or is gone they refuse, name the file, run nothing, and write the change to the record once as a departure nobody approved. [enforced by code]
+
+The only way to change a test once it is locked:
+
+```
+factory lock change tests/test_export.py --node N1 --reason "the test expected the wrong rounding" \
+    --ruling N1.planner.1 --writer-call N1.test-writer.2
+```
+
+It refuses without a reason, without a finished planner call (actor `planner`) with that call id, without a finished test writer call (actor `test-writer`) for that piece that started after the planner call finished, and when the file did not change. It records the new fingerprint with the reason, both call ids and a summary of the change made by code (lines added and removed, with a few of each), and prints that summary. [enforced by code] A checker who did not make the edit then judges whether the test still proves its goal. [on trust] `factory lock` with no subcommand lists every lock and marks a changed one.
+
+## Rules and incidents
+
+`rules.json` in the kit is the rule list: each rule has an id, a status (`enforced`, with the tests that prove it, or `on trust`), its words, and the doc sentences that state it. `factory rules list [--status enforced|on-trust] [--json]` prints it. `factory rules audit [--json]` lists every rule on trust with the last time an incident or a departure on any build in the Factory home broke it, and how often.
+
+An incident is a rule that was broken. It is logged with `factory log event --kind incident --rule <id> --expected "..." --actual "..." --decided-by ... --reason "..." --owner-told ... --approved-by ...`, or opened with `factory log start --kind incident` and closed with `factory log end <id> --rule <id>`. It cannot be closed without a rule id and that rule's status: a rule on the list brings its own status and tests; a rule that is not on the list needs `--rule-status on-trust`, or `--rule-status enforced --rule-test <the test that proves it>`. Anything else is refused with a plain message and nothing is written. [enforced by code] Logging the incident when a rule breaks is up to the orchestrator. [on trust] The templates point to the rule list instead of restating rules.
+
+## Messages to the owner
+
+`factory report --for owner` prints the facts the code computes from the record: counts (agent calls and how they ended, pieces, reviews, commands, test results, questions, goal results, departures), the models each role used and their company, the company behind every review and whether it is the builder's, the latest result of every test step, the goals' honest line, every departure from the rules, and four flags: independent reviews (every review came from a company other than the builder's), all tests pass (the latest run of every test step passed), all goals passed, and finished. `--json` prints the same as data.
+
+`factory report --check-message draft.md` compares a draft message to the owner with those facts and refuses it, one plain line per problem, when [enforced by code]:
+
+- a number in it (digits, or a number word from zero to twenty except "one") is not in the facts;
+- a model name in it is not one the record shows was used;
+- it says "independent" without independent reviews, "all tests pass" without all tests passing, "proven", "proved" or "verified" without all goals passed, or "done" before the build was finished.
+
+A message that passes is saved as a new file in the build's `outbox/` folder, with a line on the record that holds its fingerprint; nothing is saved when it fails, and `--dry-run` only checks. Nothing else writes to the outbox, and the orchestrator sends the owner only messages from it. [on trust] The check reads words, not meaning: a message can still mislead with numbers that are in the facts, and number words above twenty are not read.
 
 ## Goal results on the board
 
@@ -207,7 +244,7 @@ The tools never change Claude Code configuration files.
 
 ## Set up your models
 
-You do not need every tool. You need one main tool where the builder runs, and it works best when a second source from another company does the checking. Terms: a **model** is the AI program an agent runs on. A **runner** is the command line program that starts a model (`claude`, `codex`, `opencode`, `ollama`). A **free model** is one that its provider offers at no charge; check the provider's own terms, because it may keep what you send. This guide has not tested any model. Every model name below is either a placeholder you replace or an example you check first. A **local model** runs on your own computer through a program such as Ollama.
+You do not need every tool. You need one main tool where the builder runs, and it works best when the checking is done by a model from a second company. Terms: a **model** is the AI program an agent runs on. A **runner** is the command line program that starts a model (`claude`, `codex`, `opencode`, `ollama`). A **free model** is one that its provider offers at no charge; check the provider's own terms, because it may keep what you send. This guide has not tested any model. Every model name below is either a placeholder you replace or an example you check first. A **local model** runs on your own computer through a program such as Ollama.
 
 Use outside models as text only: hand them a file to read and ask for an answer in words. Do not let them edit files or run commands in your project.
 
@@ -291,7 +328,7 @@ A warning that matters: with a single paid company, the outside check of private
 |---|---|---|---|---|
 | Planning | The strongest model you have | medium | The next strongest. Ask the owner before going lower. | On trust |
 | Building | A solid coding model from your main tool | the tool's default | The same company's stronger model after two failed tries | On trust |
-| Checking by another company | A model from a different company than the builder | high | The next outside company: an OpenCode free model, then a local model. Never the builder's company. When none is left, stop and ask the owner. | The settings check refuses a same-company fallback (enforced by code). Which model really runs: on trust |
+| Checking by another company | A model from a different company than the builder | high | The next outside company: an OpenCode free model, then a local model. Never the builder's company. When none is left, stop and ask the owner. | The settings check refuses a same-company fallback. [enforced by code] Which model really runs: on trust |
 | Quick decisions | A free model from the `opencode models` list, non-private questions only | default | Your checking model | On trust |
 | Routine work: summaries, formatting | A free or local model | low | The kit's built-in plain wording (`factory plain --fallback-only`) | `factory plain` reads the `summaries` role from settings (enforced by code). Everything else: on trust |
 
@@ -304,7 +341,7 @@ On the engine path the model picker chooses. With `factory.py run --role <role>`
 1. `factory preflight` checks settings, the log folder, every model your roles use, the vendors, that the machine stays awake and that notifications reach you. Only failures are numbered problems. Warnings, such as an optional tool you do not have, are listed under "Notes" and never make it `Not ready`.
 2. `factory new <build-id> --title "..."` starts a build and its log.
 3. The orchestrator writes the plan from `templates/`, a reviewer from another vendor checks it, and you answer a short list of plain questions at GATE A. [on trust]
-4. A test writer writes failing tests. Their hashes are recorded in `TESTLOCK`. Makers cannot change them. [on trust]
+4. A test writer writes failing tests, and the orchestrator locks them with `factory lock add` before the maker starts. [on trust] From then on a locked test that changed stops the tests, the checker, the gates, `factory check` and `factory conform` until `factory lock change` records a planner ruling and a test writer edit. [enforced by code]
 5. Each piece is built by a maker and judged by a checker, in a loop, with breakers (automatic stops that fire when a piece is stuck, for example the same check failing twice). [on trust]
 6. Integration, end to end checks and (for projects that need them) evals run through `factory step`.
 7. You approve the release candidate at GATE B. Nothing is pushed, published or merged before then. [on trust]
@@ -399,6 +436,7 @@ Known limits of the contract gate, written down: runs are on this computer as yo
 - `SKILL.md`: the `/factory` command text.
 - `PROCESS.md`: the process in detail.
 - `factory.example.json`: the project settings file.
+- `rules.json`: the rule list behind `factory rules` and the doc check.
 - `machine.example.json`: the private machine settings file.
 - `templates/`: plan and packet templates.
 - `dashboard/`: the local dashboard behind `factory dashboard`: a small server and one web page, no dependencies.
@@ -422,7 +460,7 @@ Known limits of the contract gate, written down: runs are on this computer as yo
    - `factory.py run --role=maker` (with an equals sign) does not reach the role path; write `--role maker`.
    - When the project has no working fast-test command, the tests line shows a bare exit 127 instead of saying so plainly.
    - Restarting the driver on a stop nobody has answered asks the question again and writes another stop line.
-   - Locking is done by the engine. `factory lock` only lists the locks recorded for a build (piece, file, short hash). It is read-only and changes nothing.
+   - On the engine path the driver locks the tests itself. On a build run by hand the orchestrator must run `factory lock add`; nothing makes it do so, and a test that was never locked is not checked. A locked file is compared with its fingerprint only when a command that checks locks runs (the tests, a checker launch, a gate, `factory check`, `factory conform`); an edit in between is caught at the next one, not when it is made. `factory lock change` checks that the planner and test writer calls are on the record in the right order, not what they said.
    - The goals board is built ahead of the engine that writes `goal_result` lines; it reads the shape described under "Goal results on the board". A service's request id shows that a call happened, not that the reply was used. Factory's own wrong reply is a simulation of a bad answer, not a real fault of the service. The board shows the runs of the latest result only (earlier runs are counted).
    - The dashboard test for the default port fails when that port is busy, and a few older tests can fail under heavy machine load. Run them again on a quiet machine.
 
@@ -449,6 +487,7 @@ Each row is a rule marked `[enforced by code]` in these docs. The second column 
 | The dashboard answers only GET and HEAD, so it cannot change anything. | `test_T_DB_13_all_write_methods_are_read_only` |
 | The dashboard refuses a request whose `Host` is not this computer's own address. | `test_T_DB_14_host_header_is_exact` |
 | `factory plain` needs the `summaries` role from your settings and refuses without it. | `test_T_PG_25_to_32_plain_rewriter_is_append_only_bounded_and_idempotent` |
+| A doc sentence with a rule label is backed by the rule list: an enforced claim names a test that exists and loads, an on-trust rule claimed as enforced is refused, a rule stated with no label is refused, and every on-trust rule is listed here. | `test_doc_check_names_a_sentence_that_claims_an_on_trust_rule_as_enforced` |
 
 ### Rules on trust
 
@@ -456,7 +495,7 @@ These rules are instructions to the agents. No code stops an agent that breaks t
 
 1. A model from a different company than the maker reviews the plan, writes the tests, diagnoses stuck pieces and reviews the final change. The settings check refuses a same-company fallback, but the kit does not pick or verify the model that really ran. On the engine path it does pick the model, and it records the model the runner reports; the older hand path stays as described here.
 2. Maker and checker are never the same session.
-3. Makers cannot change locked tests. `TESTLOCK` is a record, not a lock. On the engine path the driver does stop a piece whose locked test changed; a build run by hand has no such stop.
+3. On a build run by hand, the orchestrator locks the tests with `factory lock add` before the maker starts. Nothing makes it do so; once a test is locked, a change without `factory lock change` is refused by code. The engine locks its own tests.
 4. Nothing is pushed, published or merged before GATE B.
 5. Breakers fire when a piece is stuck. They are computed by the orchestrator, not by the kit.
 6. A maker gets a small packet and never the whole plan.
@@ -466,6 +505,21 @@ These rules are instructions to the agents. No code stops an agent that breaks t
 10. `factory check` runs before each gate, and project commands run only through `factory step`.
 11. The model each role uses is the one in your settings. The command that starts an agent takes whatever model is typed. On the engine path (`--role`) a typed model is refused; the older `--actor` path with no `models` list still takes it.
 12. `factory finish` is run at the end. Until it is, the board says the build is not closed.
+13. Several drivers on one machine together stay at three helpers. One driver and `factory run` hold that line by code; several drivers are not counted together.
+14. A gate asks at most five questions, each with one sentence why. The length and id checks on each question are code.
+15. The orchestrator writes no product code.
+16. The planner uses the strongest model available, at medium effort.
+17. The researcher is asked before each non-trivial goal, and the plan reviewer checks each researched choice.
+18. Makers never edit eval files or their targets; changing a target needs the owner.
+19. Every agent dispatch gets a call id before it is sent, and each finding of `factory check` is fixed with a late log line or explained to the owner.
+20. Any script whose output feeds a published number is committed, tested, and fails loudly on empty input.
+21. The older `factory run --actor ... --model ...` path, in settings with no `models` list, has no free-model guard and no role check, and nothing guards your own session against a risky command.
+22. Lines written before the tamper-evident record existed are counted as not verified, and that count is taken as given.
+23. Acting on the contract reviewer's notes is up to you and the planner.
+24. A checker who did not make a lock change judges whether the test still proves its goal.
+25. Messages to the owner are sent only from the outbox, after `factory report --check-message` passed them.
+26. `factory check` runs before `factory finish`, which does not refuse when the record check fails.
+27. A broken rule is logged as an incident when it is noticed.
 
 ### Rules the engine enforces
 
@@ -524,9 +578,13 @@ These rules are marked `[enforced by code]` in the docs. Each test is in `tests_
 | Approve and waive are refused while the driver or an agent call runs, under an agent program, or from an agent's environment. | `OwnerOnly` in `tests_v2/test_v3_rt3_owner.py` |
 | The gateway gets a minimal environment; the count file and record key are the owner's alone; a link into the build folder stops a run. | `test_the_gateway_starts_with_only_what_it_needs`, `test_the_count_file_and_the_record_key_are_the_owners_alone`, `test_a_project_link_into_the_build_folder_stops_the_run` |
 | The board recomputes a claimed pass from the sealed runs and shows the same user warning. | `BoardRecomputes` in `tests_v2/test_v3_rt3_owner.py` |
+| On a build run by hand, a locked test that changed or is gone stops the tests before anything runs, and stops a checker launch, a gate, `factory check` and `factory conform`, naming the file. | `test_hand_lock_one_changed_byte_stops_tests_fast_before_anything_runs`, `test_hand_lock_checker_gate_check_and_conform_all_refuse_a_changed_lock`, `test_hand_lock_a_removed_locked_file_stops_tests_fast` |
+| A locked test changes only through `factory lock change`, with a reason, a planner ruling and then a test writer call; adding a file to an existing lock needs a reason; lock lines cannot be typed by hand. | `test_hand_lock_change_needs_a_reason_a_planner_ruling_and_a_test_writer_call_in_order`, `test_hand_lock_a_partial_lock_without_a_reason_is_refused`, `test_hand_lock_lines_cannot_be_typed_by_hand` |
+| An incident cannot be closed without a rule id and its status, and the audit lists each on-trust rule with when it was last broken. | `test_closing_an_incident_with_no_rule_id_is_refused_with_a_plain_message`, `test_an_incident_takes_its_status_from_the_rule_list_or_must_say_it`, `test_rules_audit_lists_on_trust_rules_with_when_each_was_last_broken` |
+| A message to the owner with a number or a model name that is not in the facts, or a guarded word its flag does not support, is refused and nothing reaches the outbox. | `test_a_draft_that_says_9_runs_when_the_facts_say_4_fails_and_names_the_number`, `test_independent_fails_when_reviewer_and_maker_share_a_company`, `test_a_message_that_matches_the_facts_goes_to_the_outbox` |
 
 ## Tests
 
-Python tests. Run from the kit folder: `PYTHONPYCACHEPREFIX=/tmp/factory-test-cache python3 -m unittest discover -s tests -t .` (the setting keeps Python's compiled files in one temporary folder, so the many small test programs do not each recompile the kit; without it the run takes about twice as long and one timing test can fail; with it the run took about 50 seconds on one macOS machine). This one command runs the older Python tests only. The engine has its own suite: from the kit folder run `PYTHONPYCACHEPREFIX=/tmp/factory-test-cache FACTORY_OSASCRIPT_BIN=/usr/bin/true python3 -m unittest discover -s tests_v2 -t .` (456 tests, about four minutes; the `FACTORY_OSASCRIPT_BIN` setting keeps the desktop notice from firing). Run both for a full check. The tests use synthetic fixtures and fake agent programs. They never call a real model and never use the internet; the dashboard tests start a small server on this computer only (`127.0.0.1`), so they need a machine that allows that.
+Python tests. Run from the kit folder: `python3 -m unittest discover -s tests -t .` (about two minutes on one macOS machine). This one command runs the older Python tests only. The engine has its own suite: from the kit folder run `FACTORY_OSASCRIPT_BIN=/usr/bin/true python3 -m unittest discover -s tests_v2 -t .` (about five minutes; the `FACTORY_OSASCRIPT_BIN` setting keeps the desktop notice from firing). Run both for a full check. Neither needs a bytecode cache setting: both pass on a cold start, from a fresh copy with no compiled files, three times in a row on one macOS machine. The tests use synthetic fixtures and fake agent programs. They never call a real model and never use the internet; the dashboard tests start a small server on this computer only (`127.0.0.1`), so they need a machine that allows that.
 
 Browser checks. The checks that open the dashboard in a real browser are a separate, optional runner that is not part of the command above. See `tests/browser/README.md` for how to run it.

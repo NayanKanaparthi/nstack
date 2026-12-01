@@ -71,6 +71,17 @@ def _fail(code, message, reason=None):
     raise lib.FactoryError(code, "factory: " + message, reason)
 
 
+def _locks_hold(build, before):
+    """Refuse to go on when a test locked on the hand path changed without factory lock change (issue 16)."""
+    try:
+        lock = importlib.import_module("lock")
+    except ImportError:
+        return
+    text = lock.refusal(build.dir, before)
+    if text:
+        _fail(lib.EXIT.NO, text, "a locked test changed")
+
+
 def _config():
     return lib.load_config(Path(os.getcwd()))[0]
 
@@ -911,6 +922,8 @@ def cmd_run(argv):
         _fail(lib.EXIT.USAGE, "--input-as-arg needs --input <prompt file>", "--input-as-arg without input")
     timeout = _positive_timeout(args.timeout)
     build = lib.select_build(args)
+    if args.kind == "agent_call" and args.actor == "checker":
+        _locks_hold(build, "sent to the checker")
     cfg = _config()
     _refuse_restricted_legacy_model(cfg, args.model)
     if args.kind == "agent_call":
@@ -1026,6 +1039,8 @@ def cmd_step(argv):
               "step has no time limit")
     finalize = _eval_finalizer(entry) if args.name.startswith("evals.") else None
     build = lib.select_build(args)
+    if args.name.startswith("tests."):
+        _locks_hold(build, "run")
     release_gate = None
     if args.name.startswith("release.steps."):
         work_id = entry.get("work_id")
@@ -1237,6 +1252,7 @@ def _gate_open(args):
               % (len(args.question), QUESTION_LIMIT), "gate question is too long")
     file_text = _read_prompt(args.file, "--file") if args.file else None
     build = lib.select_build(args)
+    _locks_hold(build, "asked")
     cfg = _config()
     question = lib.redact(args.question.strip())
     recommend = lib.redact(args.recommend.strip())
@@ -1739,13 +1755,19 @@ def cmd_check(argv):
     proof = importlib.import_module("proof")
     contract_counts = proof.record_counts(lib.raw_lines(build.dir), proof.plan_goal_map(build.dir))
     unproven = ["Merged without proof: %s" % item for item in (contract_counts or {}).get("merged_without_proof") or []]
-    findings = missing + unplanned + duplicate + unfinished + unproven
+    try:
+        lockmod = importlib.import_module("lock")
+        locked = ["Locked test changed: %s" % lockmod.problem_text(item) for item in lockmod.hand_problems(build.dir)]
+    except ImportError:
+        locked = []
+    findings = missing + unplanned + duplicate + unfinished + unproven + locked
     summary = ("Expected %(expected)d, logged %(logged)d, matched %(matched)d, missing %(missing)d, "
                "unplanned %(unplanned)d, duplicate %(duplicate)d, unfinished %(unfinished)d." % counts)
     if args.json:
         print(json.dumps({"ok": not findings, "counts": counts, "missing": missing,
                           "unplanned": unplanned, "duplicate": duplicate, "unfinished": unfinished,
-                          "contracts": contract_counts, "unproven": unproven}, indent=2))
+                          "contracts": contract_counts, "unproven": unproven,
+                          "locked_tests_changed": locked}, indent=2))
     else:
         for line in findings:
             print(line)

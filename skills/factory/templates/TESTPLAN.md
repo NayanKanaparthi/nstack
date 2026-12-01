@@ -25,4 +25,4 @@ Name each fixture, say that it is synthetic, and give the numbers any test will 
 - The existing suite is still green.
 - Every new test fails for the expected reason.
 - Every criterion maps to tests that encode it.
-- Then the files are locked in `TESTLOCK` with commit and content hashes.
+- Then the files are locked with `factory lock add <files> --node <piece>`.

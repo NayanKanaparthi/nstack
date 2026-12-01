@@ -51,7 +51,7 @@ After `factory new`, tell the owner they can run `factory dashboard` to watch th
 **GATE A.** Ask the owner the open decisions through `factory gate open` (section 5). Wait for the answer, then `factory gate close <span_id> --answer "..."`. Run `factory check` first.
 
 **Tests first.** Step one is the readiness gate: the existing suite is green before any feature code (`factory step tests.fast`).
-A fresh test writer session, on a different vendor than the maker, writes the tests from `TESTPLAN.md`. [on trust] Test-acceptance gate: existing suite green, every new test fails for the expected reason, every criterion maps to tests that encode it. Then record the commit and hashes in `TESTLOCK`. Locked tests are read-only for makers. [on trust]
+A fresh test writer session, on a different vendor than the maker, writes the tests from `TESTPLAN.md`. [on trust] Test-acceptance gate: existing suite green, every new test fails for the expected reason, every criterion maps to tests that encode it. Then lock them from the project folder: `factory lock add <test files> --node <piece>` (adding a file to a piece that already has locked tests needs `--reason`). Lock the tests before the maker starts. [on trust] Once a test is locked, `factory step tests.*`, a checker launch, `factory gate open`, `factory check` and `factory conform` refuse to go on and name the file when it changed or is gone. [enforced by code] To change a locked test: a planner call rules the test wrong, then a test writer call edits it, then `factory lock change <file> --node <piece> --reason "..." --ruling <planner call> --writer-call <test writer call>`, which refuses without all three, in that order, and prints a summary of the change. [enforced by code] Have a checker who did not make the edit judge whether the test still proves its goal. [on trust]
 
 **Build loop.** For each piece: write a packet from `templates/node-packet.md` (its slice of the spec, its rubric items, its tests, the interfaces it must honor, the constitution; never the whole plan). The maker builds. Run `factory step tests.fast`. A separate checker session judges each rubric item with evidence and returns APPROVED or REJECTED with numbered fixes. Maker and checker are never the same session. [on trust] Record each verdict with `factory log end <span_id> --verdict approved|rejected --rubric-pass R1,R2 --rubric-fail R3 --why "..."`. The code computes rubric deltas; you never do.
 
@@ -81,12 +81,12 @@ When the plan has a `GRAPH.yaml` with criteria, limits and roles for every piece
 5. Do not start agents for plan pieces by hand. The driver does it. A hand launch needs `--by-hand --reason "why"` and writes a departure.
 6. When a piece stops (round limit, call limit, time limit, no progress, no readable verdict, no outside help, or a launch that failed before the first try), the driver opens one plain question and ends with exit 3; for a failed launch its last line gives the reason. Tell the owner. To go on: fix the settings if the launch failed, then `factory.py reopen <piece> --reason "why"`, then `factory.py drive` again. To stop it for good, leave it stopped. `factory.py stop --driver` ends the driver on purpose (exit 4).
 7. When a goal fails twice, the engine first runs the researcher on the plain failure reason (the goal text, the failure in plain words, the declared tech stack; never test output, code or paths), then hands the quoted notes, not the web pages, to the outside diagnosis and to the next builder round. [enforced by code] A question that fails the privacy check is not sent and the record says so. `research.in_build` in `factory.json` turns this off (it is on in the example); it needs a `researcher` role and a verified `research_cmd` on its runner.
-8. Tests are written first by the test writer role and locked by the engine. A changed locked test stops the piece before any agent runs. Never edit a locked test to make a piece pass.
+8. Tests are written first by the test writer role and locked by the engine. A changed locked test stops the piece before any agent runs. [enforced by code] Never edit a locked test to make a piece pass.
 9. Models come from roles. `factory.py run --role <role>` picks the most capable model that answers, keeps outside roles with another company than the builder, and refuses a typed model; `--override-model X --reason "..."` is the only way around, and it is counted. [enforced by code] A free or data-keeping model runs text only or is refused. [enforced by code] Never type a model by hand on the role path.
 10. Before a gate run `factory.py conform` (plan against record) and `factory check` (also verifies the record's fingerprints). Do not open a gate or finish while either names something you cannot explain to the owner. `factory finish` does not refuse when the record check fails, so running `factory check` first is on you. [on trust] After a release decision, release steps run only for a yes on the exact commit with green tests.
 11. `factory.py loop` shows each round, which criteria passed or failed and what was sent back. `factory bootstrap audit` checks pieces that were built by hand.
 
-Not yet (next release): the command guard, notices sent by command (`factory.py notice`), the dashboard's loop view and joining the guard into the engine. `factory.py guard`, `factory.py notice` and `factory.py rules` print `is not installed`. Do not tell the owner a guard is running. The older `factory run --actor ... --model ...` path (settings with no `models` list) and anything that needs a guard inside the owner's own session stay on trust. [on trust]
+Not yet (next release): the command guard, notices sent by command (`factory.py notice`), the dashboard's loop view and joining the guard into the engine. `factory.py guard` and `factory.py notice` print `is not installed`. Do not tell the owner a guard is running. The older `factory run --actor ... --model ...` path (settings with no `models` list) and anything that needs a guard inside the owner's own session stay on trust. [on trust]
 
 ## 4. Logging
 
@@ -109,6 +109,12 @@ Use `--input-as-arg` when the program wants the prompt as its last argument. A p
 Project commands run through `factory step tests.fast`, `factory step evals.<metric id>`, `factory eval run <set id>` and `factory step release.steps.<name>`, never typed from memory. [on trust] Check status any time with `factory status` (`--all` lists every build).
 
 If you missed a call, record it later with `factory log event --kind agent_call --actor maker --call N1.maker.3 --input prompt.md --notes "added late"`. A call nobody planned is acknowledged with `factory check --add`. Log lines are never edited.
+
+When a rule is broken, log an incident as soon as you notice: `factory log event --kind incident --rule <rule id> --expected "..." --actual "..." --decided-by orchestrator --reason "..." --owner-told yes --approved-by owner`. [on trust] The rule ids are in the kit's rule list (`factory rules list`); an incident is refused without a rule id and that rule's status, and a rule that is not on the list needs `--rule-status on-trust`, or `--rule-status enforced --rule-test <test name>`. [enforced by code] At the retro, read `factory rules audit`: every rule on trust with the last time it was broken.
+
+## 4b. Messages to the owner
+
+Never type counts, model names or claims for the owner from memory. `factory report --for owner` prints the facts computed from the record: counts, models by role, the company behind each review, test results, goal results and departures. Write the message from those facts, save it to a file, and run `factory report --check-message <file>`. It refuses a message with a number or a model name that is not in the facts, or with the words "independent", "all tests pass", "proven", "verified" or "done" when the record does not support them, and names each problem; a message that passes is saved in the build's outbox folder. [enforced by code] Send the owner only messages from the outbox. [on trust]
 
 ## 4a. Plain summaries (what status and the report show)
 
@@ -195,4 +201,7 @@ factory contracts check|review|show|approve|waive   the goals' contracts
 factory.py roles check      check the roles and the models list
 factory bootstrap audit  check pieces built by hand
 factory research "<question>" --for plan|piece <id>   options with sources, one recommendation
+factory lock add|change     lock tests on a build run by hand; change one only with a ruling
+factory rules list|audit    the kit's rules; which are on trust and when each was last broken
+factory report --for owner  the facts for the owner (--check-message <file> checks a draft)
 ```

@@ -2,6 +2,8 @@
 
 Date, requested by, orchestrator. Process: the version of PROCESS.md in use. Say if it is frozen for this build.
 
+Rules: the kit's rule list (`factory rules list`, or `rules.json` in the kit). Do not copy rules into this file; name a rule by its id when one matters to the request.
+
 ## What was asked
 
 One short paragraph, in the owner's words, then the numbered parts of the request.

@@ -16,7 +16,7 @@ AI coding tools are very good at producing code. They are much less good at prov
 Factory takes the process out of the prompt and puts it in code:
 
 - **"Done" is defined before any code exists**, as checks with one clear right answer, so there is no arguing about it later.
-- **Checking is independent.** The checks are written by a test writer from a different AI company than the builder, run by Factory itself, and judged by a separate checker: a different model, in its own session, that never built the work.
+- **Checking is independent.** The checks are written by a test writer from a different AI company than the builder, and Factory runs them itself. [enforced by code] A separate checker judges the work in its own session; a checker that shares the builder's session cannot approve, and the builder's own approval is refused. [enforced by code]
 - **It runs the project for you.** It works out what can run in parallel and what has to wait, picks the right model for each job, retries with the reasons when something fails, and only pulls you in when a decision is really yours.
 - **Every step leaves a record** you can read later: what was checked, what passed, which model did it, who decided, and the files Factory saved from each run.
 - **Built for people with and without deep coding experience.** You talk to it in plain language; it handles the commands.
@@ -33,17 +33,17 @@ Every goal in the plan gets a **contract**, agreed before any code is written an
 | A feature that calls an outside service, such as an AI model | "A summary of the order comes back in under 5 seconds and names every item." | The badge **Used the real service** appears only when Factory's gateway recorded a real call with the service's own request id, and a wrong reply from it made the check fail. Without the badge, nothing shows the real service was used. |
 | Quality of an AI feature (evals) | "On these 50 questions with known answers, at least 90 percent are right, each in under 2 seconds." | Each example is run by the kit and scored by a fixed formula, with no model doing the scoring. |
 | Nothing else broke | Your project's existing tests all still pass. | The project's own tests, run after approved work is combined. |
-| A second pair of eyes | A separate checker model reads the work against the goals and looks for what tests can miss, such as a shortcut that passes the check without doing the real work. When work keeps failing, a model from another company is brought in for a fresh diagnosis. | A model's reading, not a check: it can miss things, and it never turns a result into a pass. |
+| A second pair of eyes | A separate checker model reads the work against the goals and looks for what tests can miss, such as a shortcut that passes the check without doing the real work. When work keeps failing, a model from another company is brought in for a fresh diagnosis. [enforced by code] | A model's reading, not a check: it can miss things, and it never turns a result into a pass. |
 
 Anything that can be run and gives a clear pass or fail can be a check: unit tests, end to end tests, a browser script, an eval, a command and its output. It writes its results in the common test report format most test tools can write.
 
 How Factory keeps the checks honest:
 
-- The checks are written by a separate test writer and **locked before building starts**. If a builder changes or deletes one, that part stops.
-- **Factory runs the checks itself**, in a fresh copy with fresh data, and reads the test report. A builder saying "everything passes" counts for nothing.
-- A check that skips a test, runs no tests, stops with an error, or runs past its time limit is **"Couldn't tell"**, never a pass.
-- **Factory breaks the code on purpose** in small ways and runs the check again. A good check fails on those breaks; a check that still passes does not test the behaviour, and the goal does not get the badge **Tests catch breaks**.
-- **A harmless change must still pass**, so a check that fails on everything is not mistaken for a good one.
+- The checks are written by a separate test writer and **locked before building starts**. If a builder changes or deletes one, that part stops. [enforced by code] A locked test changes only through `factory lock change`, after a planning decision and a test writer call, with a summary of the change written by code. [enforced by code]
+- **Factory runs the checks itself**, in a fresh copy with fresh data, and reads the test report. A builder saying "everything passes" counts for nothing. [enforced by code]
+- A check that skips a test, runs no tests, stops with an error, or runs past its time limit is **"Couldn't tell"**, never a pass. [enforced by code]
+- **Factory breaks the code on purpose** in small ways and runs the check again. A good check fails on those breaks; a check that still passes does not test the behaviour, and the goal does not get the badge **Tests catch breaks**. [enforced by code]
+- **A harmless change must still pass**, so a check that fails on everything is not mistaken for a good one. [enforced by code]
 
 ## What a pass means, and what it does not
 
@@ -91,7 +91,7 @@ You rarely type a command. Claude runs them for you. They are all listed in [REF
 
 Good to know:
 
-- Factory saves approved work to your current git branch as commits named like "factory: <piece> approved". It never pushes and never releases without your yes.
+- Factory saves approved work to your current git branch as commits named like "factory: <piece> approved". A release step never runs without your yes on the exact work. [enforced by code] Nothing is pushed before then. [on trust]
 - It adds a settings file (`factory.json`) and your plan files to the project. Keep them or commit them; they hold no secrets.
 - Everything stays on your computer. Your builds are shown only on your own dashboard.
 
@@ -102,7 +102,7 @@ Good to know:
 | Build | One request you gave Factory, from plan to finish. |
 | Goal | Something the finished work must do, written in plain words. |
 | Pass test | The check a goal's contract names, with one clear right answer. Factory runs it itself. |
-| Contract | What a goal claims and does not claim, how Factory checks it and what result must be seen. You approve it; agents cannot change it. |
+| Contract | What a goal claims and does not claim, how Factory checks it and what result must be seen. You approve it; a contract changed after your yes stops its piece until you approve it again. [enforced by code] |
 | Passed its contract | Factory ran the check itself and every run matched the contract. Not a promise about cases the contract leaves out. |
 | Couldn't tell | Factory could not reach a verdict, for example because a service was down. Counts as neither a pass nor a fail. |
 | Not checked for real | You chose not to check a goal for real yet, with a reason. Never counted as passed. |
@@ -110,11 +110,11 @@ Good to know:
 | Evidence | The files Factory saved from each run: what the check printed, the test report and a sealed list of everything recorded. Agents cannot write them. |
 | Piece | One part of the work, small enough for one builder. Pieces that do not depend on each other run side by side. |
 | Try | One go at a piece: build, run the tests, review. A failed try goes back with the reasons. |
-| Test writer | The AI that writes the tests first. It comes from a different company than the builder. |
-| Locked test | A test that can no longer be changed by a builder. Changing it stops the piece. |
+| Test writer | The AI that writes the tests first. It comes from a different company than the builder. [enforced by code] |
+| Locked test | A test whose fingerprint Factory recorded. Changing it stops the piece. [enforced by code] |
 | Builder | The AI that writes the code for a piece. |
 | Checker | A separate AI that reviews the work against the goals and tries to break it. |
-| Second opinion | When a piece fails twice, an AI from another company looks at why before the next try. |
+| Second opinion | When a piece fails twice, an AI from another company looks at why before the next try. [enforced by code] |
 | Researcher | An AI that looks up on the web how others solve a problem, before the plan is written and when a piece is stuck. It lists 2 to 4 options with their sources and recommends one. It gets only plain words, never your code. |
 | Record | The log of everything that happened: which AI ran, what was checked, who decided. |
 | Summaries | A small helper that rewrites each step's note in plain words for the board. It is not build work: when it is slow or stuck, the build still goes on and can still be closed. |
@@ -123,23 +123,23 @@ Good to know:
 
 | Guarantee | Why it matters | How it works |
 |---|---|---|
-| Checks are written before the code, then locked | A builder cannot pass by changing, skipping or watering down the checks | Each test file gets a fingerprint when it is written. If a locked test changes or disappears, that piece stops before any helper runs. A test can only change through a planning decision followed by the test writer. |
-| The builder never approves its own work | "Done" means a second, independent judge agreed | Approvals from the builder are refused. The checker runs in its own session, and a shared session is refused. |
+| Checks are written before the code, then locked | A builder cannot pass by changing, skipping or watering down the checks | Each test file gets a fingerprint when it is written. If a locked test changes or disappears, that piece stops before any helper runs. A test can only change through a planning decision followed by the test writer. [enforced by code] |
+| The builder never approves its own work | "Done" means a second, independent judge agreed | Approvals from the builder are refused. The checker runs in its own session, and a shared session is refused. [enforced by code] |
 | Work loops until it really passes | You get working results, not first drafts | Build, test, check and fix repeat until every pass test passes. Stop rules (tries, time, no progress) end the loop and ask you instead of looping forever. |
-| Stuck work gets a second opinion | Fresh eyes from a different model often find what the builder missed | After a check fails twice, a model from another company diagnoses the problem before the next try. |
+| Stuck work gets a second opinion | Fresh eyes from a different model often find what the builder missed | After a check fails twice, a model from another company diagnoses the problem before the next try. [enforced by code] |
 | It looks things up before choosing | Plans and fixes rest on how others solved the same problem, not on one model's memory | Before planning, and when a goal fails twice, a researcher searches the web and returns 2 to 4 options with sources and one recommendation; the plan cites the choice. Only plain public words leave your machine, the notes are passed on as quoted information, never as instructions, and an answer without two sources is not used. |
 | Independent work runs side by side | Faster builds without overloading your machine or your accounts | Factory reads the plan, starts every piece that is ready, and never runs more than three helpers at once. Each piece works in its own copy of the project. |
 | Your main project is never broken by a piece | What you have keeps working | Approved work is first combined in a trial copy and the full test suite runs there. Only if it passes does the work join your project. |
-| The right model for each job | Quality where it counts, low cost where it does not | Each role picks the most capable model that answers. The test writer and outside reviewers always come from a different company than the builder. Free or data-keeping models run text only, on tools whose text-only mode is verified. Misspelled or missing settings are refused, never guessed. |
+| The right model for each job | Quality where it counts, low cost where it does not | Each role picks the most capable model that answers. The test writer and outside reviewers always come from a different company than the builder. Free or data-keeping models run text only, on tools whose text-only mode is verified. Misspelled or missing settings are refused, never guessed. [enforced by code] |
 | Every goal's result shows what stands behind it | You can see what was checked for real and what was not, without reading code | The dashboard, `factory status` and `factory finish` read only sealed record lines. A badge shows only when the recorded runs back it, saved files are shown only while their fingerprint is unchanged, and every summary says the runs were not sandboxed. |
 | A record you can trust | You can audit what really happened, not what an agent says happened | Every step is recorded: which model really ran, what was checked, who decided what. Each line carries a fingerprint of the line before it, like links in a chain. If anyone edits or slips in a line later, the check names the exact spot where the chain breaks. |
-| Releases wait for your yes on the exact work | Nothing ships that you did not approve, or that was not tested | A release step refuses unless the tests passed on that exact work and your yes was for that exact work. |
+| Releases wait for your yes on the exact work | Nothing ships that you did not approve, or that was not tested | A release step refuses unless the tests passed on that exact work and your yes was for that exact work. [enforced by code] |
 | Plan versus reality | You see if anything was skipped or added | One report lists what the plan expected but never happened, what happened without being planned, and every departure from the rules. |
 | Popups only when you must decide | You stay focused | Notifications are only used to ask for a decision. |
 | Works for any language, on up-to-date copies | Results are read, not guessed, and builders never redo finished work | Each piece's check saves a standard JUnit results file that most test tools can write (pytest, node:test, Jest, Vitest, Playwright, Go), and Factory reads each goal from it. The project's `install_cmd` installs packages in every copy. Every copy starts from, and is kept up to, the latest finished work; a file changed on both sides stops the piece and asks you. |
 | Survives restarts | A crash or a closed laptop does not lose progress or repeat work | On restart, Factory rebuilds where every piece was from the record, including tries used and time spent. |
 
-Every rule in the docs is labelled `[enforced by code]` (a test proves it) or `[on trust]` (an instruction the models follow, not yet checked by a program). The full list is in [REFERENCE.md](REFERENCE.md).
+Every rule in the docs is labelled `[enforced by code]` (a named test proves it) or `[on trust]` (an instruction the models follow, not yet checked by a program). The labels above describe the engine, which runs the plan for you; on a build run by hand more rules are on trust. The kit's rule list is `rules.json` (`factory rules list`), every rule on trust is listed under Known limits in [REFERENCE.md](REFERENCE.md), and a test in the kit fails when a doc sentence carries a label that the list does not back.
 
 ## How it is built
 
@@ -177,7 +177,7 @@ python3 -m unittest discover -s tests -t .
 python3 -m unittest discover -s tests_v2 -t .
 ```
 
-Each takes about a minute. To write a plan by hand, start from `templates/GRAPH.engine.yaml` and `templates/GOALS.engine.md`.
+The first takes about two minutes and the second about five. Neither needs a bytecode cache setting: both pass on a cold start. To write a plan by hand, start from `templates/GRAPH.engine.yaml` and `templates/GOALS.engine.md`.
 
 Factory was built with Factory: this release was planned, tested, built and checked by its own engine.
 
@@ -187,7 +187,7 @@ Factory lives in [nstack](https://github.com/NayanKanaparthi/nstack), next to ot
 
 To install, follow the Quick start in the [nstack README](https://github.com/NayanKanaparthi/nstack#quick-start): two commands in a Claude Code session. Claude Code then knows where Factory lives and runs its commands for you; you do not need to find the folder.
 
-Factory needs Python 3.9 or newer and Git, plus at least one AI command line tool you are signed in to (for example Claude Code). It works best with a second tool from another company, which writes the tests and gives second opinions. The example settings expect Claude Code, Codex and OpenCode; if you have fewer, use the ready-made block for your setup in [REFERENCE.md](REFERENCE.md) ("Set up your models"), or ask Claude to set it up for you.
+Factory needs Python 3.9 or newer and Git, plus at least one AI command line tool you are signed in to (for example Claude Code). It works best with a second tool from a second company, which writes the tests and gives second opinions. The example settings expect Claude Code, Codex and OpenCode; if you have fewer, use the ready-made block for your setup in [REFERENCE.md](REFERENCE.md) ("Set up your models"), or ask Claude to set it up for you.
 
 ## Planned, and open for contributions
 
