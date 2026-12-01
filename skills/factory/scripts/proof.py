@@ -601,7 +601,8 @@ class _Gate(object):
                                              repo=self.repo, build_dir=self.build_dir, settings=self.settings,
                                              record=False, infra_check=infra if services else None,
                                              gateway_lines=lines_of if services else None, run_id=run_id,
-                                             protected=self.owned + self.tests)
+                                             protected=self.owned + self.tests, owned=self.owned,
+                                             tests=self.tests)
         finally:
             if proc is not None:
                 gateway.stop(proc)

@@ -250,8 +250,12 @@ def _probe_cloud(cfg, runner, model):
             if box is not None:
                 cmd, _had = sandbox.codex_own_sandbox(cmd)
                 cmd = box.wrap(cmd)
-                env = sandbox.agent_env(cfg, runner, agent_tmp)
-            result = _run(cmd, limit, cwd=workdir, env=env)
+                env = sandbox.agent_env(cfg, runner, agent_tmp, box=box)
+            try:
+                result = _run(cmd, limit, cwd=workdir, env=env)
+            finally:
+                if box is not None:
+                    box.close()  # stops the agent's proxy (red team 8, H2)
         finally:
             shutil.rmtree(agent_tmp, ignore_errors=True)
     seconds = time.monotonic() - started

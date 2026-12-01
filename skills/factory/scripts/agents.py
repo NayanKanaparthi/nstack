@@ -653,7 +653,8 @@ def _execute(build, spec, finalize=None):
                 command = box.wrap_command(command) if shell else box.wrap(command)
                 shell = False
                 # red team 6, H5: a scrubbed environment, never the owner's keys or agent sockets
-                env = sandbox.agent_env(cfg, program, agent_tmp)
+                # red team 8, H2: and only the proxy its sandbox lets it reach (Factory's agent proxy, or the owner's)
+                env = sandbox.agent_env(cfg, program, agent_tmp, box=box)
             process = subprocess.Popen(
                 command, shell=shell, cwd=spec.get("cwd"), env=env,
                 stdin=subprocess.PIPE if feed else subprocess.DEVNULL,

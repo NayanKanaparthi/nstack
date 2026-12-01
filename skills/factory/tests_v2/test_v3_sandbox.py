@@ -570,11 +570,20 @@ class RealAgentsSignIn(Root):
         if not shutil.which(argv[0]):
             self.skipTest("%s is not installed" % argv[0])
         box = sandbox.for_agent({}, self.build, str(self.copy), str(self.tmp), program)
+        self.addCleanup(box.close)
         argv, _had = sandbox.codex_own_sandbox(argv)
         # as Factory starts it (red team 6, H5): the scrubbed environment, and for codex only its three
-        # ~/.codex entries (sandbox.AGENT_PROGRAMS)
-        return subprocess.run(box.wrap(argv), cwd=str(self.copy), input=text, capture_output=True, text=True,
-                              timeout=240, env=sandbox.agent_env({}, program, str(self.tmp)))
+        # ~/.codex entries (sandbox.AGENT_PROGRAMS); red team 8, H2: no direct connection, only Factory's agent proxy
+        done = subprocess.run(box.wrap(argv), cwd=str(self.copy), input=text, capture_output=True, text=True,
+                              timeout=240, env=sandbox.agent_env({}, program, str(self.tmp), box=box))
+        self.assertIsNotNone(box.proxy)
+        self.assertIn('(deny network-outbound (remote ip "*:*"))', box.profile)
+        if done.returncode == 0:
+            # it reached its model provider through Factory's agent proxy, the only way out its sandbox leaves
+            self.assertTrue(box.proxy.opened, "the agent answered without a tunnel through Factory's agent proxy")
+            sys.stderr.write("\n%s went through Factory's agent proxy to: %s\n" % (program, ", ".join(
+                sorted(set(box.proxy.opened)))))
+        return done
 
     def test_claude_signs_in_and_answers(self):
         done = self.run_agent("claude", ["claude", "-p", "--setting-sources", "project,local", "--model", "haiku",

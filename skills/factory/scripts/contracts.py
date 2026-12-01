@@ -1422,8 +1422,12 @@ def _cmd_run(args):
     except (OSError, ValueError, AttributeError):
         pass
     cfg = lib.lenient_config(repo)
+    # red team 8, H1: the piece that owns this goal, from the plan: its files are protected during setup, and the
+    # check may not read the ones that are not the goal's subject.files
+    piece = next((p for p in plan_pieces(folder) if args.goal in (p.get("criteria") or [])), None) or {}
+    owned, tests = list(piece.get("owns_files") or []), list(piece.get("test_files") or [])
     result = runner.run_contract(item, args.commit, args.mode, {}, None, repo=repo, build_dir=build.dir,
-                                 settings=cfg)
+                                 settings=cfg, protected=owned + tests, owned=owned, tests=tests)
     if args.json:
         print(json.dumps(result, sort_keys=True, default=str))
     else:

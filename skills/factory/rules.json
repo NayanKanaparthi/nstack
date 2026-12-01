@@ -270,9 +270,9 @@
     {
       "id": "check-runtime-loads",
       "status": "on trust",
-      "text": "Code a check loads at run time from outside its check folder and locked files (a dynamic import, a plugin, an installed package, another program it starts) is not locked either; Factory cannot see it.",
+      "text": "Code a check loads at run time from the system, the language runtime, the dependency folders or files no piece owns is not locked, and Factory cannot see what it does.",
       "claims": [
-        "Code a check loads at run time from outside its check folder and locked files (a dynamic import, a plugin, an installed package, another program it starts) is not locked either; Factory cannot see it."
+        "Code a check loads at run time from the system, the language runtime, the dependency folders or files no piece owns is not locked, and Factory cannot see what it does."
       ]
     },
     {
@@ -1067,7 +1067,8 @@
         "test_output_dirs_must_be_folders_inside_the_project",
         "test_a_copy_that_differs_from_the_commits_bytes_is_refused",
         "test_an_install_that_changes_the_lockfile_is_refused",
-        "test_control_dependencies_are_kept_sealed_and_named_by_the_pass"
+        "test_control_dependencies_are_kept_sealed_and_named_by_the_pass",
+        "test_setup_output_changed_after_it_was_sealed_is_couldnt_tell"
       ],
       "claims": [
         "Each contract run checks its own install, build and setup steps by the same rule: a change, removal or mode change of a tracked file, or a change to an owned, test, check or confirm file, stops that run with a plain reason.",
@@ -1075,7 +1076,7 @@
         "In each contract run, Factory reads the commit's file list from the project's own git (never the copy's `.git`) and hashes every file before the install; an install, build or setup step that changes, removes or re-modes a tracked file, changes the copy's link to git, touches an owned, test, check or confirm file, adds a file outside the dependency and build output folders (node_modules, .venv, venv, dist, build, __pycache__, target, and the contract's `subject.output_dirs`), leaves code (an executable file or a file named like code) outside node_modules, .venv and venv or a link that points outside its output folder, changes a dependency lockfile, or leaves a Python or Node start-up file in the run's own HOME stops the run, and the fresh copy must match the commit's git objects byte for byte before any of them runs.",
         "Dependency and build output in those folders is part of what was tested but is not merged: Factory records it by manifest, the path, sha256, mode and link target of every file, in the run's sealed evidence, and a pass names that manifest.",
         "In each contract run Factory reads the commit's file list and every file's git object from the project's own git, never from the copy's `.git`, compares the fresh copy with them byte for byte and mode for mode (a checkout filter that changed a file stops the run) and hashes every file before the install; after each install, build and setup step every tracked file must be unchanged (content, mode, link), the copy's link to git unchanged, the dependency lockfiles unchanged, every new file inside a dependency or build output folder (node_modules, .venv, venv, dist, build, __pycache__ and target at any depth, plus the contract's `subject.output_dirs`), and no Python or Node start-up file (a .pth file, sitecustomize.py, usercustomize.py, ~/.node_modules) left in the run's own HOME, or the run stops, so the tracked files tested are the recorded commit's, byte for byte.",
-        "The dependency and build output in those folders, and what the steps left in the run's HOME, are part of what was tested but are not merged: Factory records them by manifest, the path, sha256, mode and link target of every file with the sha256 of each dependency lockfile, in `setup-output.json` in the run's evidence, sealed through the run's manifest; the run's record line names that manifest and the lockfiles, and a pass with setup output says it was tested with the commit plus that manifest."
+        "The dependency and build output in those folders, and what the steps left in the run's HOME, are part of what was tested but are not merged: Factory records them by manifest, the path, sha256, mode and link target of every file with the sha256 of each dependency lockfile, in `setup-output.json` in the run's evidence, sealed through the run's manifest; the run's record line names that manifest and the lockfiles, and a pass with setup output says it was tested with the commit plus that manifest; that output is hashed again right before the check starts, right after it ends and after the confirmation, so a file in it changed, removed or added since it was sealed (new files in the test runners' cache folders .cache, .vite and .vitest apart) makes the run \"Couldn't tell\" and the manifest names what was really tested."
       ]
     },
     {
@@ -1105,7 +1106,7 @@
         "test_control_an_honest_app_writes_its_data_and_temp_and_the_check_passes"
       ],
       "claims": [
-        "A started app that tries to write the copy, the run's HOME, the setup or check folders or the check's results is stopped at once by the sandbox, and the run is \"Couldn't tell\".",
+        "A started app that tries to write the copy, the run's HOME, the setup or check folders or the check's results by their own paths is stopped at once by the sandbox, and the run is \"Couldn't tell\".",
         "Every locked file (the check and confirmation files, the check folder, the test runner's settings, the dependency manifests and the piece's own files and tests) is hashed again right before the check starts, right after it ends and after the confirmation, and any change makes the run \"Couldn't tell\", with the sandbox on or off."
       ]
     },
@@ -1164,7 +1165,7 @@
         "Nothing inside the sandbox can stop or signal Factory or your other programs.",
         "So an agent cannot read the record key, add a sealed line to the record, approve a contract with `factory contracts approve`, or edit a message in the outbox, and a project check cannot read the build folder or the gateway's key.",
         "Agents cannot read or change the Factory home or the build folder, so never ask an agent to run `factory` commands; you run them.",
-        "Agents: the same denials, except the exact files their own program needs to sign in; writing only in the folder they work in (never its `.git`) and their own temporary folder; network open to other computers, sockets in your home folder closed; no signals outside.",
+        "Agents: the same denials, except the exact files their own program needs to sign in; writing only in the folder they work in (never its `.git`) and their own temporary folder; no direct network connection, only Factory's agent proxy to public addresses (or the proxy you list in `sandbox.agent_proxy`), sockets in your home folder closed; no signals outside.",
         "An agent's own program may read the files it needs to sign in, and never write the files that hold its settings or standing instructions.",
         "Project commands cannot reach the internet: on this computer they reach only their own run's app, spare ports, gateway and proxy, never ports 4242 and 7878, plus the hosts you approve, over https through Factory's proxy.",
         "On macOS every agent run (`factory run`, the driver's builders, test writers and checkers, reviewers, the researcher, summaries, preflight's model probes) and every command that runs the project's code (installs, builds, piece checks, the fast tests, every `factory step` except release steps, eval runs and eval measures, `factory run --kind command`, bootstrap's engine-test runs, and every command of a contract run: install, build, setup, start, ready, check and confirm) start inside `/usr/bin/sandbox-exec` with rules Factory writes for that one command (`scripts/sandbox.py`).",
@@ -1213,12 +1214,16 @@
         "test_a_message_whose_facts_changed_after_it_was_written_is_refused",
         "test_control_the_message_is_shown_while_its_facts_hold",
         "test_a_message_line_without_a_facts_fingerprint_is_refused",
-        "test_the_check_and_the_whole_write_happen_under_a_shared_record_lock"
+        "test_the_check_and_the_whole_write_happen_under_a_shared_record_lock",
+        "test_the_direct_report_reads_the_record_and_the_goals_under_one_shared_lock",
+        "test_a_new_message_is_printed_only_through_verified_message_under_the_lock",
+        "test_a_line_added_between_writing_and_printing_keeps_the_stale_message_from_the_owner"
       ],
       "claims": [
         "Read each one right before sending with `factory report --show-message <file>`: it prints the message only when its fingerprint is still the one on its sealed record line and the facts it was written from still hold, and refuses a message changed after Factory wrote it or one whose facts changed since (a later failed check, a reopened call, a changed result).",
         "It prints the message only when every line of the record is sealed, the chain and its anchor are whole, the file's fingerprint is the one on its sealed `owner_message` line, and the facts recomputed now have the fingerprint that line sealed (`facts_sha256`); a message changed after Factory wrote it, one no sealed line names, or one whose facts changed since it was written (\"the facts changed since this message was written\") is refused and nothing is printed.",
-        "It holds a shared lock on the record from that check through the last byte it prints, so no line can be added to the record in between."
+        "It holds a shared lock on the record from that check through the last byte it prints, so no line can be added to the record in between.",
+        "Every direct report is computed under a shared lock on the record, so its facts and goal results come from one view of it, and the new message is printed only through the check `--show-message` makes, under that lock again, so a line added after the facts were read keeps it from being shown."
       ]
     },
     {
@@ -1388,15 +1393,51 @@
     {
       "id": "sandbox-agent-no-loopback",
       "status": "enforced",
-      "text": "Agents reach no port on this computer except a local model server, the owner's local web proxy and the ports the owner lists, so a token read from a run's programs cannot be used against its gateway or proxy.",
+      "text": "Agents connect nowhere directly: only Factory's agent proxy, which refuses this computer's own addresses and every loopback, private and link-local address, a local model server, an owner-listed proxy and the ports the owner lists, so a token read from a run's programs cannot be used against its gateway, proxy or app.",
       "claims": [
-        "Agents cannot reach any port on this computer except a local model server (Ollama's 11434), a local web proxy your `HTTPS_PROXY` names and the ports you list in `sandbox.agent_ports`, so an agent that reads a run's token from that run's programs still cannot use its gateway or proxy.",
-        "No port on this computer is open to an agent except a local model server (Ollama's 11434), a local web proxy your `HTTPS_PROXY` names and the ports you list in `sandbox.agent_ports`, never ports 4242 and 7878, so an agent that reads a run's token from that run's programs still cannot use its gateway or proxy, or reach a contract run's app."
+        "Agents cannot connect anywhere directly: they reach the internet only through Factory's agent proxy, which refuses this computer's own addresses and every loopback, private and link-local address, and on this computer only a local model server (Ollama's 11434), a proxy you list in `sandbox.agent_proxy` and the ports you list in `sandbox.agent_ports`, so an agent that reads a run's token from that run's programs still cannot use its gateway or proxy.",
+        "No port on this computer is open to an agent except a local model server (Ollama's 11434), its own Factory agent proxy, a proxy on this computer you list in `sandbox.agent_proxy` and the ports you list in `sandbox.agent_ports`, never ports 4242 and 7878, and no other address is open to it directly, so an agent that reads a run's token from that run's programs still cannot use its gateway or proxy, or reach a contract run's app through any address of this computer.",
+        "Seatbelt names no address but localhost and every address, so the private, link-local and loopback ranges are closed through the proxy instead: Factory's agent proxy opens a tunnel only to a public address, and refuses this computer's own addresses (read from its network interfaces, IPv4 and IPv6, with 0.0.0.0 and ::) and every loopback, private, link-local, shared or reserved address, whatever name leads there, and connects only to the address it checked; Factory's proxy for project commands refuses an approved host with such an address the same way."
       ],
       "tests": [
         "test_an_agent_with_a_stolen_token_cannot_use_the_runs_gateway_or_proxy",
         "test_an_agent_cannot_reach_any_run_port_on_this_computer",
-        "test_control_an_agent_still_reaches_a_local_port_the_owner_allows"
+        "test_control_an_agent_still_reaches_a_local_port_the_owner_allows",
+        "test_an_agent_cannot_reach_an_app_on_this_computers_own_address",
+        "test_an_agent_cannot_reach_this_computer_through_the_any_addresses",
+        "test_an_agent_cannot_connect_directly_to_a_private_or_link_local_address",
+        "test_a_local_proxy_named_only_in_the_environment_is_not_opened",
+        "test_control_a_proxy_the_owner_lists_in_the_machine_settings_is_used",
+        "test_control_an_agent_reaches_factorys_own_proxy_and_its_local_model_server_port",
+        "test_factorys_agent_proxy_refuses_every_local_and_private_destination",
+        "test_the_projects_host_proxy_refuses_an_approved_host_that_is_local"
+      ]
+    },
+    {
+      "id": "check-reads-only-what-is-under-test",
+      "status": "enforced",
+      "text": "With the sandbox on, a contract run's check cannot read the files its piece owns that are not the goal's subject.files, so a builder-owned helper outside the code under test cannot decide the result.",
+      "claims": [
+        "With the sandbox on, the check of a contract that names `subject.files` cannot read the other files its piece owns: a Seatbelt rule in the check's own profile refuses them, so a helper the builder owns that is not the code under test cannot decide the result, while the check folder, the locked files, the piece's tests, the subject files, the dependency folders, the language runtime and the system stay readable."
+      ],
+      "tests": [
+        "test_a_builder_owned_helper_outside_subject_files_cannot_decide_the_check",
+        "test_the_check_profile_denies_reading_the_helper_with_a_real_seatbelt_rule",
+        "test_control_a_helper_named_in_subject_files_is_read_and_honest_work_passes",
+        "test_control_without_subject_files_every_owned_file_is_under_test"
+      ]
+    },
+    {
+      "id": "contract-run-one-name-per-file",
+      "status": "enforced",
+      "text": "In a contract run every file in the copy, the data folder, the run's HOME and the results folder has one name: a hard link, the same file twice by device and inode, a locked file replaced by another, or a replaced folder stops the run, after every setup step and before and after the check.",
+      "claims": [
+        "The sandbox goes by path, and one file can have two names (a hard link), so after every install, build and setup step, right before the check, right after it and after the confirmation, a file in the copy, the data folder, the run's HOME or the results folder with more than one name, the same file (device and inode) found twice across those folders, a locked file replaced by another file with the same bytes, or one of those folders replaced makes the run \"Couldn't tell\", with the sandbox on or off."
+      ],
+      "tests": [
+        "test_a_locked_helper_hard_linked_into_the_data_folder_and_edited_by_the_app_never_passes",
+        "test_two_names_for_one_file_across_the_runs_folders_are_refused",
+        "test_control_honest_dependencies_and_an_honest_app_still_pass"
       ]
     }
   ]

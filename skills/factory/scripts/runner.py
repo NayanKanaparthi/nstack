@@ -17,7 +17,9 @@ Every command of a run starts inside Factory's macOS sandbox when it is on (sand
 Factory home, the build folder, key files or private folders, writes only in the run's own folder, and
 reaches only this computer and approved hosts. With the sandbox on and unusable, no command runs. The started
 app cannot write the copy, the check's files or its results, and every locked file is hashed again right
-before and after the check (red team 7, C2). The fresh copy is compared with git's own bytes, and setup output
+before and after the check (red team 7, C2). Every file in the copy, the data folder, HOME and the results has one
+name (no hard link, no file twice by device and inode), the sealed setup output is hashed again around the check,
+and the check cannot read the piece's files that are not the goal's subject.files (red team 8, C1 and H1). The fresh copy is compared with git's own bytes, and setup output
 may hold code only in the dependency folders, sealed by manifest and named by a pass (red team 7, C3).
 Known limits, said plainly in every result: the run is on this computer, as your own user unless run_as is
 set; a process that leaves its process group (setsid, a daemon) is not stopped.
@@ -75,6 +77,9 @@ CODE_SUFFIXES = (".py", ".pyc", ".pyo", ".pyd", ".pth", ".so", ".dylib", ".dll",
                  ".sh", ".bash", ".zsh", ".lua")
 # the caches a check may leave in its own folder while it runs (never read back: byte code goes elsewhere)
 CHECK_CACHES = ("__pycache__", ".pytest_cache")
+# red team 8, C1: cache folders a test runner may write inside the dependency folders while the check runs
+# (vitest and babel); new files there are not counted as a change to the sealed setup output
+OUTPUT_CACHES = (".cache", ".vite", ".vitest")
 SUDO = "/usr/bin/sudo"
 
 
@@ -468,6 +473,40 @@ def disk_state(top, skip_git=False):
     return out
 
 
+def alias_problem(folders):
+    """Red team 8, C1: None, or a plain reason when one file in the run's folders has two names. `folders` is
+    [(label, path)]. Any regular file whose link count is not one (a hard link: the same bytes reachable through
+    a second path, perhaps in a folder another part of the run may write) is refused, and every file and folder
+    is identified by device and inode, so the same one found twice across the folders is refused as well."""
+    seen = {}
+    for label, top in folders:
+        top = str(top)
+        try:
+            info = os.lstat(top)
+        except OSError:
+            continue
+        entries = [(top, info)]
+        for here, dirs, files in os.walk(top):
+            for name in dirs + files:
+                path = os.path.join(here, name)
+                try:
+                    entries.append((path, os.lstat(path)))
+                except OSError:
+                    continue
+        for path, info in entries:
+            shown = ("%s in %s" % (os.path.relpath(path, top), label)) if path != top else label
+            if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+                return ("%s is a hard link (%d names for one file): through a second name, perhaps in a folder "
+                        "another part of the run may write, it could be changed between Factory's checks"
+                        % (shown.replace(os.sep, "/"), info.st_nlink))
+            ident = (info.st_dev, info.st_ino)
+            if ident in seen and seen[ident] != shown:
+                return ("%s and %s are the same file (one device and inode), so a change through one name changes "
+                        "the other" % (seen[ident].replace(os.sep, "/"), shown.replace(os.sep, "/")))
+            seen[ident] = shown
+    return None
+
+
 def in_output_dirs(name, dirs):
     """True when the project path `name` is inside one of the output folders (contracts.output_dirs_of)."""
     parts = name.split("/")
@@ -627,6 +666,11 @@ class _Run(object):
         self.boxes = {}
         self.locked = None
         self.lockfiles_changed = None
+        self.folder_ids = None
+        self.before_setup = None
+        self.owned = []
+        self.tests = []
+        self.closed_reads = []
 
     # -- folders and environment -------------------------------------------
 
@@ -673,13 +717,64 @@ class _Run(object):
                     "app": self.box.variant(own("data", "app-tmp"), trap, "the started app"),
                     # the check writes its fresh results and its own TMPDIR; the locked files are hashed again
                     # before and after it, and it may leave caches in the copy (never read back)
-                    "check": self.box.variant([self.copy, self.results.parent] + own("home", "data", "check-tmp"),
-                                              [], "the contract's check"),
+                    "check": self.box.variant(self.check_write(), [], "the contract's check"),
                     "confirm": self.box.variant(own("data", "confirm-tmp"), [self.copy, self.results.parent]
                                                 + own("home", "tmp", "logs", "check-tmp"), "the confirmation"),
                 }
         except sandbox.SandboxError as exc:
             raise RunProblem(str(exc))
+
+    def check_write(self):
+        """Where the check may write: the copy (its caches), its fresh results folder, HOME, data and its TMPDIR."""
+        return [self.copy, self.results.parent] + [self.root / n for n in ("home", "data", "check-tmp")]
+
+    def closed_read_files(self):
+        """Red team 8, H1: the files the piece owns that are not the code under test, as project paths. The check
+        may not read them, so a helper the builder owns cannot decide the result. The code under test is the
+        goal's subject.files; without subject.files every file the piece owns is under test and nothing is
+        closed. The piece's test files, the check folder and every locked file stay readable."""
+        from contracts import DEPENDENCY_DIRS, _owned_by, check_dir_of, contract_files
+        subject = (self.contract.get("subject") or {}) if isinstance(self.contract, dict) else {}
+        clean = lambda v: (v[2:] if v.startswith("./") else v).rstrip("/")  # noqa: E731
+        under = [clean(f) for f in subject.get("files") or [] if isinstance(f, str) and f.strip()]
+        owned = [clean(f) for f in self.owned if isinstance(f, str) and f.strip()]
+        if not owned or not under:
+            return []
+        tests = [clean(f) for f in self.tests if isinstance(f, str) and f.strip()]
+        keep = set(contract_files(self.contract, self.copy))
+        folder = check_dir_of(self.contract)
+        top = str(self.copy)
+        out = []
+        for here, dirs, files in os.walk(top):
+            dirs[:] = sorted(d for d in dirs if not (here == top and d == ".git") and d not in DEPENDENCY_DIRS)
+            for name in sorted(files):
+                path = os.path.join(here, name)
+                if os.path.islink(path) or not os.path.isfile(path):
+                    continue
+                rel = os.path.relpath(path, top).replace(os.sep, "/")
+                if not _owned_by(owned, rel) or _owned_by(under, rel) or _owned_by(tests, rel) or rel in keep \
+                        or (folder and rel.startswith(folder + "/")):
+                    continue
+                out.append(rel)
+        return out
+
+    def close_check_reads(self):
+        """Red team 8, H1: the check's own sandbox profile, made once setup is done: the same writes as before,
+        and no reading of the piece's files that are not under test (closed_read_files), by a Seatbelt rule."""
+        self.closed_reads = self.closed_read_files()
+        box = getattr(self, "box", None)
+        if box is None or not self.closed_reads:
+            return
+        import sandbox
+        try:
+            check = box.variant(self.check_write(), [], "the contract's check",
+                                deny_read=[self.copy / name for name in self.closed_reads])
+        except sandbox.SandboxError as exc:
+            raise RunProblem(str(exc))
+        old = self.boxes.get("check")
+        self.boxes["check"] = check
+        if old is not None and old is not box:
+            old.close()
 
     def open_up_for_run_as(self):
         os.chmod(str(self.root), 0o711)
@@ -1025,7 +1120,17 @@ class _Run(object):
                         names.add(os.path.relpath(os.path.join(here, name), str(self.copy)).replace(os.sep, "/"))
             elif os.path.lexists(str(target)):
                 names.add(entry)
-        return {name: _disk_entry(str(self.copy / name)) for name in sorted(names)}
+        out = {}
+        for name in sorted(names):
+            entry = _disk_entry(str(self.copy / name))
+            try:
+                info = os.lstat(str(self.copy / name))
+                ident = (info.st_dev, info.st_ino)
+            except OSError:
+                ident = None
+            # red team 8, C1: the same bytes in another file (a new inode) is a change too
+            out[name] = (entry, ident)
+        return out
 
     def recheck_locked(self, when):
         """Stop (couldn't tell) when a locked file changed, appeared or went away since setup was checked."""
@@ -1037,6 +1142,73 @@ class _Run(object):
             raise RunProblem("the locked check files changed %s (%s%s), so the check that ran may not be the "
                              "owner's" % (when, ", ".join(moved[:5]), " and %d more" % (len(moved) - 5)
                                           if len(moved) > 5 else ""))
+
+    def alias_folders(self):
+        """The folders whose files must each have one name (red team 8, C1): the copy, the data folder, the
+        run's HOME and the check's results folder."""
+        return [("the copy", self.copy), ("the data folder", self.root / "data"), ("the run's HOME", self.root / "home"),
+                ("the results folder", self.results.parent)]
+
+    def refuse_aliases(self, when):
+        """Red team 8, C1: stop (couldn't tell) when a file in the run's folders is a hard link or the same file
+        appears under two names, or when one of those folders was replaced by another (its device and inode)."""
+        ids = {}
+        for label, folder in self.alias_folders():
+            try:
+                info = os.lstat(str(folder))
+                ids[label] = (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode))
+            except OSError:
+                ids[label] = None
+        if self.folder_ids is None:
+            self.folder_ids = ids
+        elif ids != self.folder_ids:
+            moved = sorted(k for k in ids if ids[k] != self.folder_ids.get(k))
+            raise RunProblem("%s was replaced %s, so the files Factory checked may not be the ones the run uses"
+                             % (", ".join(moved), when))
+        why = alias_problem(self.alias_folders())
+        if why:
+            raise RunProblem("%s %s, so the check that ran may not be the owner's or the code may not be the "
+                             "commit's" % (why, when))
+
+    def output_now(self):
+        """The setup output as it is now, in the same form as setup_output (red team 8, C1)."""
+        dirs = self.setup_output["dirs"]
+        before = (self.before_setup or {}).get("copy") or {}
+        sealed = self.setup_output["files"]
+        files = {}
+        for name, entry in disk_state(self.copy, skip_git=True).items():
+            if name not in sealed:
+                if name in before or not in_output_dirs(name, dirs):
+                    continue
+                # a new file in a test runner's cache folder is not a change to the sealed output
+                if any(part in OUTPUT_CACHES or part in CHECK_CACHES for part in name.split("/")[:-1]):
+                    continue
+            files[name] = self.output_entry(self.copy, name, entry) if entry else None
+        home = {}
+        for name in self.setup_output["home_files"]:
+            entry = _disk_entry(str(self.root / "home" / name))
+            home[name] = self.output_entry(self.root / "home", name, entry) if entry else None
+        return files, home
+
+    def recheck_output(self, when):
+        """Red team 8, C1: the sealed setup output (dependency and build output in the copy, and what setup left
+        in the run's HOME) is hashed again before and after the check: a file changed, removed or added since it
+        was sealed stops the run, so the manifest names what was really tested."""
+        if not self.setup_output:
+            return
+        files, home = self.output_now()
+        sealed = {k: dict(v) for k, v in self.setup_output["files"].items()}
+        moved = sorted(n for n in set(files) | set(sealed) if files.get(n) != sealed.get(n))
+        moved += sorted("~/" + n for n, v in home.items() if v != self.setup_output["home_files"].get(n))
+        if moved:
+            raise RunProblem("the sealed setup output changed %s (%s%s), so what the check ran with is not what the "
+                             "setup manifest names" % (when, ", ".join(moved[:5]), " and %d more" % (len(moved) - 5)
+                                                       if len(moved) > 5 else ""))
+
+    def recheck_all(self, when):
+        self.refuse_aliases(when)
+        self.recheck_locked(when)
+        self.recheck_output(when)
 
     def app_gone_reason(self, proc, when):
         code = proc.returncode
@@ -1257,7 +1429,9 @@ class _Run(object):
                              % (what, ", ".join(changed[:5])))
 
     def refuse_setup_changes(self, snapshot, what):
-        """Stop the run when a setup step changed project files or left code outside the output folders."""
+        """Stop the run when a setup step changed project files or left code outside the output folders, or left
+        a file with two names (red team 8, C1)."""
+        self.refuse_aliases("after the %s" % what)
         self.refuse_lockfile_changes(what)
         refused = self.setup_changes(snapshot)
         if refused:
@@ -1299,6 +1473,8 @@ class _Run(object):
         # state is taken right before the install; a step that changes, removes or re-modes a tracked file,
         # or touches a protected file, stops the run, and tested_tree is measured after all of them.
         snapshot = self.setup_snapshot()
+        self.before_setup = snapshot
+        self.refuse_aliases("in the fresh copy")  # also notes each folder's identity
         install, install_t = _cmd_and_timeout(self.settings.get("install_cmd"), DEFAULT_TIMEOUTS["install"])
         if install:
             self.must_pass("install", install, install_t, "install step")
@@ -1316,16 +1492,17 @@ class _Run(object):
             self.refuse_setup_changes(snapshot, "checkout")  # no setup step: what is there is still checked and written down
         # tested_tree stays the tree Factory read before setup: every tracked file was found unchanged
         self.locked = self.locked_state()
+        self.close_check_reads()
         if subject.get("start_cmd"):
             began = time.time()
             proc = self.launch("start", subject["start_cmd"], self.env("app"), "app")
             self.background.append((proc, began))
             self.wait_ready(proc, subject.get("ready") or {})
         self.refuse_app_gone("before the check ran")
-        self.recheck_locked("before the check ran")
+        self.recheck_all("before the check ran")
         self.run_check()
         self.refuse_app_gone("while the check ran")
-        self.recheck_locked("while the check ran")
+        self.recheck_all("while the check ran")
         infra = infra_check(self.run_id) if callable(infra_check) else None
         outcome, reason = classify(self.check_exit, self.report, timed_out=self.timed_out, infra=infra)
         if outcome in ("pass", "fail") and (self.contract.get("action") or {}).get("fresh_input") is True \
@@ -1337,7 +1514,7 @@ class _Run(object):
             confirm = self.run_confirm()
             if confirm is not None:
                 self.refuse_app_gone("while the confirmation ran")
-                self.recheck_locked("while the confirmation ran")
+                self.recheck_all("while the confirmation ran")
             if confirm is not None and outcome == "pass":
                 if confirm["timed_out"] or confirm["exit_code"] != 0:
                     outcome, reason = "couldnt_tell", ("Couldn't tell: the check passed, but the independent "
@@ -1348,6 +1525,12 @@ class _Run(object):
                     outcome, reason = "fail", ("The check passed, but the independent confirmation printed %s "
                                                "and the contract expects %s." % (
                                                    json.dumps(confirm["output"][:200]), json.dumps(confirm["expected"])))
+        if outcome != "pass" and self.closed_reads and self.box_of("check") is not None:
+            # red team 8, H1: say why a check that loads a closed file could not reach its judgement
+            reason = ("%s The check may not read %s: the piece owns these files but the goal's subject.files does "
+                      "not name them, so they are not the code under test and cannot decide the check. If the "
+                      "code under test loads one, add it to subject.files." % (
+                          (reason or "").rstrip(), ", ".join(self.closed_reads[:5])))
         sealed = (len(self.setup_output["files"]) + len(self.setup_output["home_files"])) if self.setup_output else 0
         if outcome == "pass" and sealed:
             # red team 7, C3: what passed is the commit plus the sealed setup output; the pass says so
@@ -1426,6 +1609,7 @@ class _Run(object):
             "lockfiles": self.lockfiles, "settings": getattr(self, "settings_print", {
                 "install_cmd": self.settings.get("install_cmd"), "run_as": self.run_as}),
             "mutation": self.mutation, "port": self.port, "fresh": self.fresh,
+            "check_closed_reads": list(getattr(self, "closed_reads", None) or []),
             "services_env": {k: lib.redact(str(v)) for k, v in self.env_extra.items()},
             "ready": self.ready, "steps": self.steps, "processes": self.processes, "junit": self.junit,
             "confirm": self.confirm, "gateway_lines": json.loads(lib.redact(json.dumps(lines, default=str))),
@@ -1464,7 +1648,7 @@ class _Run(object):
 
 def run_contract(contract, candidate_commit, mode, env_extra, mutation=None, *, repo, build_dir, settings=None,
                  work_root=None, record=True, keep=False, infra_check=None, gateway_lines=None, run_id=None,
-                 protected=None):
+                 protected=None, owned=None, tests=None):
     """Run one goal's check for real, once, on one commit, and return the result.
 
     contract: one contract from CONTRACTS.json. candidate_commit: any name git can resolve in `repo`.
@@ -1476,12 +1660,19 @@ def run_contract(contract, candidate_commit, mode, env_extra, mutation=None, *, 
     gateway_lines(run_id) or a list: the gateway's call lines, sealed into the manifest.
     settings: the effective factory.json (install_cmd, run_as).
     protected: extra files no install, build or setup step may touch (the piece's owned and test files).
+    owned, tests: the piece's owned files and its test files (red team 8, H1): with the sandbox on, the check may
+    not read an owned file that is not in the goal's subject.files (closed_read_files).
 
     Returns {"run_id", "goal", "mode", "outcome" (pass | fail | couldnt_tell), "reason", "exit_code",
     "timed_out", "duration_s", "junit", "confirm", "manifest" (path inside build_dir), "manifest_hmac",
     "commit", "tree", "tested_tree", "labels", "approval", "fresh", "port"}."""
     run = _Run(contract, mode, env_extra, repo, build_dir, settings, work_root, run_id)
     run.protected = [str(x) for x in protected or [] if isinstance(x, str)]
+    run.owned = [str(x) for x in owned or [] if isinstance(x, str)]
+    run.tests = [str(x) for x in tests or [] if isinstance(x, str)]
+    for name in run.owned + run.tests:
+        if name not in run.protected:
+            run.protected.append(name)
     try:
         try:
             run.make_folders()

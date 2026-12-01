@@ -32,11 +32,15 @@ What an agent's profile does:
   - the same denials of the Factory home, build folders, key files and private folders, except the
     exact files its own program needs to sign in (AGENT_PROGRAMS, checked on this Mac on 2026-12-01);
   - writing only in the folder it works in (its piece's copy, never its .git) and its own temporary folder;
-  - network open to other computers (it must reach its model provider), but no port on this computer except a
-    local model server, the owner's local web proxy and `sandbox.agent_ports` (red team 7, H2: a run's gateway
-    and proxy token can be read from that run's processes, since macOS lets any program of the same user read
-    another's environment and no Seatbelt operation stops KERN_PROCARGS2, so what keeps an agent away is that
-    the port is closed to it), never a socket in the owner's home folder, and no listening on any network port;
+  - no direct network connection at all (red team 8, H2): it reaches its model provider only through its own
+    Factory agent proxy (AgentProxy, HTTPS_PROXY in its environment), which opens tunnels only to public
+    addresses and refuses this computer's own addresses and every loopback, private, link-local, shared or
+    reserved address (Seatbelt itself names no address but localhost and *), or through the proxy the owner lists
+    in `sandbox.agent_proxy`, never one named only in the environment; on this computer only a local model server
+    and `sandbox.agent_ports` besides (red team 7, H2: a run's gateway and proxy token can be read from that run's
+    processes, since macOS lets any program of the same user read another's environment and no Seatbelt operation
+    stops KERN_PROCARGS2, so what keeps an agent away is that the port is closed to it), never a socket in the
+    owner's home folder, and no listening on any network port;
   - the same helpers closed, except the keychain service for a program that signs in with it (claude) or
     checks certificates with it (codex);
   - a scrubbed environment (agent_env, red team 6, H5);
@@ -53,8 +57,11 @@ Python 3.9 standard library only.
 """
 
 import base64
+import ctypes
+import ctypes.util
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -202,7 +209,12 @@ def settings_problems(value, label="the machine settings"):
             for x in ports)):
         out.append('%s: "sandbox.agent_ports" must be a list of port numbers below %d (not 4242 or 7878): the '
                    'ports on this computer agents may reach, such as a local model server' % (label, EPHEMERAL_FIRST))
-    known = ("mode", "reason", "private", "hosts", "write", "agent_paths", "agent_env", "agent_ports")
+    proxy = value.get("agent_proxy")
+    if proxy is not None and proxy_address(proxy) is None:
+        out.append('%s: "sandbox.agent_proxy" must be the address of your own web proxy, such as '
+                   '"http://127.0.0.1:3128" (http or https, a host and a port): agents then reach the internet through '
+                   'it instead of Factory\'s own proxy' % label)
+    known = ("mode", "reason", "private", "hosts", "write", "agent_paths", "agent_env", "agent_ports", "agent_proxy")
     for key in value:
         if key not in known:
             out.append('%s: "sandbox.%s" is not known (use %s)' % (label, key, ", ".join(known)))
@@ -241,8 +253,23 @@ def config(cfg):
            "agent_env": [n for n in raw.get("agent_env") or [] if isinstance(n, str)
                          and re.match(r"^[A-Za-z_][A-Za-z0-9_]*\*?$", n)],
            "agent_ports": [n for n in raw.get("agent_ports") or [] if isinstance(n, int) and not isinstance(n, bool)
-                           and 0 < n < EPHEMERAL_FIRST]}
+                           and 0 < n < EPHEMERAL_FIRST],
+           "agent_proxy": raw.get("agent_proxy") if proxy_address(raw.get("agent_proxy")) else None}
     return out
+
+
+def proxy_address(value):
+    """(scheme, host, port) of an owner's proxy address such as http://127.0.0.1:3128, or None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parts = urlsplit(value.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname or not port or port in NEVER_PORTS:
+        return None
+    return parts.scheme, parts.hostname, port
 
 
 def is_on(cfg):
@@ -407,12 +434,14 @@ def _deputies(allowed_services=()):
     return text
 
 
-def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), work=(), trap=()):
+def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), work=(), trap=(), deny_read=()):
     """The Seatbelt profile for one project command. ports: the loopback ports it may reach (this run's own
     app, spare ports, gateway and proxy); listen: the ones it may listen on (its app and spare ports);
     work: the copies whose git metadata it may never write. trap (red team 7, C2): folders the command may
     never write, where trying to is an attack on the check (the copy, the locked check files, the check's
-    own folders and its results): the sandbox stops the command at once (SIGKILL), so the run sees it."""
+    own folders and its results): the sandbox stops the command at once (SIGKILL), so the run sees it.
+    deny_read (red team 8, H1): files the command may not read at all (a contract check: the files its piece owns
+    that are not the code under test)."""
     write = list(write) + list(extra_write)
     text = "(version 1)\n(allow default)\n"
     text += "; files: written only in the run's own folders\n(deny file-write*)\n"
@@ -436,15 +465,24 @@ def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), 
     text += _deputies()
     text += _rule("deny", "network-outbound", _socket_filters(list(private) + list(guard)))
     text += "; other processes: no signals\n(deny signal)\n(allow signal (target same-sandbox))\n"
+    if deny_read:
+        text += "; files the piece owns that are not the code under test: never read by the check\n"
+        text += _rule("deny", "file-read*", ["(literal %s)" % _q(real(p)) for p in deny_read])
     text += "; the Factory home, the build folders and the gateway's key files: never read or written\n"
     text += _rule("deny", "file-read* file-write*", _filters(guard))
     return text
 
 
-def agent_profile(write, guard, private, program_paths, extra_write=(), work=(), loopback=()):
+def agent_profile(write, guard, private, program_paths, extra_write=(), work=(), loopback=(), remote_ports=()):
     """The Seatbelt profile for one agent run. program_paths: {"read", "write", "protect", "services"} of its
     program. work: the folder it works in, whose git metadata it never writes. loopback: the only ports on this
-    computer it may reach (agent_loopback_ports); every other one is closed (red team 7, H2)."""
+    computer it may reach (agent_loopback_ports, with Factory's agent proxy); every other one is closed (red team 7,
+    H2). Red team 8, H2: no direct connection to any other address either. Seatbelt names no address but
+    localhost and * ("host must be * or localhost in network address", macOS 26.5.1), so it cannot close the
+    private, link-local and loopback ranges one by one: every direct connection is closed instead, and the agent
+    reaches the internet only through Factory's agent proxy (AgentProxy), which refuses this computer's own
+    addresses and every address that is not public. remote_ports: the port of a proxy the owner lists in
+    `sandbox.agent_proxy` on another computer."""
     own = list(write) + list(extra_write)
     text = "(version 1)\n(allow default)\n"
     text += "; files: written only in its own folder and its temporary folder\n(deny file-write*)\n"
@@ -472,10 +510,12 @@ def agent_profile(write, guard, private, program_paths, extra_write=(), work=(),
     text += _rule("deny", "file-read* file-write*", _filters(guard))
     # red team 7, H2: no port on this computer either (every run's gateway, proxy and app listen there, and a
     # run's token can be read from its processes), except the few the owner's tools need (agent_loopback_ports).
+    # Red team 8, H2: and no direct connection anywhere else: the internet only through the agent's proxy.
     # Last in the profile: on macOS 26 an allow for one port stops holding when a unix-socket rule follows it.
-    text += "; ports on this computer: none, except the owner's local tools\n"
-    text += '(deny network-outbound (remote ip "localhost:*"))\n'
-    text += _rule("allow", "network-outbound", ['(remote ip "localhost:%d")' % p for p in _ports(loopback)])
+    text += "; network: no direct connection at all, only Factory's agent proxy and the owner's local tools\n"
+    text += '(deny network-outbound (remote ip "*:*"))\n'
+    text += _rule("allow", "network-outbound", ['(remote ip "localhost:%d")' % p for p in _ports(loopback)]
+                  + ['(remote ip "*:%d")' % p for p in _ports(remote_ports)])
     text += _rule("deny", "network-outbound", ['(remote ip "localhost:%d")' % p for p in NEVER_PORTS])
     return text
 
@@ -571,8 +611,9 @@ class Box(object):
         self.label = LABEL_ON
         self.owns_proxy = True
         self.made = None  # (guard, private, extra write, listen, work, what) for variant()
+        self.owner_proxy = None  # an agent's proxy from the owner's machine settings (sandbox.agent_proxy)
 
-    def variant(self, write, trap=(), what=None):
+    def variant(self, write, trap=(), what=None, deny_read=()):
         """Red team 7, C2: another profile for one part of the same run (the started app, the check, the
         confirmation), with the same ports, proxy and guards but its own writable folders and trap folders.
         It shares this box's proxy and never stops it."""
@@ -580,7 +621,7 @@ class Box(object):
             raise SandboxError(refusal(what or "the command", "its sandbox cannot be split"))
         guard, private, extra, listen, work, label = self.made
         _refuse_inside(what or label, write, guard)
-        profile = project_profile(write, guard, private, extra, self.ports, listen, work, trap)
+        profile = project_profile(write, guard, private, extra, self.ports, listen, work, trap, deny_read)
         why = applies(profile)
         if why:
             raise SandboxError(refusal(what or label, why))
@@ -602,8 +643,8 @@ class Box(object):
         out = {}
         if self.spare:
             out["FACTORY_SPARE_PORTS"] = ",".join(str(p) for p in self.spare)
-        if self.proxy is not None:
-            url = self.proxy.url()
+        url = self.proxy.url() if self.proxy is not None else getattr(self, "owner_proxy", None)
+        if url:
             out.update({"HTTPS_PROXY": url, "https_proxy": url, "HTTP_PROXY": url, "http_proxy": url,
                         "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1"})
         return out
@@ -673,7 +714,7 @@ def program_paths(cfg, name):
     return out
 
 
-def agent_env(cfg, program, tmp, environ=None):
+def agent_env(cfg, program, tmp, environ=None, box=None):
     """The environment an agent program starts with (red team 6, H5): AGENT_ENV_KEEP, its program's own
     names and the names the owner lists in the machine settings (`sandbox.agent_env`), its own TMPDIR. No service keys, no SSH_AUTH_SOCK or other agent sockets, no cloud settings."""
     environ = os.environ if environ is None else environ
@@ -685,6 +726,11 @@ def agent_env(cfg, program, tmp, environ=None):
     env["HOME"] = owner_home()
     if tmp:
         env.update({"TMPDIR": str(tmp), "TMP": str(tmp), "TEMP": str(tmp)})
+    if box is not None:
+        # red team 8, H2: the proxy its sandbox lets it reach, never one named only in the owner's environment
+        for name in PROXY_NAMES + ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
+            env.pop(name, None)
+        env.update(box.env())
     return env
 
 
@@ -697,10 +743,24 @@ PROXY_NAMES = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
 
 
 def agent_loopback_ports(cfg, environ=None):
-    environ = os.environ if environ is None else environ
-    found = list(AGENT_LOOPBACK_DEFAULT) + list(config(cfg)["agent_ports"])
-    found += loopback_ports([environ.get(name) for name in PROXY_NAMES if environ.get(name)])
-    return [p for p in _ports(found) if p < EPHEMERAL_FIRST]
+    """The ports on this computer an agent may reach besides Factory's own agent proxy: a local model server and
+    `sandbox.agent_ports`, and the port of a proxy on this computer the owner lists in `sandbox.agent_proxy`.
+    Red team 8, H2: a proxy named only in the environment (HTTPS_PROXY) is never opened; `environ` is not read."""
+    conf = config(cfg)
+    found = list(AGENT_LOOPBACK_DEFAULT) + list(conf["agent_ports"])
+    owner = proxy_address(conf["agent_proxy"])
+    if owner and _is_local_host(owner[1]):
+        found.append(owner[2])
+    return [p for p in _ports(found) if p < EPHEMERAL_FIRST or (owner and p == owner[2])]
+
+
+def _is_local_host(host):
+    if host in ("localhost",):
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
 
 
 def for_agent(cfg, build_dir, folder, tmp, program, what="the agent"):
@@ -712,12 +772,23 @@ def for_agent(cfg, build_dir, folder, tmp, program, what="the agent"):
     guard = guarded(cfg, build_dir)
     _refuse_inside(what, (folder, tmp), guard)
     paths = program_paths(cfg, program)
+    # red team 8, H2: the agent reaches the internet only through a proxy: the owner's own when the machine settings
+    # list one (sandbox.agent_proxy), else Factory's agent proxy, which refuses this computer's own addresses and
+    # every address that is not public. A proxy named only in the environment is never used.
+    owner = proxy_address(conf["agent_proxy"])
+    proxy = None if owner else AgentProxy().start()
+    loopback = agent_loopback_ports(cfg) + ([proxy.port] if proxy else [])
+    remote = [owner[2]] if owner and not _is_local_host(owner[1]) else []
     profile = agent_profile([p for p in (folder, tmp) if p], guard, conf["private"], paths, conf["write"],
-                            [folder] if folder else [], agent_loopback_ports(cfg))
+                            [folder] if folder else [], loopback, remote)
     why = applies(profile)
     if why:
+        if proxy is not None:
+            proxy.stop()
         raise SandboxError(refusal(what, why))
-    return Box(profile, "agent")
+    box = Box(profile, "agent", proxy)
+    box.owner_proxy = conf["agent_proxy"] if owner else None
+    return box
 
 
 def codex_own_sandbox(argv):
@@ -758,12 +829,17 @@ class HostProxy(object):
         self.sock = None
         self.stopping = threading.Event()
         self.refused = []
+        self.opened = []  # the tunnels it opened (host:port), so a test can see what went through it
         self.unauthorized = 0
 
     def url(self):
+        if self.token is None:
+            return "http://127.0.0.1:%d" % self.port
         return "http://{user}:{token}@127.0.0.1:{port}".format(user=self.USER, token=self.token, port=self.port)
 
     def authorized(self, head):
+        if self.token is None:
+            return True
         expected = "Basic " + base64.b64encode(("%s:%s" % (self.USER, self.token)).encode("ascii")).decode("ascii")
         for raw in head.split(b"\r\n")[1:]:
             name, _sep, value = raw.decode("latin-1", "replace").partition(":")
@@ -834,7 +910,14 @@ class HostProxy(object):
                 self.refused.append(line[1])
                 client.sendall(b"HTTP/1.1 403 Not an approved host\r\nContent-Length: 0\r\n\r\n")
                 return
-            upstream = socket.create_connection((host, port), timeout=30)
+            upstream, why, refused = open_public(host.strip("[]"), port)
+            if upstream is None:
+                # red team 8, H2: never this computer, a private, link-local or loopback address, whatever the name
+                self.refused.append("%s (%s)" % (line[1], why))
+                client.sendall(b"HTTP/1.1 403 Not a public address\r\nContent-Length: 0\r\n\r\n" if refused
+                               else b"HTTP/1.1 502 No connection\r\nContent-Length: 0\r\n\r\n")
+                return
+            self.opened.append(line[1])
             client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
             rest = head.split(b"\r\n\r\n", 1)[1]
             if rest:
@@ -862,6 +945,128 @@ class HostProxy(object):
                 (b if item is a else a).sendall(data)
 
 
+class AgentProxy(HostProxy):
+    """Red team 8, H2: the proxy every agent reaches the internet through (its sandbox closes every direct
+    connection). It opens a tunnel to any host and port whose addresses are all public, and refuses this
+    computer's own addresses (interface_addresses), 0.0.0.0 and ::, and every loopback, private, link-local,
+    shared or reserved address, whatever name leads there; it connects to the very address it checked. It needs
+    no token: it gives nothing a sandboxed agent could not reach on the internet, and a project command's sandbox
+    closes its port."""
+
+    def __init__(self):
+        HostProxy.__init__(self, [], token=None)
+        self.token = None
+
+    def allowed(self, host, port):
+        return bool(host) and 0 < port < 65536
+
+
+def interface_addresses():
+    """Every address of this computer's network interfaces (IPv4 and IPv6, from getifaddrs through ctypes), with
+    0.0.0.0, ::, 127.0.0.1 and ::1 always included. Read each time it is asked, so a new address is seen."""
+    found = {"0.0.0.0", "::", "127.0.0.1", "::1"}
+    try:
+        found.update(_getifaddrs())
+    except (OSError, AttributeError, ValueError, TypeError):
+        pass
+    probe = (("192.0.2.1", socket.AF_INET), ("2001:db8::1", socket.AF_INET6))
+    for target, family in probe:  # the address on the outward network (no packet is sent)
+        sock = socket.socket(family, socket.SOCK_DGRAM)
+        try:
+            sock.connect((target, 9))
+            found.add(sock.getsockname()[0].split("%")[0])
+        except OSError:
+            pass
+        finally:
+            sock.close()
+    return found
+
+
+class _Ifaddrs(ctypes.Structure):
+    pass
+
+
+_Ifaddrs._fields_ = [("ifa_next", ctypes.POINTER(_Ifaddrs)), ("ifa_name", ctypes.c_char_p),
+                     ("ifa_flags", ctypes.c_uint), ("ifa_addr", ctypes.c_void_p), ("ifa_netmask", ctypes.c_void_p),
+                     ("ifa_dstaddr", ctypes.c_void_p), ("ifa_data", ctypes.c_void_p)]
+
+
+def _getifaddrs():
+    libc = ctypes.CDLL(ctypes.util.find_library("c") or None, use_errno=True)
+    head = ctypes.POINTER(_Ifaddrs)()
+    if libc.getifaddrs(ctypes.byref(head)) != 0:
+        raise OSError(ctypes.get_errno(), "getifaddrs failed")
+    out = set()
+    bsd = sys.platform != "linux"
+    try:
+        item = head
+        while item:
+            addr = item.contents.ifa_addr
+            if addr:
+                raw = ctypes.string_at(addr, 28)
+                family = raw[1] if bsd else int.from_bytes(raw[0:2], sys.byteorder)
+                if family == socket.AF_INET:
+                    out.add(socket.inet_ntop(socket.AF_INET, raw[4:8]))
+                elif family == socket.AF_INET6:
+                    out.add(socket.inet_ntop(socket.AF_INET6, raw[8:24]))
+            item = item.contents.ifa_next
+    finally:
+        libc.freeifaddrs(head)
+    return out
+
+
+def destination_problem(address, own=None):
+    """None when a proxy may connect to `address` (an IP text), else the plain reason it may not: this computer's
+    own address, the any address, loopback, private, link-local, shared, multicast or reserved, or any address
+    that is not public (red team 8, H2)."""
+    text = str(address).split("%")[0].strip("[]")
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return "not an address"
+    if ip.version == 6 and (ip.ipv4_mapped or ip.sixtofour):
+        inner = destination_problem(str(ip.ipv4_mapped or ip.sixtofour), own)
+        if inner:
+            return inner
+    own = interface_addresses() if own is None else own
+    if text in own or str(ip) in own:
+        return "this computer's own address"
+    for flag, why in (("is_unspecified", "the any address"), ("is_loopback", "a loopback address"),
+                      ("is_link_local", "a link-local address"), ("is_private", "a private address"),
+                      ("is_multicast", "a multicast address"), ("is_reserved", "a reserved address")):
+        if getattr(ip, flag):
+            return why
+    if not ip.is_global:
+        return "not a public address"
+    return None
+
+
+def open_public(host, port, timeout=30):
+    """(connected socket, None, False), (None, plain reason, True) when `host` names, or resolves to, an address
+    that is not public (destination_problem), or (None, plain reason, False) when it cannot be reached. Every address the name resolves to is checked, and only a checked address
+    is connected to, so a name cannot lead to this computer after the check."""
+    try:
+        found = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    except (OSError, UnicodeError) as exc:
+        return None, "the name could not be resolved (%s)" % exc, False
+    own = interface_addresses()
+    for _family, _type, _proto, _name, sockaddr in found:
+        why = destination_problem(sockaddr[0], own)
+        if why:
+            return None, "%s resolves to %s" % (host, why), True
+    last = None
+    for family, kind, proto, _name, sockaddr in found:
+        sock = socket.socket(family, kind, proto)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(sockaddr)
+            return sock, None, False
+        except OSError as exc:
+            last = exc
+            sock.close()
+    return None, "no connection (%s)" % last, False
+
+
 # ---------------------------------------------------------------------------
 # plain words for the board and the docs
 # ---------------------------------------------------------------------------
@@ -875,8 +1080,9 @@ BLOCKS = (
     "never the copy's git metadata (.git).",
     "Project commands cannot reach the internet: only their own run's app, gateway and proxy on this computer, and "
     "the hosts you approve. Another run's gateway and proxy refuse them without that run's own secret.",
-    "Agents cannot reach any port on this computer except a local model server, your own local web proxy and the "
-    "ports you allow, so they cannot use a run's gateway or proxy even if they read its secret.",
+    "Agents reach the internet only through Factory's agent proxy, which refuses this computer's own addresses and "
+    "private, link-local and loopback ones. On this computer they reach only a local model server, a proxy you list "
+    "and ports you allow, so a run's secret is no use to them.",
     "Project commands can listen only on their own app's ports; agents cannot listen on any network port.",
     "Project commands and agents cannot start background jobs, run AppleScript, send Apple events or open other "
     "apps. They cannot use the clipboard or Spotlight, or reach your ssh-agent, gpg-agent or Docker; project code "
@@ -885,7 +1091,8 @@ BLOCKS = (
     "Project commands and agents cannot stop or signal Factory or other programs.",
 )
 DOES_NOT_BLOCK = (
-    "Agents can still send the code they were given to their model provider; their network stays open.",
+    "Agents can still send the code they were given to their model provider; they reach any public address "
+    "through their proxy.",
     "Project commands and agents can still read your other files that are not on the private list.",
     "Any program running as you, inside the sandbox too, can read the environment of your other programs, Factory's "
     "own included. So a key you export in your shell is not hidden; keep service keys in a key file.",

@@ -728,19 +728,26 @@ def main(argv=None):
         return lib.EXIT.USAGE
     try:
         build = lib.select_build(args.build)
-        data = facts(build.dir)
+        # red team 8, M1: every direct report is computed under one shared record lock, so the record check,
+        # the facts and the goals board (lib.goals_board, read inside facts) all come from the same record, and
+        # what is printed from them is printed before any line can be added
+        with lib.shared_record_lock(build.dir):
+            data = facts(build.dir)
+            if args.audience == "owner" and not args.write_message:
+                sys.stdout.write((json.dumps(data, indent=2, sort_keys=True) if args.json else facts_text(data))
+                                 + "\n")
+                sys.stdout.flush()
+                return lib.EXIT.OK
+            message = owner_message(data) if args.write_message else None
+            if args.write_message and args.dry_run:
+                sys.stdout.write(message)
+                sys.stdout.write("(Not saved: --dry-run.)\n")
+                sys.stdout.flush()
+                return lib.EXIT.OK
     except lib.FactoryError as exc:
         sys.stderr.write(exc.line() + "\n")
         return exc.code
-    if args.audience == "owner" and not args.write_message:
-        sys.stdout.write((json.dumps(data, indent=2, sort_keys=True) if args.json else facts_text(data)) + "\n")
-        return lib.EXIT.OK
     if args.write_message:
-        message = owner_message(data)
-        if args.dry_run:
-            sys.stdout.write(message)
-            sys.stdout.write("(Not saved: --dry-run.)\n")
-            return lib.EXIT.OK
         target = _outbox_name(build.dir)
         with open(str(target), "x", encoding="utf-8") as stream:
             stream.write(message)
@@ -750,8 +757,21 @@ def main(argv=None):
                                "end": stamp, "file": "outbox/" + target.name, "generated": True,
                                "sha256": hashlib.sha256(message.encode("utf-8")).hexdigest(),
                                "facts_sha256": facts_hash})
-        sys.stdout.write(message)
-        sys.stdout.write("Saved to the outbox: %s\n" % target)
+        # red team 8, M1: the append above takes the record's exclusive lock, so the shared lock is taken again
+        # and the new message is printed only through verified_message: a line added since the facts were read
+        # makes it refuse, and the owner never sees words the record no longer backs
+        try:
+            with lib.shared_record_lock(build.dir):
+                text = verified_message(build.dir, target.name)
+                sys.stdout.write(text)
+                sys.stdout.write("Saved to the outbox: %s\n" % target)
+                sys.stdout.flush()
+        except lib.FactoryError as exc:
+            sys.stderr.write(exc.line() + "\n")
+            sys.stderr.write("factory: report: the message was saved to %s, but the record changed before it could "
+                             "be shown, so it was not shown and must not be sent. Write a new one with factory "
+                             "report --for owner --message.\n" % target)
+            return exc.code
         return lib.EXIT.OK
     path = Path(args.message)
     try:
