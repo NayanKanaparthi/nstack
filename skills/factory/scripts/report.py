@@ -1,25 +1,35 @@
 #!/usr/bin/env python3
-"""Owner messages checked against the record (issue 30).
+"""Owner messages written from the sealed record (issue 30, red team 4 items 5 and 6).
 
     factory report --for owner [--json] [--build project/id]
-    factory report --check-message <file> [--dry-run] [--build project/id]
+    factory report --for owner --message [--dry-run] [--build project/id]
+    factory report --check-message <file> [--build project/id]
 
-`--for owner` prints the facts the code computes from the build's record: counts, the models
-each role used, the company behind every review, test results, goal results, departures from the
-rules, and four flags (independent reviews, all tests pass, all goals passed, finished).
+`--for owner` prints the facts the code computes from the build's sealed record: counts, the models
+each role used, the company behind every review and how it ended, test results, goal results,
+departures from the rules, what was not checked, and the flags (independent reviews, all tests
+pass, all goals passed, finished, ready to ship). Every line of the record must carry a seal that
+holds: when any line is not sealed, was changed, or the chain of seals is broken, no facts are
+computed and the report refuses with one plain message.
 
-`--check-message` reads a draft message to the owner and compares it with those facts. Every
-number and every model name in it must appear in the facts, and these words are allowed only
-when their flag is true: "independent" (independent reviews), "all tests pass" (all tests pass),
-"proven" and "verified" (all goals passed), "done" (finished). A message that passes is saved in
-the build's outbox folder as a new file; nothing else writes there. A message that fails gets one
-plain line per problem and nothing is saved.
+`--for owner --message` writes the message to the owner from a fixed template filled only from
+those facts (results per goal, what failed, what was not checked, counts and limits) and saves it
+as a new file in the build's outbox folder, with its fingerprint on the record. Only messages made
+this way reach the outbox. `--dry-run` prints the message and saves nothing.
+
+`--check-message` reads a draft written by hand or by an agent and checks it against the facts. It
+never saves the draft. Each number must name what it counts in words the facts use (for example
+"4 agent calls", "2 of 6 goals passed") and match that field; claim words and their usual synonyms
+(done, complete, ready to ship, secure, correct, green, every requirement, succeeded, verified,
+proven, independent, all tests pass) are allowed only when the matching flag computed from the
+record is true; every model name must be one the record shows.
 
 Python 3.9, standard library only.
 """
 
 import argparse
 import hashlib
+import hmac
 import json
 import re
 import sys
@@ -34,22 +44,86 @@ CLOSED = ("done", "failed", "stopped")
 MODEL_WORD_RE = re.compile(
     r"\b(?:claude|opus|sonnet|haiku|fable|gpt|codex|gemini|qwen|llama|deepseek|mistral|grok|kimi|glm|o[134])"
     r"(?:[\w.:/-]*\w)?", re.I)
-NUMBER_RE = re.compile(r"(?<![\w.])(\d+(?:[.,]\d+)?)(?![\w])")
-NUMBER_WORDS = {"zero": 0, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
-                "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+NUMBER_RE = re.compile(r"(?<![\w.:/-])(\d+(?:[.,]\d+)?)(?![\w]|[.,:/-]\d)")
+NUMBER_WORDS = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+                "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
                 "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20}
-GUARDED = (
-    (re.compile(r"\bindependent(?:ly)?\b", re.I), "independent_reviews", "independent",
-     "every review on the record must come from another company than the builder"),
-    (re.compile(r"\b(?:all|every)(?: of)?(?: the)? tests? (?:pass|passed|passes|passing|are passing|were passing|"
-                r"are green|green)\b", re.I),
-     "all_tests_pass", "all tests pass", "the latest run of every test step on the record must have passed"),
-    (re.compile(r"\bprove[dn]\b", re.I), "all_goals_passed", "proven",
-     "every goal must have passed its contract"),
-    (re.compile(r"\bverified\b", re.I), "all_goals_passed", "verified",
-     "every goal must have passed its contract"),
-    (re.compile(r"\bdone\b", re.I), "finished", "done", "the build must be closed with factory finish"),
+# Number words that are too common to stand for a count on their own: checked only before a known noun.
+LOOSE_WORDS = ("one",)
+
+# What a number may count, in the words the facts use. Each entry: (field, pattern of the words after the
+# number). The first pattern that matches the words after a number decides the field.
+_OUTCOME = {
+    "passed": r"(?:passed|pass|passing|succeeded|met)",
+    "failed": r"(?:failed|fail|failing|did not pass|didn't pass)",
+}
+COUNT_WORDS = (
+    ("goals passed", r"(?:goals?|requirements?|criteria)\s+(?:have\s+|has\s+)?%s" % _OUTCOME["passed"]),
+    ("goals failed", r"(?:goals?|requirements?|criteria)\s+(?:have\s+|has\s+)?%s" % _OUTCOME["failed"]),
+    ("goals couldn't tell", r"goals?\s+(?:could\s*n[o']t\s+(?:tell|be\s+told)|couldn't\s+tell)"),
+    ("goals not checked for real", r"goals?\s+(?:were\s+|was\s+)?not\s+checked\s+for\s+real"),
+    ("goals not checked yet", r"goals?\s+(?:were\s+|was\s+)?not\s+checked(?:\s+yet)?"),
+    ("goals", r"(?:goals?|requirements?|criteria)\b"),
+    ("test results passed", r"(?:tests?|test\s+results?|test\s+steps?|checks?)\s+(?:have\s+|has\s+)?%s"
+     % _OUTCOME["passed"]),
+    ("test results failed", r"(?:tests?|test\s+results?|test\s+steps?|checks?)\s+(?:have\s+|has\s+)?%s"
+     % _OUTCOME["failed"]),
+    ("test results", r"(?:tests?|test\s+results?|test\s+steps?)\b"),
+    ("independent reviews", r"independent\s+reviews?\b"),
+    ("reviews", r"(?:reviews?|reviewers?)\b"),
+    ("agent calls finished", r"(?:agent\s+)?calls?\s+(?:finished|ended\s+well|completed)"),
+    ("agent calls failed or stopped", r"(?:agent\s+)?calls?\s+(?:failed|stopped)"),
+    ("agent calls still open", r"(?:agent\s+)?calls?\s+(?:are\s+|is\s+)?(?:still\s+)?open"),
+    ("agent calls", r"(?:agent\s+)?calls?\b"),
+    ("pieces in the plan", r"pieces?\s+(?:in\s+the\s+plan|planned)"),
+    ("pieces", r"pieces?\b"),
+    ("commands", r"commands?\b"),
+    ("questions still open", r"questions?\s+(?:are\s+|is\s+)?(?:still\s+)?open"),
+    ("questions to the owner", r"questions?\b"),
+    ("departures unexplained", r"(?:departures?|rules?\s+not\s+kept)\s+(?:are\s+|is\s+)?(?:unexplained|without\s+(?:a\s+)?reason)"),
+    ("departures", r"(?:departures?|rules?\s+not\s+kept)\b"),
 )
+_LEAD_RE = re.compile(r"^\s*(?:(?:of\s+(?:them|those|these|which|the|its|their)|of|out\s+of)\s+)?"
+                      r"(?:the\s+|its\s+|their\s+|our\s+)?", re.I)
+_FRACTION_RE = re.compile(r"^\s*(?:of|out\s+of)\s+(\d+|%s)\s+" % "|".join(NUMBER_WORDS), re.I)
+
+# Claim words: (flag, pattern, the words named in the refusal, why the flag must hold).
+CLAIMS = (
+    ("independent_reviews", r"\bindependent(?:ly)?\b|\bunbiased\b", "independent",
+     "every review must have ended well and come from another company than the builder"),
+    ("all_tests_pass", r"\b(?:all|every)(?: of)?(?: the)? tests?(?: steps?| results?)?\s+(?:have\s+|are\s+|were\s+)?"
+     r"(?:pass|passed|passes|passing|green|good|ok)\b|\b(?:test\s+)?suite\s+(?:is\s+|was\s+)?(?:green|passing|passes|"
+     r"passed)\b|\bno (?:failing|failed) tests?\b|\bgreen\b|\ball green\b",
+     "all tests pass or green",
+     "every planned test step and every planned piece must have a result, and every result must have passed"),
+    ("all_goals_passed", r"\bprove[dn]?\b|\bproof\b|\bverified\b|\bconfirmed\b|"
+     r"\b(?:every|all)(?: of)?(?: the)? (?:requirements?|goals?|criteria|acceptance criteria)\b(?! (?:still|not))",
+     "proven, verified or every requirement", "every goal must have passed its contract"),
+    ("works", r"\bcorrect(?:ly|ness)?\b|\bbug[- ]free\b|\bworks\b|\bsucceed(?:s|ed)?\b|\bsuccess(?:ful|fully)?\b|"
+     r"\bflawless(?:ly)?\b", "correct, works or succeeded",
+     "every goal must have passed its contract and every planned test must have passed"),
+    ("finished", r"\bdone\b|\bcomplete[ds]?\b|\bcompletion\b|\bfinished\b",
+     "done, complete or finished", "the build must be closed with factory finish"),
+    ("ready_to_ship", r"\bready to (?:ship|release|deploy|merge|launch|go)\b|\b(?:can|could|should) (?:ship|be shipped|"
+     r"release|be released|deploy|go live)\b|\bship(?:pable| it| now)\b|\brelease[- ]ready\b|\bproduction[- ]ready\b|"
+     r"\bgood to go\b", "ready to ship",
+     "the build must be finished, every goal must have passed, every planned test must have passed, every review "
+     "must be independent and every departure explained; the release is still your decision"),
+    ("secure", r"\bsecure(?:ly|d)?\b|\bsecurity\b|\bsafe(?:ly|ty)?\b|\bvulnerab\w*\b|\bhardened\b",
+     "secure or safe", "Factory does not check security, and the runs are not sandboxed"),
+)
+CLAIMS = tuple((flag, re.compile(pattern, re.I), label, why) for flag, pattern, label, why in CLAIMS)
+LIMITS = (
+    "The checks ran on this computer, not sandboxed. Code made to fool them could still do so.",
+    "A pass covers only what each goal's contract claims, not cases the contract leaves out.",
+    "The record is sealed with a key kept in the build folder. An agent running as your own user could read "
+    "that key, so the seals show careless changes, not every deliberate one.",
+)
+
+
+class RecordNotTrusted(lib.FactoryError):
+    def __init__(self, message):
+        lib.FactoryError.__init__(self, lib.EXIT.NO, message, "record not sealed")
 
 
 def _family(span):
@@ -57,10 +131,80 @@ def _family(span):
     return family or "unknown"
 
 
-def facts(build_dir):
-    """Everything the owner may be told about a build, computed from its record. Read only."""
+def sealed_record(build_dir):
+    """The text of a build's record when every line is sealed and the chain holds; raises RecordNotTrusted
+    with a plain message otherwise. Read only: it never makes a record key."""
     build_dir = Path(build_dir)
-    read = lib.read_build(build_dir)
+    name = "%s/%s" % (build_dir.parent.name, build_dir.name)
+    try:
+        raw = (build_dir / "trace.jsonl").read_bytes().decode("utf-8", "replace")
+    except OSError:
+        raise lib.BuildNotFound("factory: report: no record found for %s" % name)
+    key = lib._record_key_readonly(build_dir)
+    problems = []
+    previous = ""
+    kept = []
+    for number, text in enumerate(raw.split("\n"), 1):
+        if not text.strip():
+            continue
+        try:
+            line = json.loads(text)
+        except ValueError:
+            problems.append("line %d is not a record line" % number)
+            continue
+        if not isinstance(line, dict):
+            problems.append("line %d is not a record line" % number)
+            continue
+        seal = line.pop("seal", None)
+        if not isinstance(seal, str):
+            problems.append("line %d has no seal, so it was typed by hand or added outside the factory" % number)
+            continue
+        if not key:
+            problems.append("the build has no record key, so no seal can be checked")
+            break
+        if not hmac.compare_digest(seal, lib._seal_of(key, previous, line)):
+            problems.append("line %d was changed, or a line before it was removed or typed by hand" % number)
+        previous = seal
+        kept.append(text)
+    if problems:
+        more = " (and %d more)" % (len(problems) - 1) if len(problems) > 1 else ""
+        raise RecordNotTrusted(
+            "factory: report: the record of %s cannot be trusted: %s%s. No facts were computed and nothing was "
+            "written. Run factory check to see every problem." % (name, problems[0], more))
+    return "\n".join(kept) + ("\n" if kept else "")
+
+
+def _departures(lines):
+    items = [line for line in lines if line.get("kind") in lib.DEPARTURE_KINDS]
+    unexplained = [line for line in items
+                   if str(line.get("approved_by") or "").strip().lower() in lib._NO_APPROVAL
+                   or not str(line.get("reason") or "").strip()
+                   or str(line.get("owner_told") or "").strip().lower() in ("", "no")]
+    return items, unexplained
+
+
+def _planned_steps(build_dir, meta):
+    """The test steps the project's settings plan (tests.<name>), or [] when they cannot be read."""
+    folder = meta.get("repo") if isinstance(meta.get("repo"), str) else None
+    try:
+        cfg = lib.lenient_config(Path(folder)) if folder and Path(folder).is_dir() else lib.lenient_config()
+    except Exception:
+        cfg = {}
+    tests = cfg.get("tests") if isinstance(cfg, dict) else None
+    return ["tests.%s" % name for name in sorted(tests)] if isinstance(tests, dict) else []
+
+
+def facts(build_dir):
+    """Everything the owner may be told about a build, computed from its sealed record. Read only.
+
+    Raises RecordNotTrusted when any line is not sealed or the chain is broken."""
+    build_dir = Path(build_dir)
+    text = sealed_record(build_dir)
+    lines = [json.loads(raw) for raw in text.splitlines() if raw.strip()]
+    for line in lines:
+        line.pop("seal", None)
+    read = lib._read_text(text, build_dir)
+    meta = lib.load_meta(build_dir)
     spans = read["spans"]
     calls = [s for s in spans if s.get("kind") == "agent_call" and not lib.kit_helper_call(s)]
     status_of = lambda s: str(s.get("status") or "running").split(" ")[0]  # noqa: E731
@@ -80,9 +224,14 @@ def facts(build_dir):
         if role not in REVIEW_ROLES:
             continue
         family = _family(span)
+        status = status_of(span)
+        same = family in builder_families or family == "unknown"
         reviews.append({"role": role, "piece": span.get("node"), "try": span.get("iteration"),
-                        "model": span.get("model"), "company": family,
-                        "same_company_as_builder": family in builder_families or family == "unknown"})
+                        "call": span.get("call"), "model": span.get("model"), "company": family,
+                        "status": status if status in CLOSED else "open",
+                        "same_company_as_builder": same,
+                        # a failed or open outside call never counts as an independent review
+                        "counts_as_independent": status == "done" and not same and bool(builder_families)})
     commands = [s for s in spans if s.get("kind") == "command"]
     test_steps = {}
     for span in commands:
@@ -108,9 +257,33 @@ def facts(build_dir):
         plan = json.loads((build_dir / "plan.json").read_text(encoding="utf-8")).get("pieces") or []
     except (OSError, ValueError, AttributeError):
         plan = []
-    goals = lib.goals_board(build_dir, plan if isinstance(plan, list) else [])
+    plan = plan if isinstance(plan, list) else []
+    planned_pieces = [str(p.get("id")) for p in plan if isinstance(p, dict) and p.get("id")]
+    planned_steps = _planned_steps(build_dir, meta)
+    not_checked = []
+    for step in planned_steps:
+        if step not in test_steps:
+            not_checked.append("The test step %s in the settings has no result on the record." % step)
+    for piece in planned_pieces:
+        if piece not in checks:
+            not_checked.append("Piece %s in the plan has no check result on the record." % piece)
+    goals = lib.goals_board(build_dir, plan)
     summary = goals.get("summary") or {}
-    departures = lib.departures(build_dir)
+    goal_items = goals.get("items") or []
+    for item in goal_items:
+        if item["result"] in ("undecided", "not_yet"):
+            not_checked.append("Goal %s has not been checked yet." % item["id"])
+        elif item["result"] == "not_checked":
+            reason = (item.get("waiver") or {}).get("reason")
+            not_checked.append("Goal %s was not checked for real, by your choice%s." % (
+                item["id"], ": %s" % reason.rstrip(".") if reason else ""))
+    open_reviews = [r for r in reviews if r["status"] != "done"]
+    if open_reviews:
+        not_checked.append("%s did not end well or %s still open, so %s not counted as %s." % (
+            lib._count_phrase(len(open_reviews), "%d review call", "%d review calls"),
+            "is" if len(open_reviews) == 1 else "are", "it is" if len(open_reviews) == 1 else "they are",
+            "a review" if len(open_reviews) == 1 else "reviews"))
+    items, unexplained = _departures(lines)
     questions = [s for s in spans if s.get("kind") == "wait" and s.get("waiting_on") == "human"]
     finished = any(s.get("kind") == "feature" and status_of(s) == "done" for s in spans)
     counts = {
@@ -119,10 +292,13 @@ def facts(build_dir):
         "agent calls failed or stopped": len([s for s in calls if status_of(s) in ("failed", "stopped")]),
         "agent calls still open": len([s for s in calls if status_of(s) not in CLOSED]),
         "pieces worked on": len({s.get("node") for s in calls if s.get("node")}),
-        "pieces in the plan": len(plan) if isinstance(plan, list) else 0,
+        "pieces in the plan": len(plan),
         "reviews": len(reviews),
+        "independent reviews": len([r for r in reviews if r["counts_as_independent"]]),
         "commands": len(commands),
         "test results": len(results),
+        "test results passed": len([r for r in results if r["passed"]]),
+        "test results failed": len([r for r in results if not r["passed"]]),
         "questions to the owner": len(questions),
         "questions still open": len([s for s in questions if status_of(s) not in CLOSED]),
         "goals": summary.get("total", 0),
@@ -131,17 +307,33 @@ def facts(build_dir):
         "goals couldn't tell": summary.get("couldnt_tell", 0),
         "goals not checked for real": summary.get("not_checked", 0),
         "goals not checked yet": summary.get("waiting", 0),
-        "departures": departures["total"],
-        "departures unexplained": departures["unexplained"],
+        "departures": len(items),
+        "departures unexplained": len(unexplained),
     }
+    every_planned = all(step in test_steps for step in planned_steps) and all(p in checks for p in planned_pieces)
+    all_tests = bool(results) and every_planned and all(item["passed"] for item in results)
+    all_goals = bool(summary.get("total")) and summary.get("passed") == summary.get("total")
+    independent = (bool(reviews) and bool(builder_families) and all(r["counts_as_independent"] for r in reviews))
     flags = {
-        "independent_reviews": bool(reviews) and bool(builder_families)
-        and not any(item["same_company_as_builder"] for item in reviews),
-        "all_tests_pass": bool(results) and all(item["passed"] for item in results),
-        "all_goals_passed": bool(summary.get("total")) and summary.get("passed") == summary.get("total"),
+        "independent_reviews": independent,
+        "all_tests_pass": all_tests,
+        "all_goals_passed": all_goals,
+        "works": all_goals and all_tests,
         "finished": finished,
+        "ready_to_ship": finished and all_goals and all_tests and independent and not unexplained,
+        "secure": False,
     }
-    meta = read.get("meta") or {}
+    failed = []
+    for item in goal_items:
+        if item["result"] == "failed":
+            failed.append("Goal %s failed: %s" % (item["id"], item["result_text"]))
+    for item in results:
+        if not item["passed"]:
+            failed.append("The test result %s failed." % item["step"])
+    for span in calls:
+        if status_of(span) in ("failed", "stopped"):
+            failed.append("The agent call %s (%s) %s." % (span.get("call") or span.get("span_id"),
+                                                          span.get("actor") or "unknown role", status_of(span)))
     return {
         "build": "%s/%s" % (build_dir.parent.name, build_dir.name),
         "title": meta.get("title"),
@@ -150,14 +342,23 @@ def facts(build_dir):
         "builder_companies": builder_families,
         "reviews": reviews,
         "tests": results,
-        "goals": {"summary": summary.get("text"), "total": summary.get("total", 0)},
-        "departures": [lib.departure_text(line) for line in departures["items"]],
+        "planned_test_steps": planned_steps,
+        "planned_pieces": planned_pieces,
+        "goals": {"summary": summary.get("text"), "total": summary.get("total", 0),
+                  "items": [{"id": i["id"], "result": i["result"], "label": i["result_label"],
+                             "text": i["result_text"], "reasons": list(i.get("reasons") or []),
+                             "claim": i.get("claim"), "badges": [b["label"] for b in i.get("badges") or []]}
+                            for i in goal_items]},
+        "failed": failed,
+        "not_checked": not_checked,
+        "departures": [lib.departure_text(line) for line in items],
+        "warnings": list(goals.get("warnings") or []),
         "flags": flags,
     }
 
 
 def facts_text(data):
-    out = ["Facts for %s, computed from the record by factory report --for owner." % data["build"]]
+    out = ["Facts for %s, computed from the sealed record by factory report --for owner." % data["build"]]
     out.append("Counts: " + "; ".join("%s %d" % (name, value) for name, value in data["counts"].items()) + ".")
     out.append("Models by role:")
     if not data["models_by_role"]:
@@ -173,26 +374,97 @@ def facts_text(data):
         where = "piece %s" % item["piece"] if item.get("piece") else "the build"
         if item.get("try"):
             where += " try %s" % item["try"]
-        out.append("  %s, %s: %s%s" % (item["role"], where, item["company"],
-                                       ", the builder's company or not known" if item["same_company_as_builder"]
-                                       else ", another company than the builder"))
+        if item["same_company_as_builder"]:
+            who = ", the builder's company or not known"
+        else:
+            who = ", another company than the builder"
+        ended = "" if item["status"] == "done" else ", %s, so not counted" % (
+            "still open" if item["status"] == "open" else item["status"])
+        out.append("  %s, %s: %s%s%s" % (item["role"], where, item["company"], who, ended))
     out.append("Test results (latest of each):")
     if not data["tests"]:
         out.append("  none on the record")
     for item in data["tests"]:
         out.append("  %s: %s" % (item["step"], "passed" if item["passed"] else "failed"))
     out.append("Goals: %s" % (data["goals"]["summary"] or "no goal results on the record"))
+    out.append("What was not checked:")
+    for text in data["not_checked"] or ["nothing planned is missing a result"]:
+        out.append("  " + text)
     out.append("Departures from the rules:")
     if not data["departures"]:
         out.append("  none on the record")
     for text in data["departures"]:
         out.append("  " + text)
     flags = data["flags"]
-    out.append("Flags: independent reviews %s; all tests pass %s; all goals passed %s; finished %s." % tuple(
-        "yes" if flags[key] else "no" for key in ("independent_reviews", "all_tests_pass", "all_goals_passed",
-                                                  "finished")))
+    out.append("Flags: independent reviews %s; all tests pass %s; all goals passed %s; finished %s; ready to ship %s."
+               % tuple("yes" if flags[key] else "no" for key in ("independent_reviews", "all_tests_pass",
+                                                                 "all_goals_passed", "finished", "ready_to_ship")))
     return "\n".join(out)
 
+
+# ---------------------------------------------------------------------------
+# the message to the owner: a fixed template filled from the facts
+# ---------------------------------------------------------------------------
+
+def _quote(text, limit=300):
+    return '"%s"' % " ".join(str(text).split())[:limit].replace('"', "'")
+
+
+def owner_message(data):
+    """The message to the owner, written only from the facts. Every sentence comes from this template."""
+    counts = data["counts"]
+    out = ["Update on build %s, written by Factory from its sealed record." % data["build"], ""]
+    out.append("Results per goal:")
+    goals = data["goals"]["items"]
+    if not goals:
+        out.append("- No goal has a result on the record yet.")
+    for item in goals:
+        line = "- %s: %s." % (item["id"], item["label"])
+        if item["result"] == "couldnt_tell" and item["reasons"]:
+            line = "- %s: %s, because %s." % (item["id"], item["label"], "; ".join(item["reasons"][:2]))
+        if item["badges"]:
+            line += " Badges: %s." % ", ".join(item["badges"])
+        if item.get("claim"):
+            line += " Its contract claims: %s." % _quote(item["claim"])
+        out.append(line)
+    if data["goals"]["summary"]:
+        out.append(data["goals"]["summary"])
+    out += ["", "What failed:"]
+    out += ["- " + text for text in data["failed"]] or ["- Nothing on the record failed."]
+    out += ["", "What was not checked:"]
+    out += ["- " + text for text in data["not_checked"]] or ["- Every planned test step, piece and goal has a result "
+                                                              "on the record."]
+    out += ["", "Counts from the record:"]
+    out.append("- %s, %s; %s, %s from another company than the builder that ended well."
+               % (lib._count_phrase(counts["agent calls"], "%d agent call", "%d agent calls"),
+                  lib._count_phrase(counts["agent calls failed or stopped"], "%d agent call failed or stopped",
+                                    "%d agent calls failed or stopped"),
+                  lib._count_phrase(counts["reviews"], "%d review", "%d reviews"),
+                  lib._count_phrase(counts["independent reviews"], "%d independent review",
+                                    "%d independent reviews")))
+    out.append("- %s: %s, %s."
+               % (lib._count_phrase(counts["test results"], "%d test result", "%d test results"),
+                  lib._count_phrase(counts["test results passed"], "%d test result passed",
+                                    "%d test results passed"),
+                  lib._count_phrase(counts["test results failed"], "%d test result failed",
+                                    "%d test results failed")))
+    out.append("- %s, %s."
+               % (lib._count_phrase(counts["departures"], "%d departure from the rules",
+                                    "%d departures from the rules"),
+                  lib._count_phrase(counts["departures unexplained"], "%d departure unexplained",
+                                    "%d departures unexplained")))
+    out += ["", "Limits:"]
+    out += ["- " + text for text in LIMITS]
+    for warning in data["warnings"]:
+        out.append("- " + warning.rstrip(".") + ".")
+    if not data["flags"]["finished"]:
+        out.append("- The build is not closed yet.")
+    return "\n".join(out) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# checking a draft
+# ---------------------------------------------------------------------------
 
 def _models_in_facts(data):
     words = set()
@@ -206,6 +478,9 @@ def _models_in_facts(data):
 
 
 def _number(text):
+    text = text.lower()
+    if text in NUMBER_WORDS:
+        return NUMBER_WORDS[text]
     try:
         value = float(text.replace(",", "."))
     except ValueError:
@@ -213,8 +488,45 @@ def _number(text):
     return int(value) if value.is_integer() else value
 
 
+def _field_after(text):
+    """The field the words at the start of `text` count, or None."""
+    rest = _LEAD_RE.sub("", text, count=1)
+    for field, pattern in COUNT_WORDS:
+        if re.match(pattern, rest, re.I):
+            return field
+    return None
+
+
+def _field_value(data, field):
+    counts = data["counts"]
+    if field == "pieces":
+        return {counts["pieces worked on"], counts["pieces in the plan"]}
+    return {counts.get(field)}
+
+
+_WHOLE_BEFORE_RE = re.compile(r"\b(?:of|out of)\s+$", re.I)
+_WHOLE_OF = {"goals passed": "goals", "goals failed": "goals", "goals couldn't tell": "goals",
+             "goals not checked for real": "goals", "goals not checked yet": "goals",
+             "test results passed": "test results", "test results failed": "test results",
+             "agent calls finished": "agent calls", "agent calls failed or stopped": "agent calls",
+             "agent calls still open": "agent calls", "independent reviews": "reviews",
+             "pieces in the plan": "pieces", "questions still open": "questions to the owner",
+             "departures unexplained": "departures"}
+_WORD_NUMBER_RE = re.compile(r"\b(%s)\b" % "|".join(NUMBER_WORDS), re.I)
+
+
+def _numbers(text):
+    """[(start, end, word, value)] for every number written in digits or words, in order."""
+    found = []
+    for match in NUMBER_RE.finditer(text):
+        found.append((match.start(), match.end(), match.group(1), _number(match.group(1))))
+    for match in _WORD_NUMBER_RE.finditer(text):
+        found.append((match.start(), match.end(), match.group(1), NUMBER_WORDS[match.group(1).lower()]))
+    return sorted(found)
+
+
 def check_message(message, data):
-    """[plain problem lines] for a draft message; empty when it matches the facts."""
+    """[plain problem lines] for a draft message; empty when every claim in it matches the facts."""
     problems = []
     models = _models_in_facts(data)
     stripped = message
@@ -222,27 +534,42 @@ def check_message(message, data):
         word = match.group(0)
         if not any(word.lower() in known for known in models):
             problems.append("The model name \"%s\" is not in the facts: no call on the record used it." % word)
-        stripped = stripped.replace(word, " ")
-    text = facts_text(data)
-    fact_text = text
-    for known in models:
-        fact_text = re.sub(re.escape(known), " ", fact_text, flags=re.I)
-    allowed = {_number(found) for found in NUMBER_RE.findall(fact_text)}
-    allowed.discard(None)
+        stripped = stripped.replace(word, " " * len(word))
+    # goal ids such as G1.2 and call names such as N1.maker.2 are names, not counts
+    stripped = re.sub(r"\b[A-Za-z][\w-]*\d[\w.-]*", lambda m: " " * len(m.group(0)), stripped)
     reported = set()
-    for found in NUMBER_RE.findall(stripped):
-        value = _number(found)
-        if value is not None and value not in allowed and found not in reported:
-            reported.add(found)
-            problems.append("The number %s is not in the facts for this build." % found)
-    for word, value in NUMBER_WORDS.items():
-        if re.search(r"\b%s\b" % word, stripped, re.I) and value not in allowed and word not in reported:
-            reported.add(word)
-            problems.append("The number \"%s\" (%d) is not in the facts for this build." % (word, value))
-    for pattern, flag, label, why in GUARDED:
-        if pattern.search(message) and not data["flags"][flag]:
-            problems.append("The words \"%s\" are not allowed here: %s, and the record does not show that."
-                            % (label, why))
+    numbers = _numbers(stripped)
+    for start, end, word, value in numbers:
+        after = stripped[end:end + 80]
+        before = stripped[max(0, start - 12):start]
+        fraction = _FRACTION_RE.match(after)
+        if fraction:
+            # "2 of 6 goals passed": the 2 counts the outcome
+            field = _field_after(after[fraction.end():])
+        else:
+            field = _field_after(after)
+            if field is not None and _WHOLE_BEFORE_RE.search(before):
+                # ... and the 6 counts the whole
+                field = _WHOLE_OF.get(field, field)
+        shown = word if word.isdigit() else "\"%s\" (%s)" % (word, value)
+        if field is None:
+            if word.lower() in LOOSE_WORDS:
+                continue
+            if word.lower() not in reported:
+                reported.add(word.lower())
+                problems.append("The number %s does not say what it counts in words the facts use (for example "
+                                "goals passed, test results, agent calls, reviews), so it cannot be checked against "
+                                "the record." % shown)
+            continue
+        allowed = sorted(v for v in _field_value(data, field) if v is not None)
+        if value not in allowed:
+            problems.append("The number %s is given for %s, but the facts say %s." % (
+                shown, field, " or ".join(str(v) for v in allowed) or "nothing"))
+    for flag, pattern, label, why in CLAIMS:
+        found = pattern.search(message)
+        if found and not data["flags"].get(flag):
+            problems.append("The words \"%s\" (%s) are not allowed here: %s, and the record does not show that."
+                            % (found.group(0).strip(), label, why))
     return problems
 
 
@@ -259,6 +586,7 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(prog="factory report", add_help=False, allow_abbrev=False)
     parser.add_argument("--for", dest="audience")
+    parser.add_argument("--message", dest="write_message", action="store_true")
     parser.add_argument("--check-message", dest="message")
     parser.add_argument("--dry-run", dest="dry_run", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -276,11 +604,18 @@ def main(argv=None):
         sys.stderr.write("factory: report: unknown arguments %s (try: factory report --help)\n" % " ".join(extra))
         return lib.EXIT.USAGE
     if (args.audience is None) == (args.message is None):
-        sys.stderr.write("factory: report: give --for owner to print the facts, or --check-message <file> to "
-                         "check a draft against them\n")
+        sys.stderr.write("factory: report: give --for owner to print the facts (add --message to write the message "
+                         "to the owner), or --check-message <file> to check a draft against them\n")
         return lib.EXIT.USAGE
     if args.audience is not None and args.audience != "owner":
         sys.stderr.write("factory: report: the only report so far is --for owner\n")
+        return lib.EXIT.USAGE
+    if args.write_message and args.audience is None:
+        sys.stderr.write("factory: report: --message goes with --for owner\n")
+        return lib.EXIT.USAGE
+    if args.message is not None and args.dry_run:
+        sys.stderr.write("factory: report: --check-message never saves a draft, so --dry-run is not needed. To put a "
+                         "message in the outbox, use factory report --for owner --message.\n")
         return lib.EXIT.USAGE
     try:
         build = lib.select_build(args.build)
@@ -288,8 +623,26 @@ def main(argv=None):
     except lib.FactoryError as exc:
         sys.stderr.write(exc.line() + "\n")
         return exc.code
-    if args.audience == "owner":
+    if args.audience == "owner" and not args.write_message:
         sys.stdout.write((json.dumps(data, indent=2, sort_keys=True) if args.json else facts_text(data)) + "\n")
+        return lib.EXIT.OK
+    if args.write_message:
+        message = owner_message(data)
+        if args.dry_run:
+            sys.stdout.write(message)
+            sys.stdout.write("(Not saved: --dry-run.)\n")
+            return lib.EXIT.OK
+        target = _outbox_name(build.dir)
+        with open(str(target), "x", encoding="utf-8") as stream:
+            stream.write(message)
+        facts_hash = hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
+        stamp = lib.now()
+        lib.append(build.dir, {"kind": "owner_message", "actor": "kit", "status": "done", "start": stamp,
+                               "end": stamp, "file": "outbox/" + target.name, "generated": True,
+                               "sha256": hashlib.sha256(message.encode("utf-8")).hexdigest(),
+                               "facts_sha256": facts_hash})
+        sys.stdout.write(message)
+        sys.stdout.write("Saved to the outbox: %s\n" % target)
         return lib.EXIT.OK
     path = Path(args.message)
     try:
@@ -302,25 +655,14 @@ def main(argv=None):
         return lib.EXIT.EMPTY
     problems = check_message(message, data)
     if problems:
-        sys.stdout.write("The message does not match the record for %s. Nothing was put in the outbox.\n"
+        sys.stdout.write("The draft does not match the record for %s. Nothing was put in the outbox.\n"
                          % data["build"])
         for line in problems:
             sys.stdout.write("  - %s\n" % line)
         sys.stdout.write("Run factory report --for owner to see the facts.\n")
         return lib.EXIT.NO
-    if args.dry_run:
-        sys.stdout.write("The message matches the record for %s. Not saved (--dry-run).\n" % data["build"])
-        return lib.EXIT.OK
-    target = _outbox_name(build.dir)
-    with open(str(target), "x", encoding="utf-8") as stream:
-        stream.write(message)
-    facts_hash = hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
-    stamp = lib.now()
-    lib.append(build.dir, {"kind": "owner_message", "actor": "kit", "status": "done", "start": stamp,
-                           "end": stamp, "file": "outbox/" + target.name,
-                           "sha256": hashlib.sha256(message.encode("utf-8")).hexdigest(),
-                           "facts_sha256": facts_hash})
-    sys.stdout.write("The message matches the record for %s. Saved to the outbox: %s\n" % (data["build"], target))
+    sys.stdout.write("The draft matches the record for %s. It was not saved: only the message Factory writes "
+                     "(factory report --for owner --message) goes to the outbox.\n" % data["build"])
     return lib.EXIT.OK
 
 

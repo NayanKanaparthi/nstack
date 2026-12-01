@@ -305,8 +305,9 @@ def _with_empty_tools(cmd):
 
 # Claude flags a research launch drops: they could open files, commands or other tools.
 _RESEARCH_DROP_ONE = ("--tools", "--allowedtools", "--allowed-tools", "--disallowedtools", "--disallowed-tools",
-                      "--permission-mode", "--add-dir", "--mcp-config", "--settings", "--agents", "--plugin-dir")
-_RESEARCH_DROP_FLAG = ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions")
+                      "--permission-mode", "--add-dir", "--mcp-config", "--settings", "--agents", "--plugin-dir",
+                      "--output-format")
+_RESEARCH_DROP_FLAG = ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--verbose")
 
 
 def _with_web_tools_only(cmd):
@@ -327,7 +328,9 @@ def _with_web_tools_only(cmd):
         if low in _RESEARCH_DROP_FLAG:
             continue
         out.append(part)
-    return out + ["--tools", WEB_TOOLS, "--allowedTools", WEB_TOOLS, "--strict-mcp-config"]
+    # stream-json shows each page the researcher fetched, so research can confirm its sources (item 9)
+    return out + ["--tools", WEB_TOOLS, "--allowedTools", WEB_TOOLS, "--strict-mcp-config",
+                  "--output-format", "stream-json", "--verbose"]
 
 
 WEB_TOOLS = "WebSearch,WebFetch"
@@ -508,10 +511,12 @@ def cmd_run_role(argv):
                   "is free or may keep what it is sent. Not launched."
                   % (len(found), ", ".join(sorted(set(found))), chosen), "privacy scan found private text")
     if args.research:
+        # Only a prompt factory research put on the sealed record, built from owner-approved text (red team 4,
+        # item 7); the privacy scan runs again, and an unreadable private patterns file stops it.
         import research
-        found = research.privacy_problems(user_text, cfg)
-        if found:
-            _fail(lib.EXIT.USAGE, research.refusal_text(found), "research question not plain public words")
+        problem = research.launch_problems(user_text, cfg, lib.select_build(args).dir)
+        if problem:
+            _fail(lib.EXIT.USAGE, problem, "research prompt not approved or not plain public words")
     argv_out = _fill(cmd, chosen, effort)
     if _is_claude(runner_name, argv_out):
         argv_out = _with_web_tools_only(argv_out) if args.research else _with_empty_tools(argv_out)

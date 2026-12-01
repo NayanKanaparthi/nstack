@@ -1,5 +1,5 @@
 {
-  "about": "The kit's rule list. Each rule: id, status (enforced: the named tests in tests/ or tests_v2/ fail when it breaks; on trust: an instruction no code checks), its words, the tests that prove it, and the doc sentences that state it (each with a [enforced by code] or [on trust] label in README, SKILL, PROCESS or REFERENCE). Read by factory rules and by tests/test_doc_claims.py.",
+  "about": "The kit's rule list. Each rule: id, status (enforced: the named tests in tests/ or tests_v2/ are meant to fail when it breaks, and factory rules verify runs them; on trust: an instruction no code checks), its words, the tests named for it, and the doc sentences that state it (each with a [enforced by code] or [on trust] label in README, SKILL, PROCESS or REFERENCE). Read by factory rules and by tests/test_doc_claims.py.",
   "rules": [
     {
       "id": "outside-company",
@@ -233,7 +233,7 @@
     {
       "id": "owner-messages-from-outbox",
       "status": "on trust",
-      "text": "Messages to the owner are sent only from the outbox, after `factory report --check-message` passed them.",
+      "text": "Messages to the owner are sent only from the outbox, which holds only messages Factory wrote with `factory report --for owner --message`.",
       "claims": [
         "Send the owner only messages from the outbox.",
         "Nothing else writes to the outbox, and the orchestrator sends the owner only messages from it."
@@ -373,13 +373,14 @@
     {
       "id": "breaks-must-be-caught",
       "status": "enforced",
-      "text": "A check that does not notice Factory's small breaks does not get the badge Tests catch breaks, and the rule for it is fixed in code.",
+      "text": "A check that does not notice Factory's small code changes does not get the badge Caught Factory's code changes, and the rule for it is fixed in code. The badge shows the check notices changes to the code, not that it tests what the code does.",
       "tests": [
         "test_b_weak_test_trap_a_check_that_only_asserts_something_came_back_is_refused",
-        "test_a_lower_setting_does_not_lower_the_rule_and_the_rule_is_sealed"
+        "test_a_lower_setting_does_not_lower_the_rule_and_the_rule_is_sealed",
+        "test_rt4_8_the_breaks_badge_is_caught_factorys_code_changes"
       ],
       "claims": [
-        "A good check fails on those breaks; a check that still passes does not test the behaviour, and the goal does not get the badge Tests catch breaks."
+        "A check that still passes on too many of those changes does not get the badge Caught Factory's code changes."
       ]
     },
     {
@@ -554,21 +555,30 @@
     {
       "id": "research-on-failure",
       "status": "enforced",
-      "text": "When a goal fails twice, research on the plain failure reason runs before the outside diagnosis, and its notes are passed on only as quoted data.",
+      "text": "When a goal fails twice, research with a fixed question built from the goal's approved claim runs before the outside diagnosis; nothing is sent without an approved contract, and the notes are passed on only as quoted data.",
       "tests": [
         "test_S5_7_a_goal_failing_twice_gets_research_before_the_diagnosis_and_the_next_builder",
         "test_S5_7_the_setting_turns_research_in_the_build_off",
-        "test_S5_8_notes_are_quoted_under_a_fixed_header"
+        "test_S5_8_notes_are_quoted_under_a_fixed_header",
+        "test_S5_18_a_stuck_goal_without_an_approved_contract_sends_nothing"
       ],
       "claims": [
-        "When a goal fails twice, the engine first runs the researcher on the plain failure reason (the goal text, the failure in plain words, the declared tech stack; never test output, code or paths), then hands the quoted notes, not the web pages, to the outside diagnosis and to the next builder round."
+        "When a goal fails twice, the engine first runs the researcher with a fixed question built from that goal's approved claim (never the failure, test output, code or paths), then hands the quoted notes, not the web pages, to the outside diagnosis and to the next builder round.",
+        "When a goal fails twice in the build, the engine sends only a fixed question built from that goal's approved claim, never the failure, test output, code or paths, and nothing when the goal has no approved contract."
       ]
     },
     {
       "id": "research-plain-words",
       "status": "enforced",
-      "text": "Research sends only plain public words through a web-only command, and a reply counts only with two sources.",
+      "text": "Research sends only a question listed in a contract the owner approved and that goal's approved claim, through a web-only command, and a reply counts only with two sources the researcher's tool trace shows it fetched.",
       "tests": [
+        "test_S5_11_a_question_the_owner_did_not_approve_is_not_sent",
+        "test_S5_12_only_the_approved_question_and_claim_are_sent",
+        "test_S5_13_a_contract_changed_after_approval_is_not_sent",
+        "test_S5_14_an_unreadable_private_patterns_file_stops_research",
+        "test_S5_15_a_prompt_typed_by_hand_or_logged_by_hand_is_never_launched",
+        "test_S5_16_only_pages_the_trace_shows_fetched_count_as_sources",
+        "test_S5_17_links_without_a_tool_trace_are_not_confirmed",
         "test_S5_2_code_keys_paths_and_personal_data_are_not_sent",
         "test_S5_5_a_claude_research_launch_gets_web_tools_only",
         "test_S5_6_no_research_command_or_unverified_command_is_refused",
@@ -576,7 +586,9 @@
         "test_S5_3_reply_is_saved_and_the_call_and_sources_are_recorded"
       ],
       "claims": [
-        "Links are kept as text; Factory never opens them."
+        "Links are kept as text; Factory never opens them.",
+        "The question must be written word for word under `\"research\"` in a goal's contract in `CONTRACTS.json`, and that contract must be approved by you as it is now, so you approve the questions with the plan; anything else is not sent and the record says why.",
+        "A source link counts only when the researcher's own tool trace shows it fetched that page without an error; other links are kept and shown as not confirmed, and they do not count toward the two sources a reply needs."
       ]
     },
     {
@@ -858,26 +870,64 @@
       "tests": [
         "test_closing_an_incident_with_no_rule_id_is_refused_with_a_plain_message",
         "test_an_incident_takes_its_status_from_the_rule_list_or_must_say_it",
-        "test_G0_1_incident_and_deviation_require_rule"
+        "test_G0_1_incident_and_deviation_require_rule",
+        "test_rt4_10_a_rule_not_on_the_list_cannot_be_closed_as_enforced"
       ],
       "claims": [
-        "The rule ids are in the kit's rule list (`factory rules list`); an incident is refused without a rule id and that rule's status, and a rule that is not on the list needs `--rule-status on-trust`, or `--rule-status enforced --rule-test <test name>`.",
-        "An incident is closed only with a rule id and that rule's status: a rule on the kit's list brings its own status (enforced by a named test, or on trust), and a new rule needs `--rule-status on-trust` or `--rule-status enforced --rule-test <test name>`.",
+        "The rule ids are in the kit's rule list (`factory rules list`); an incident is refused without a rule id and that rule's status, and a rule that is not on the list is on trust and needs `--rule-status on-trust` (only rules on the list can be enforced).",
+        "An incident is closed only with a rule id and that rule's status: a rule on the kit's list brings its own status (enforced, with its named tests, or on trust), and a new rule is on trust and needs `--rule-status on-trust`; only rules on the list can be enforced.",
         "Anything else is refused with a plain message and nothing is written."
       ]
     },
     {
       "id": "owner-message-check",
       "status": "enforced",
-      "text": "A message to the owner is refused when a number or model name is not in the facts, or a guarded word lacks its flag; only a message that passed reaches the outbox.",
+      "text": "The owner report uses only a fully sealed record; the message to the owner is written by Factory from the facts and only it reaches the outbox; a draft is refused when a number does not match the field it names, a model name is not in the facts, or a claim word or synonym lacks its computed flag.",
       "tests": [
+        "test_rt4_5_one_hand_typed_line_makes_the_owner_report_refuse",
+        "test_rt4_5_a_changed_sealed_line_breaks_the_chain_and_the_report_refuses",
+        "test_rt4_6_the_owner_message_is_written_from_the_facts_and_only_it_reaches_the_outbox",
+        "test_rt4_6_the_red_team_drafts_are_refused_with_zero_goals_passed",
+        "test_rt4_6_a_number_must_match_the_field_it_names",
+        "test_rt4_6_a_failed_or_open_outside_call_is_not_an_independent_review",
+        "test_rt4_6_all_tests_pass_needs_a_result_for_every_planned_test_step_and_piece",
         "test_a_draft_that_says_9_runs_when_the_facts_say_4_fails_and_names_the_number",
         "test_independent_fails_when_reviewer_and_maker_share_a_company",
         "test_a_message_that_matches_the_facts_goes_to_the_outbox"
       ],
       "claims": [
-        "It refuses a message with a number or a model name that is not in the facts, or with the words \"independent\", \"all tests pass\", \"proven\", \"verified\" or \"done\" when the record does not support them, and names each problem; a message that passes is saved in the build's outbox folder.",
-        "`factory report --check-message draft.md` compares a draft message to the owner with those facts and refuses it, one plain line per problem, when"
+        "Only messages made this way reach the outbox.",
+        "It refuses the draft, one plain line per problem, when",
+        "The facts come only from sealed lines: when any line of the record is not sealed, was changed, or the chain of seals is broken, the report computes nothing and refuses with one plain message naming the first bad line.",
+        "Each flag is computed by code from the sealed record."
+      ]
+    },
+    {
+      "id": "rules-sealed-and-run",
+      "status": "enforced",
+      "text": "The rules audit counts only sealed incident and departure lines, an unlisted rule is never enforced, and factory rules verify runs every named test of the enforced rules in its own process.",
+      "tests": [
+        "test_rt4_10_the_audit_reads_only_sealed_incident_lines",
+        "test_rt4_10_a_rule_not_on_the_list_cannot_be_closed_as_enforced",
+        "test_rt4_10_rules_verify_runs_each_named_test_in_its_own_process",
+        "test_rt4_10_rules_verify_runs_the_real_tests_of_one_rule"
+      ],
+      "claims": [
+        "It reads only sealed record lines: incident and departure lines that are not sealed or were changed are not counted, and the audit says how many there were in each build.",
+        "`factory rules verify [--rule <id>] [--json]` runs every test the enforced rules name, each in its own process, and fails when one of them fails, errors or is skipped."
+      ]
+    },
+    {
+      "id": "board-current-contract",
+      "status": "enforced",
+      "text": "A recorded pass is shown only while the contract its runs checked, the contract in the plan now and the owner's latest approval are the same, and the service badge and fault runs are checked for each service.",
+      "tests": [
+        "test_rt4_12_a_pass_is_out_of_date_once_the_contract_changes",
+        "test_rt4_12_a_wrong_reply_from_one_service_does_not_cover_another",
+        "test_rt4_12_the_service_badge_needs_real_calls_to_every_service"
+      ],
+      "claims": [
+        "A contract edited after the check, approved again or not, or a plan file that cannot be read, shows the goal as \"Couldn't tell\" with the reason \"the contract or your approval changed after this check ran\" until it is checked again."
       ]
     },
     {

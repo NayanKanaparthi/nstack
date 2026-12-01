@@ -41,7 +41,7 @@
     "claude": {"text_only_verified": true, "cmd": ["claude", "-p", "--model", "{model}", "--effort", "{effort}", "--permission-mode", "acceptEdits"],
                "text_only_cmd": ["claude", "-p", "--model", "{model}", "--effort", "{effort}", "--tools", ""],
                "research_verified": true,
-               "research_cmd": ["claude", "-p", "--model", "{model}", "--effort", "{effort}", "--tools", "WebSearch,WebFetch", "--allowedTools", "WebSearch,WebFetch", "--strict-mcp-config"]},
+               "research_cmd": ["claude", "-p", "--model", "{model}", "--effort", "{effort}", "--tools", "WebSearch,WebFetch", "--allowedTools", "WebSearch,WebFetch", "--strict-mcp-config", "--output-format", "stream-json", "--verbose"]},
     "codex": {"text_only_verified": true, "cmd": ["codex", "exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}", "-s", "workspace-write", "-"],
               "text_only_cmd": ["codex", "exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}", "--sandbox", "read-only", "--skip-git-repo-check", "-"],
               "research_verified": true,

@@ -1,9 +1,11 @@
-"""Issue 30: messages to the owner are checked against the record.
+"""Issue 30: messages to the owner come from the record.
 
-`factory report --for owner` prints the facts computed from the record. `factory report
---check-message <file>` refuses a draft whose numbers or model names are not in those facts, or
-that says "independent", "all tests pass", "proven", "verified" or "done" when the record does not
-support it. Only a message that passed reaches the build's outbox. Real commands, real files.
+`factory report --for owner` prints the facts computed from the sealed record. `factory report
+--check-message <file>` refuses a draft whose numbers do not name a field and match it, whose model
+names are not in those facts, or that says "independent", "all tests pass", "proven", "verified",
+"done" or their synonyms when the record does not support it. A checked draft is never saved: only
+the message Factory writes with `--for owner --message` reaches the build's outbox (red team 4,
+item 6; its own tests are in test_v3_rt4_owner.py). Real commands, real files.
 """
 
 import json
@@ -94,7 +96,8 @@ class OwnerFacts(ReportCase):
         self.assertEqual(same, {"test-writer": False, "checker": True})
         self.assertEqual(data["tests"], [{"step": "tests.fast", "passed": True, "exit_code": 0}])
         self.assertEqual(data["flags"], {"independent_reviews": False, "all_tests_pass": True,
-                                         "all_goals_passed": False, "finished": False})
+                                         "all_goals_passed": False, "finished": False, "works": False,
+                                         "ready_to_ship": False, "secure": False})
         text = self.ok("report", "--for", "owner").stdout
         self.assertIn("agent calls 4;", text)
         self.assertIn("checker, piece N1: anthropic, the builder's company or not known", text)
@@ -104,14 +107,17 @@ class OwnerFacts(ReportCase):
 class MessageCheck(ReportCase):
     def test_a_draft_that_says_9_runs_when_the_facts_say_4_fails_and_names_the_number(self):
         """Issue 30 test: a draft says "9 runs" and the facts say 4: the check fails and names the number."""
-        result = self.check("The builders made 9 runs on the export piece.\n")
+        result = self.check("The builders made 9 agent calls on the export piece.\n")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("The number 9 is not in the facts for this build.", result.stdout)
+        self.assertIn("The number 9 is given for agent calls, but the facts say 4.", result.stdout)
         self.assertIn("Nothing was put in the outbox.", result.stdout)
         self.assertEqual(self.outbox(), [])
-        words = self.check("The builders made nine runs.\n")
+        words = self.check("The builders made nine calls.\n")
         self.assertEqual(words.returncode, 1, words.stdout)
         self.assertIn("\"nine\" (9)", words.stdout)
+        runs = self.check("The builders made 9 runs on the export piece.\n")
+        self.assertEqual(runs.returncode, 1, runs.stdout)
+        self.assertIn("The number 9 does not say what it counts", runs.stdout)
         good = self.check("The agents made 4 calls on the export piece.\n")
         self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
 
@@ -119,7 +125,7 @@ class MessageCheck(ReportCase):
         """Issue 30 test: "independent" when a reviewer and the maker share a company fails."""
         result = self.check("An independent checker approved the export piece.\n")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("The words \"independent\" are not allowed here", result.stdout)
+        self.assertIn("The words \"independent\" (independent) are not allowed here", result.stdout)
         self.assertEqual(self.outbox(), [])
         model = self.check("The work was checked by gpt-7-turbo.\n")
         self.assertEqual(model.returncode, 1, model.stdout)
@@ -148,19 +154,24 @@ class MessageCheck(ReportCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_a_message_that_matches_the_facts_goes_to_the_outbox(self):
-        """Only a message that passed the check is saved in the outbox, with its fingerprint on the record."""
+        """Only the message Factory writes from the facts reaches the outbox, with its fingerprint on the record.
+
+        A draft is checked and never saved, whether it passes or not."""
         self.assertEqual(self.check("All tests pass and the work is done.\n").returncode, 1)
         self.assertEqual(self.outbox(), [])
         self.assertEqual(self.check("Every goal was proven.\n").returncode, 1)
-        dry = self.factory("report", "--check-message", self.draft("All tests pass after 4 agent calls.\n"),
-                           "--dry-run")
-        self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
-        self.assertEqual(self.outbox(), [])
         text = "All tests pass after 4 agent calls, 2 of them reviews.\n"
         result = self.check(text)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("It was not saved", result.stdout)
+        self.assertEqual(self.outbox(), [])
+        dry = self.factory("report", "--check-message", self.draft(text), "--dry-run")
+        self.assertEqual(dry.returncode, 2, dry.stdout + dry.stderr)
+        made = self.ok("report", "--for", "owner", "--message")
         self.assertEqual(self.outbox(), ["001.md"])
-        self.assertEqual((self.build / "outbox" / "001.md").read_text(), text)
+        saved_text = (self.build / "outbox" / "001.md").read_text()
+        self.assertIn("written by Factory from its sealed record", saved_text)
+        self.assertIn(saved_text.splitlines()[0], made.stdout)
         lines = [json.loads(l) for l in (self.build / "trace.jsonl").read_text().splitlines() if l.strip()]
         saved = [l for l in lines if l.get("kind") == "owner_message"]
         self.assertEqual(len(saved), 1)
@@ -169,7 +180,9 @@ class MessageCheck(ReportCase):
         self.assertNotEqual(typed.returncode, 0, "an outbox line cannot be typed by hand")
         self.ok("finish")
         self.assertEqual(self.check("The build is done.\n").returncode, 0)
+        self.ok("report", "--for", "owner", "--message")
         self.assertEqual(self.outbox(), ["001.md", "002.md"])
+        self.assertNotIn("The build is not closed yet.", (self.build / "outbox" / "002.md").read_text())
 
 
 if __name__ == "__main__":

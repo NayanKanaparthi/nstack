@@ -1,9 +1,10 @@
 """Issue 34: every incident ends as a check or an honest label.
 
 An incident is closed only with a rule id and that rule's status: a rule on the kit's rule list
-(rules.json) brings its own status and tests, a new rule must say on-trust, or enforced with the
-test that proves it. `factory rules audit` lists every rule on trust with the last time it was
-broken, across the builds in the Factory home. Real commands, real files.
+(rules.json) brings its own status and tests, and a rule not on the list is on trust (red team 4,
+item 10: only listed rules can be enforced). `factory rules audit` lists every rule on trust with the
+last time it was broken, across the builds in the Factory home, from sealed lines only. `factory rules
+verify` runs each named test of the enforced rules in its own process. Real commands, real files.
 """
 
 import json
@@ -105,14 +106,6 @@ class IncidentsNeedARule(RulesCase):
                      "is on trust on the rule list")
         self.refused(self.factory(*INCIDENT, "--rule", "export-keeps-columns"), "not on the rule list",
                      "--rule-status")
-        self.refused(self.factory(*INCIDENT, "--rule", "export-keeps-columns", "--rule-status", "enforced"),
-                     "--rule-test")
-        ok = self.factory(*INCIDENT, "--rule", "export-keeps-columns", "--rule-status", "enforced",
-                          "--rule-test", "test_export_keeps_columns")
-        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-        line = self.lines()[-1]
-        self.assertEqual((line["rule_status"], line["rule_tests"], line["rule_listed"]),
-                         ("enforced", ["test_export_keeps_columns"], False))
         ok = self.factory(*INCIDENT, "--rule", "export-is-small", "--rule-status", "on-trust")
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
         self.assertEqual(self.lines()[-1]["rule_status"], "on trust")
@@ -138,7 +131,7 @@ class RulesAudit(RulesCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         audit = self.factory("rules", "audit", "--json")
         self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
-        rows = {row["id"]: row for row in json.loads(audit.stdout)}
+        rows = {row["id"]: row for row in json.loads(audit.stdout)["rules"]}
         self.assertEqual((rows["maker-checker-apart"]["last"], rows["maker-checker-apart"]["build"],
                           rows["maker-checker-apart"]["times"]), ("2026-11-28T15:30:00Z", "toy/two", 3))
         self.assertIsNone(rows["wait-timer"]["last"])
@@ -149,6 +142,82 @@ class RulesAudit(RulesCase):
         self.assertIn("maker-checker-apart: last broken 2026-11-28T15:30:00Z in toy/two (3 times on the record)",
                       text.stdout)
         self.assertIn("wait-timer: never broken on the record", text.stdout)
+
+
+class Rt4Rules(RulesCase):
+    """Red team 4, item 10: rule status and incident history are no longer self-asserted."""
+
+    def test_rt4_10_a_rule_not_on_the_list_cannot_be_closed_as_enforced(self):
+        """An unlisted rule claiming enforced with any test name is refused; it closes as on trust only."""
+        before = len(self.lines())
+        output = self.refused(self.factory(*INCIDENT, "--rule", "export-keeps-columns", "--rule-status", "enforced",
+                                           "--rule-test", "test_export_keeps_columns"),
+                              "cannot be called enforced", "Nothing was written")
+        self.assertIn("rules.json", output)
+        self.assertEqual(len(self.lines()), before)
+        self.refused(self.factory(*INCIDENT, "--rule", "export-keeps-columns", "--rule-status", "on-trust",
+                                  "--rule-test", "test_export_keeps_columns"), "--rule-test is not taken")
+        ok = self.factory(*INCIDENT, "--rule", "export-keeps-columns", "--rule-status", "on-trust")
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        line = self.lines()[-1]
+        self.assertEqual((line["rule_status"], line["rule_tests"], line["rule_listed"]), ("on trust", [], False))
+
+    def test_rt4_10_the_audit_reads_only_sealed_incident_lines(self):
+        """A hand-typed incident line, newer than the real one, is not counted, and the audit says so."""
+        result = self.factory(*INCIDENT, "--rule", "maker-checker-apart", env={"FACTORY_NOW": "2026-11-20T09:00:00Z"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        typed = {"v": 1, "span_id": "s900", "ts": "2026-11-29T09:00:00Z", "project": "toy", "feature": "two",
+                 "kind": "incident", "status": "done", "rule_id": "maker-checker-apart", "rule_status": "on trust",
+                 "start": "2026-11-29T09:00:00Z"}
+        for name in ("one", "two"):
+            with open(str(self.state / "runs" / "toy" / name / "trace.jsonl"), "a") as out:
+                out.write(json.dumps(typed) + "\n")
+        audit = self.factory("rules", "audit", "--json")
+        self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
+        data = json.loads(audit.stdout)
+        row = {r["id"]: r for r in data["rules"]}["maker-checker-apart"]
+        self.assertEqual((row["last"], row["build"], row["times"]), ("2026-11-20T09:00:00Z", "toy/one", 1))
+        self.assertEqual(data["not_sealed"], {"toy/one": 1, "toy/two": 1})
+        text = self.factory("rules", "audit").stdout
+        self.assertIn("Not used: 1 incident or departure line in toy/two is not sealed or was changed.", text)
+        self.assertIn("from the sealed lines of every build", text)
+
+    def test_rt4_10_rules_verify_runs_each_named_test_in_its_own_process(self):
+        """The name check passes a test that fails; verify runs it in its own process and names the failure."""
+        import sys
+        sys.path.insert(0, str(KIT_DIR / "scripts"))
+        import rules
+        kit = self.tmp / "kit"
+        (kit / "tests").mkdir(parents=True)
+        (kit / "tests" / "__init__.py").write_text("")
+        (kit / "tests" / "test_fake_rules.py").write_text(
+            "import unittest\n\n\nclass Fake(unittest.TestCase):\n"
+            "    def test_holds(self):\n        self.assertEqual(1 + 1, 2)\n\n"
+            "    def test_broken(self):\n        self.assertEqual(1 + 1, 3)\n\n"
+            "    @unittest.skip('not today')\n    def test_skipped(self):\n        pass\n")
+        data = {"rules": [{"id": "fake-holds", "status": "enforced", "text": "Holds.", "tests": ["test_holds"]},
+                          {"id": "fake-broken", "status": "enforced", "text": "Broken.",
+                           "tests": ["test_broken", "test_skipped", "test_missing"]}]}
+        source = rules.test_sources(kit)
+        for name in ("test_holds", "test_broken", "test_skipped"):
+            self.assertRegex(source, r"def %s\(" % name, "the name check alone finds every one of these")
+        rows = {row["test"]: row for row in rules.run_tests(data, kit_dir=kit)}
+        self.assertTrue(rows["test_holds"]["ok"], rows["test_holds"])
+        self.assertEqual(rows["test_holds"]["id"], "tests.test_fake_rules.Fake.test_holds")
+        self.assertFalse(rows["test_broken"]["ok"])
+        self.assertIn("it failed", rows["test_broken"]["why"])
+        self.assertEqual((rows["test_skipped"]["ok"], rows["test_skipped"]["why"]), (False, "it was skipped"))
+        self.assertIn("no test of that name", rows["test_missing"]["why"])
+
+    def test_rt4_10_rules_verify_runs_the_real_tests_of_one_rule(self):
+        """factory rules verify on a real enforced rule runs its named tests and they pass today."""
+        result = self.factory("rules", "verify", "--rule", "owner-message-check", "--json")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rows = json.loads(result.stdout)
+        self.assertTrue(rows)
+        self.assertTrue(all(row["ok"] for row in rows), rows)
+        self.assertTrue(all(row["id"].startswith("tests_v2.test_v3_") for row in rows), rows)
+        self.refused(self.factory("rules", "verify", "--rule", "maker-checker-apart"), "not an enforced rule")
 
 
 if __name__ == "__main__":
