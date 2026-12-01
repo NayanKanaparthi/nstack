@@ -15,7 +15,9 @@ What a project command's profile does:
     seals, the outbox, the machine settings), the gateway's key files, and the owner's private folders
     (the `sandbox.private` setting, DEFAULT_PRIVATE when it is not set);
   - writing only in the run's own folders (its copy, its HOME, its TMPDIR and its results folder), never the
-    copy's git metadata (.git), never a .git above it, and never moving the copy itself;
+    copy's git metadata (.git), never a .git above it, and never moving the copy itself; in a contract run each
+    part has its own profile (Box.variant, red team 7, C2): the started app writes only its data folder and its
+    own TMPDIR, and a write to the copy, the check's folders or the results stops it (SIGKILL);
   - no outbound network except this run's own ports on this computer (its app, its spare ports, its gateway
     and its proxy; red team 6, H3), never Factory's own ports 4242 and 7878, and the hosts the contract
     (`subject.hosts`) or the machine settings (`sandbox.hosts`) approve, reached over https through a small
@@ -405,16 +407,21 @@ def _deputies(allowed_services=()):
     return text
 
 
-def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), work=()):
+def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), work=(), trap=()):
     """The Seatbelt profile for one project command. ports: the loopback ports it may reach (this run's own
     app, spare ports, gateway and proxy); listen: the ones it may listen on (its app and spare ports);
-    work: the copies whose git metadata it may never write."""
+    work: the copies whose git metadata it may never write. trap (red team 7, C2): folders the command may
+    never write, where trying to is an attack on the check (the copy, the locked check files, the check's
+    own folders and its results): the sandbox stops the command at once (SIGKILL), so the run sees it."""
     write = list(write) + list(extra_write)
     text = "(version 1)\n(allow default)\n"
     text += "; files: written only in the run's own folders\n(deny file-write*)\n"
     text += _rule("allow", "file-write*", _filters(write) + list(DEVICE_WRITES))
     text += "; the copy's git metadata: never written (Factory's own git commands run outside)\n"
     text += _rule("deny", "file-write*", _git_filters(work))
+    if trap:
+        text += "; the check's copy, files, folders and results: a write there stops the command\n"
+        text += _rule("deny", "file-write*", _filters(trap) + ["(with send-signal SIGKILL)"])
     text += "; the owner's private folders: never read or written\n"
     text += _rule("deny", "file-read* file-write*", _filters(private))
     text += "; network: only this run's own ports on this computer, never Factory's own ports\n"
@@ -562,6 +569,25 @@ class Box(object):
         self.ports = list(ports)
         self.spare = list(spare)
         self.label = LABEL_ON
+        self.owns_proxy = True
+        self.made = None  # (guard, private, extra write, listen, work, what) for variant()
+
+    def variant(self, write, trap=(), what=None):
+        """Red team 7, C2: another profile for one part of the same run (the started app, the check, the
+        confirmation), with the same ports, proxy and guards but its own writable folders and trap folders.
+        It shares this box's proxy and never stops it."""
+        if self.made is None:
+            raise SandboxError(refusal(what or "the command", "its sandbox cannot be split"))
+        guard, private, extra, listen, work, label = self.made
+        _refuse_inside(what or label, write, guard)
+        profile = project_profile(write, guard, private, extra, self.ports, listen, work, trap)
+        why = applies(profile)
+        if why:
+            raise SandboxError(refusal(what or label, why))
+        box = Box(profile, self.kind, self.proxy, self.ports, self.spare)
+        box.owns_proxy = False
+        box.made = self.made
+        return box
 
     def wrap(self, argv):
         return [sandbox_exec(), "-p", self.profile] + [str(a) for a in argv]
@@ -583,9 +609,9 @@ class Box(object):
         return out
 
     def close(self):
-        if self.proxy is not None:
+        if self.proxy is not None and self.owns_proxy:
             self.proxy.stop()
-            self.proxy = None
+        self.proxy = None
 
 
 def _refuse_inside(what, folders, guard):
@@ -621,7 +647,9 @@ def for_project(cfg, build_dir, write, hosts=(), what="the project's command", l
         if proxy is not None:
             proxy.stop()
         raise SandboxError(refusal(what, why))
-    return Box(profile, "project", proxy, ports, spare)
+    box = Box(profile, "project", proxy, ports, spare)
+    box.made = (guard, conf["private"], conf["write"], own, work, what)
+    return box
 
 
 def program_name(argv, runner=None):
@@ -860,7 +888,7 @@ DOES_NOT_BLOCK = (
     "Agents can still send the code they were given to their model provider; their network stays open.",
     "Project commands and agents can still read your other files that are not on the private list.",
     "Any program running as you, inside the sandbox too, can read the environment of your other programs, Factory's "
-    "own included, so a key you export in your shell is not hidden; keep service keys in a key file.",
+    "own included. So a key you export in your shell is not hidden; keep service keys in a key file.",
     "An agent program that keeps its sign-in in a file can read that file, because it must sign in, and its "
     "network is open. An agent program that signs in with your keychain can ask it for items, and macOS asks you "
     "first for any item that is not its own.",

@@ -314,7 +314,8 @@ def cli_contract(check, confirm=None, fresh=True):
     item = v3.contract("G1.1")
     item["subject"] = {"kind": "cli", "services": []}
     item["start_state"] = {"note": "No state."}
-    item["action"] = {"check_cmd": check, "fresh_input": fresh, "fresh_input_note": "The check uses FACTORY_FRESH.",
+    item["action"] = {"check_cmd": check, "check_dir": "checks", "fresh_input": fresh,
+                      "fresh_input_note": "The check uses FACTORY_FRESH.",
                       "timeout_s": 60}
     item["evidence"] = {"confirm_cmd": confirm, "confirm_expect": "confirmed"} if confirm else {}
     return item
@@ -344,7 +345,9 @@ class RunnerEvidence(unittest.TestCase):
     def test_the_sealed_report_is_the_report_that_was_classified(self):
         result = self.run_one(cli_contract("python3 checks/report_then_note.py", "python3 checks/swap_report.py"),
                               {"checks/report_then_note.py": REPORT_THEN_NOTE, "checks/swap_report.py": SWAP_REPORT})
-        self.assertEqual(result["outcome"], "pass", result["reason"])
+        # red team 7, C2: the confirmation may not write the check's results at all; the sandbox stops it there
+        self.assertEqual(result["outcome"], "couldnt_tell", result["reason"])
+        self.assertIn("confirm", result["reason"])
         stored = (self.build / result["junit"]["file"]).read_bytes()
         self.assertIn(b"test_original_report", stored)
         self.assertNotIn(b"test_swapped_report", stored)

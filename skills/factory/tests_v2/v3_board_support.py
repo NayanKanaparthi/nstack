@@ -202,9 +202,12 @@ def make_goal_build(root, home=None, project="toy", build_id="b1", lines=None, t
     meta = {"project": project, "id": build_id, "build": build_id, "title": title, "repo": str(repo),
             "started": "2026-01-10T14:00:00Z"}
     (folder / "build.json").write_text(json.dumps(meta) + "\n")
-    with (folder / "trace.jsonl").open("w") as stream:
-        for line in lines or []:
-            stream.write(json.dumps(line, sort_keys=True) + "\n")
+    (folder / "trace.jsonl").write_text("")
+    if lines:
+        # red team 7, C1: the record is trusted only whole, so the build's earlier lines go in through Factory's
+        # own locked append, sealed and anchored, keeping their fixed times (Tx.add would stamp the time now)
+        with lib.transaction(folder) as tx:
+            tx._lines.extend(dict(line) for line in lines)
     (folder / "messages").mkdir(exist_ok=True)
     plan, problems = lib.graph_plan(GRAPH_YAML)
     if plan is not None:

@@ -653,7 +653,9 @@ async function watermarkAndLiveCases(browser, home) {
 
   await test('T-DB-66', async () => {
     for (const [build, duration, min, max] of [['pg1', 12000, 3, 5], ['pg-done', 25000, 2, 4]]) {
-      const state = await openState(browser, home, build, {seen: true}); let count = 0;
+      // The cadence is counted from the first answer: before it, the fake clock outruns the fresh server's
+      // real first reply (a few ms), and how many retries that costs depends on the machine, not the page.
+      const state = await openState(browser, home, build, {seen: true}); await settleData(state.page); let count = 0;
       state.page.on('request', (request) => { if (new URL(request.url()).pathname.startsWith('/api/factory')) count += 1; });
       const begin = Date.now(); await state.page.clock.runFor(duration); check(Date.now() - begin < 1000, 'fake clock took real time');
       check(count >= min && count <= max, `${build} polling count ${count}`); await cleanupState(state);

@@ -15,7 +15,10 @@ Functions Phase B calls:
 
 Every command of a run starts inside Factory's macOS sandbox when it is on (sandbox.py): it cannot read the
 Factory home, the build folder, key files or private folders, writes only in the run's own folder, and
-reaches only this computer and approved hosts. With the sandbox on and unusable, no command runs.
+reaches only this computer and approved hosts. With the sandbox on and unusable, no command runs. The started
+app cannot write the copy, the check's files or its results, and every locked file is hashed again right
+before and after the check (red team 7, C2). The fresh copy is compared with git's own bytes, and setup output
+may hold code only in the dependency folders, sealed by manifest and named by a pass (red team 7, C3).
 Known limits, said plainly in every result: the run is on this computer, as your own user unless run_as is
 set; a process that leaves its process group (setsid, a daemon) is not stopped.
 Python 3.9, standard library only.
@@ -55,6 +58,8 @@ SANDBOX_NOTE = ("Local run on this computer, inside Factory's macOS sandbox: no 
                 "computer and approved hosts.")
 JUNIT_MAX_BYTES = 10 * 1024 * 1024
 LOG_KEEP_BYTES = 2 * 1024 * 1024
+# each part of a run and its own TMPDIR (red team 7, C2)
+TMP_OF = {"setup": "tmp", "app": "app-tmp", "check": "check-tmp", "confirm": "confirm-tmp"}
 DEFAULT_TIMEOUTS = {"install": 900, "build": 600, "setup": 300, "ready": 60, "check": 600, "confirm": 120}
 STOP_GRACE_S = 2.0
 NEVER_PORTS = (4242, 7878)
@@ -63,6 +68,13 @@ LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock
              "package.json", "requirements.txt", "Pipfile.lock", "poetry.lock", "uv.lock", "pyproject.toml",
              "go.mod", "go.sum", "Cargo.lock", "Gemfile.lock", "composer.lock")
 RUN_AS_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
+# red team 7, C3: files Python, Node and the usual runtimes load as code. Setup output like this is refused
+# outside the dependency folders (contracts.DEPENDENCY_DIRS), as is any executable file.
+CODE_SUFFIXES = (".py", ".pyc", ".pyo", ".pyd", ".pth", ".so", ".dylib", ".dll", ".node", ".wasm", ".js", ".mjs",
+                 ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".jar", ".class", ".rb", ".pl", ".pm", ".php",
+                 ".sh", ".bash", ".zsh", ".lua")
+# the caches a check may leave in its own folder while it runs (never read back: byte code goes elsewhere)
+CHECK_CACHES = ("__pycache__", ".pytest_cache")
 SUDO = "/usr/bin/sudo"
 
 
@@ -414,7 +426,8 @@ def inside_folder(path, folder):
 
 
 def _disk_entry(path):
-    """(kind, executable, sha256 or link target) of one path, never following a link."""
+    """(kind, executable, sha256 or link target) of one path, never following a link. The kind is file,
+    link or other; the executable flag is the owner's x bit, as git's 100755 mode."""
     try:
         info = os.lstat(path)
     except OSError:
@@ -465,6 +478,69 @@ def in_output_dirs(name, dirs):
         elif name.startswith(folder + "/"):
             return True
     return False
+
+
+def blob_digests(repo, oids):
+    """{oid: (sha256 of the blob's bytes, the bytes when small)} read with `git cat-file --batch` from the
+    project's own repository (red team 7, C3: the copy is compared with git's own bytes, not only names)."""
+    out = {}
+    proc = subprocess.Popen(["git", "-C", str(repo), "cat-file", "--batch"], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        for oid in oids:
+            proc.stdin.write((oid + "\n").encode("ascii"))
+            proc.stdin.flush()
+            header = proc.stdout.readline().split()
+            if len(header) < 3 or header[1] != b"blob":
+                out[oid] = (None, None)
+                continue
+            size = int(header[2])
+            digest, keep, left = hashlib.sha256(), [], size
+            while left > 0:
+                chunk = proc.stdout.read(min(left, 1 << 20))
+                if not chunk:
+                    break
+                digest.update(chunk)
+                if size <= 4096:
+                    keep.append(chunk)
+                left -= len(chunk)
+            proc.stdout.read(1)  # the newline after the blob
+            out[oid] = (digest.hexdigest(), b"".join(keep) if size <= 4096 else None)
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        proc.wait(timeout=60)
+    return out
+
+
+def output_top(name, dirs):
+    """The output folder (contracts.output_dirs_of) that holds the project path `name`, as a project path
+    (the outermost match), or None."""
+    parts = name.split("/")
+    best = None
+    for folder in dirs:
+        if "/" not in folder:
+            if folder in parts[:-1]:
+                top = "/".join(parts[:parts.index(folder) + 1])
+                if best is None or len(top) < len(best):
+                    best = top
+        elif name.startswith(folder + "/") and (best is None or len(folder) < len(best)):
+            best = folder
+    return best
+
+
+def in_dependency_dirs(name):
+    """True when the project path `name` is inside a dependency folder (contracts.DEPENDENCY_DIRS) at any
+    depth: node_modules, .venv or venv."""
+    from contracts import DEPENDENCY_DIRS
+    return any(part in DEPENDENCY_DIRS for part in name.split("/")[:-1])
+
+
+def is_code(name, entry):
+    """True for a file a runtime may load or run: executable, or named like code (CODE_SUFFIXES)."""
+    return bool(entry and entry[0] == "file" and (entry[1] or name.lower().endswith(CODE_SUFFIXES)))
 
 
 def startup_hook(name):
@@ -546,7 +622,11 @@ class _Run(object):
         self.setup_output = None
         self.setup_output_file = None
         self.trusted = {}
+        self.trusted_oids = {}
         self.box = None
+        self.boxes = {}
+        self.locked = None
+        self.lockfiles_changed = None
 
     # -- folders and environment -------------------------------------------
 
@@ -555,7 +635,10 @@ class _Run(object):
         if inside_folder(self.root, self.build_dir):
             raise RunProblem("the run's own folder %s is inside the build folder, which holds the record and its "
                              "key, so Factory will not run the check" % self.root)
-        for name in ("home", "tmp", "data", "logs"):
+        # red team 7, C2: each part of the run has its own folders. Setup steps write the copy, HOME, their TMPDIR
+        # and the data folder; the started app only its data folder and its own TMPDIR; the check its results
+        # folder (made now, empty, so nothing else can make it first) and its own TMPDIR.
+        for name in ("home", "tmp", "data", "logs") + tuple(TMP_OF.values())[1:]:
             (self.root / name).mkdir()
         results = self.root / ("results-" + secrets.token_hex(6))
         results.mkdir()
@@ -566,24 +649,41 @@ class _Run(object):
 
     def make_box(self):
         """Factory's sandbox for every command of this run (sandbox.py): it may write only this run's own
-        folder (its copy, HOME, TMPDIR, data and results), never read the Factory home, the build folder, a
+        folder, each part in its own places (red team 7, C2: setup steps the copy, HOME, TMPDIR and data; the
+        started app its data and its own TMPDIR; the check its own TMPDIR and its results), never read the Factory home, the build folder, a
         key file or the owner's private folders, and reach only this computer and the hosts the contract
         (subject.hosts) or the machine settings approve. On but not usable: no command runs."""
         import sandbox
         subject = (self.contract.get("subject") or {}) if isinstance(self.contract, dict) else {}
         hosts = subject.get("hosts") if isinstance(subject.get("hosts"), list) else []
+        root = self.root
+        own = lambda *names: [root / n for n in names]
         try:
             # red team 6, H3 and C2: the run reaches only its own app port, spare ports, gateway and proxy on this
             # computer, listens only on its own ports, and never writes the copy's git metadata
-            self.box = sandbox.for_project(self.settings, self.build_dir, [self.root], hosts,
-                                           "the contract's commands", listen=[self.port],
+            self.box = sandbox.for_project(self.settings, self.build_dir, [self.copy] + own("home", "tmp", "data"),
+                                           hosts, "the contract's setup steps", listen=[self.port],
                                            reach=sandbox.loopback_ports(self.env_extra.values()), work=[self.copy])
+            if self.box is not None:
+                # red team 7, C2: the started app may write only its data folder and its own TMPDIR; a write to the
+                # copy, the run's HOME, the setup or check folders or the results stops it (and so the run)
+                trap = [self.copy, self.results.parent] + own("home", "tmp", "logs", "check-tmp", "confirm-tmp")
+                self.boxes = {
+                    "setup": self.box,
+                    "app": self.box.variant(own("data", "app-tmp"), trap, "the started app"),
+                    # the check writes its fresh results and its own TMPDIR; the locked files are hashed again
+                    # before and after it, and it may leave caches in the copy (never read back)
+                    "check": self.box.variant([self.copy, self.results.parent] + own("home", "data", "check-tmp"),
+                                              [], "the contract's check"),
+                    "confirm": self.box.variant(own("data", "confirm-tmp"), [self.copy, self.results.parent]
+                                                + own("home", "tmp", "logs", "check-tmp"), "the confirmation"),
+                }
         except sandbox.SandboxError as exc:
             raise RunProblem(str(exc))
 
     def open_up_for_run_as(self):
         os.chmod(str(self.root), 0o711)
-        for name in ("home", "tmp", "data", self.results.parent.name):
+        for name in ("home", "data", self.results.parent.name) + tuple(TMP_OF.values()):
             os.chmod(str(self.root / name), 0o777)
         for folder, dirs, files in os.walk(str(self.copy)):
             os.chmod(folder, 0o777)
@@ -592,21 +692,32 @@ class _Run(object):
                 if not os.path.islink(target):
                     os.chmod(target, os.stat(target).st_mode | 0o666)
 
-    def env(self, results=False):
-        env = project_env(self.root / "home", self.root / "tmp", self.env_extra)
+    def env(self, part="setup"):
+        """The environment of one part of the run (TMP_OF): its own TMPDIR, and Python's byte code kept there
+        (PYTHONPYCACHEPREFIX, red team 7, C3), so no __pycache__ in the copy is ever written or read. Only the
+        check gets FACTORY_RESULTS."""
+        tmp = self.root / TMP_OF[part]
+        env = project_env(self.root / "home", tmp, self.env_extra)
         env.update({"FACTORY_RUN_ID": self.run_id, "FACTORY_FRESH": self.fresh,
-                    "FACTORY_PORT": str(self.port), "FACTORY_DATA": str(self.root / "data")})
-        if results:
+                    "FACTORY_PORT": str(self.port), "FACTORY_DATA": str(self.root / "data"),
+                    "PYTHONPYCACHEPREFIX": str(tmp / "pycache")})
+        if part == "check":
             env["FACTORY_RESULTS"] = str(self.results)
-        if getattr(self, "box", None) is not None:
-            env.update(self.box.env())
+        box = self.box_of(part)
+        if box is not None:
+            env.update(box.env())
         return env
 
-    def argv(self, cmd, env):
+    def box_of(self, part):
+        boxes = getattr(self, "boxes", None) or {}
+        return boxes.get(part, getattr(self, "box", None))
+
+    def argv(self, cmd, env, part="setup"):
         """(argv, environment for Popen). With run_as: sudo -n -u <user> env -i K=V ... /bin/sh -c cmd."""
         inner = ["/bin/sh", "-c", cmd] if isinstance(cmd, str) else list(cmd)
-        if getattr(self, "box", None) is not None:
-            inner = self.box.wrap(inner)
+        box = self.box_of(part)
+        if box is not None:
+            inner = box.wrap(inner)
         if not self.run_as:
             return inner, env
         pairs = ["%s=%s" % (k, v) for k, v in sorted(env.items())]
@@ -641,8 +752,8 @@ class _Run(object):
         except subprocess.TimeoutExpired:
             pass
 
-    def launch(self, name, cmd, env):
-        argv, popen_env = self.argv(cmd, env)
+    def launch(self, name, cmd, env, part="setup"):
+        argv, popen_env = self.argv(cmd, env, part)
         out = open(str(self.root / "logs" / (name + ".out")), "wb")
         err = open(str(self.root / "logs" / (name + ".err")), "wb")
         try:
@@ -657,10 +768,10 @@ class _Run(object):
         self.processes.append({"step": name, "pid": proc.pid, "pgid": proc.pid})
         return proc
 
-    def step(self, name, cmd, timeout, results=False):
+    def step(self, name, cmd, timeout, part="setup"):
         """Run one command to its end (or its time limit) in its own process group. Returns the step."""
         began = time.time()
-        proc = self.launch(name, cmd, self.env(results=results))
+        proc = self.launch(name, cmd, self.env(part), part)
         timed_out = False
         try:
             proc.wait(timeout=timeout)
@@ -723,13 +834,20 @@ class _Run(object):
         _git(self.copy, "add", "-A")
         self.tested_tree = _git(self.copy, "write-tree").stdout.strip() or None
 
-    def fingerprint_inputs(self):
+    def lockfile_prints(self):
+        """{lockfile name: sha256} of the dependency lockfiles at the top of the copy."""
+        out = {}
         for name in LOCKFILES:
             target = self.copy / name
-            if target.is_file():
-                self.lockfiles[name] = _sha_file(target)
+            if target.is_file() and not target.is_symlink():
+                out[name] = _sha_file(target)
         for target in sorted(self.copy.glob("requirements*.txt")):
-            self.lockfiles.setdefault(target.name, _sha_file(target))
+            if target.is_file() and not target.is_symlink():
+                out.setdefault(target.name, _sha_file(target))
+        return out
+
+    def fingerprint_inputs(self):
+        self.lockfiles = self.lockfile_prints()
         settings_file = self.copy / "factory.json"
         self.settings_print = {
             "factory.json": _sha_file(settings_file) if settings_file.is_file() else None,
@@ -747,7 +865,7 @@ class _Run(object):
         while time.time() < end:
             if proc.poll() is not None:
                 self.ready = {"ready": False, "waited_s": round(time.time() - began, 3), "tries": tries}
-                raise RunProblem("the app stopped before it was ready (exit %s)" % proc.returncode)
+                raise RunProblem(self.app_gone_reason(proc, "before it was ready"))
             tries += 1
             ok = False
             if url:
@@ -757,7 +875,7 @@ class _Run(object):
                 except (urllib.error.URLError, OSError, ValueError):
                     ok = False
             elif cmd:
-                argv, popen_env = self.argv(cmd, self.env())
+                argv, popen_env = self.argv(cmd, self.env("app"), "app")
                 try:
                     probe = subprocess.Popen(argv, cwd=str(self.copy), env=popen_env, stdin=subprocess.DEVNULL,
                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -780,7 +898,14 @@ class _Run(object):
     def run_check(self):
         action = self.contract.get("action") or {}
         timeout = action.get("timeout_s") if isinstance(action.get("timeout_s"), (int, float)) else DEFAULT_TIMEOUTS["check"]
-        item = self.step("check", action.get("check_cmd"), timeout, results=True)
+        try:
+            left = os.listdir(str(self.results.parent))
+        except OSError:
+            left = ["?"]
+        if left:
+            raise RunProblem("the check's results folder was not empty before the check ran (%s), so Factory "
+                             "cannot tell the check wrote its report" % ", ".join(sorted(left)[:3]))
+        item = self.step("check", action.get("check_cmd"), timeout, "check")
         self.check_exit = item["exit_code"]
         self.timed_out = item["timed_out"]
         # read once: these exact bytes are classified and these exact bytes are sealed (red team 3, item 13)
@@ -849,7 +974,7 @@ class _Run(object):
         if not cmd:
             return None
         timeout = evidence.get("timeout_s") if isinstance(evidence.get("timeout_s"), (int, float)) else DEFAULT_TIMEOUTS["confirm"]
-        item = self.step("confirm", cmd, timeout)
+        item = self.step("confirm", cmd, timeout, "confirm")
         try:
             output = (self.root / "logs" / "confirm.out").read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
@@ -874,6 +999,58 @@ class _Run(object):
         if isinstance(check_dir, str) and check_dir.strip():
             out.append(check_dir)  # a folder entry also covers files added inside it
         return out
+
+    # red team 7, C2: the locked files (the check and confirmation files, the whole check folder, the test
+    # runner's settings, the dependency manifests and the piece's own files and tests) are hashed once setup is
+    # done, and again right before the check starts, right after it ends and after the confirmation.
+
+    def locked_state(self):
+        """{project path: _disk_entry} of every locked file in the copy (caches the check may leave apart)."""
+        from contracts import check_dir_of, contract_files, runner_config_files
+        names = set(contract_files(self.contract, self.copy)) | set(runner_config_files(self.copy))
+        entries = list(self.protected_files())
+        folder = check_dir_of(self.contract)
+        if folder:
+            entries.append(folder)
+        for entry in entries:
+            entry = str(entry).replace("\\", "/").rstrip("/")
+            entry = entry[2:] if entry.startswith("./") else entry
+            target = self.copy / entry
+            if not entry or ".." in entry.split("/"):
+                continue
+            if target.is_dir() and not target.is_symlink():
+                for here, dirs, files in os.walk(str(target)):
+                    dirs[:] = [d for d in dirs if d not in CHECK_CACHES and d != ".git"]
+                    for name in files + [d for d in dirs if os.path.islink(os.path.join(here, d))]:
+                        names.add(os.path.relpath(os.path.join(here, name), str(self.copy)).replace(os.sep, "/"))
+            elif os.path.lexists(str(target)):
+                names.add(entry)
+        return {name: _disk_entry(str(self.copy / name)) for name in sorted(names)}
+
+    def recheck_locked(self, when):
+        """Stop (couldn't tell) when a locked file changed, appeared or went away since setup was checked."""
+        if self.locked is None:
+            return
+        now = self.locked_state()
+        moved = sorted(n for n in set(now) | set(self.locked) if now.get(n) != self.locked.get(n))
+        if moved:
+            raise RunProblem("the locked check files changed %s (%s%s), so the check that ran may not be the "
+                             "owner's" % (when, ", ".join(moved[:5]), " and %d more" % (len(moved) - 5)
+                                          if len(moved) > 5 else ""))
+
+    def app_gone_reason(self, proc, when):
+        code = proc.returncode
+        if code in (-signal.SIGKILL, 128 + signal.SIGKILL) and self.box_of("app") is not None:
+            return ("the started app was stopped by Factory's sandbox %s: it tried to write where only the check "
+                    "or the setup may (its copy, the check's files, the run's HOME or the check's results)" % when)
+        return "the app stopped %s (exit %s)" % (when, code)
+
+    def refuse_app_gone(self, when):
+        """The started app must run through the whole check: an app that stopped (or was stopped by the
+        sandbox for writing where it may not) leaves a result Factory cannot trust."""
+        for proc, _began in self.background:
+            if proc.poll() is not None:
+                raise RunProblem(self.app_gone_reason(proc, when))
 
     def refuse_changed_check_dir(self):
         """Red team 5, O-H2: the check folder (action.check_dir) in the commit under test must be the project's
@@ -933,10 +1110,14 @@ class _Run(object):
             raise RunProblem("Factory could not list the files of the commit under test (%s)"
                              % (done.stderr or "").strip()[:200])
         out = {}
+        self.trusted_oids = {}
         for entry in done.stdout.split("\0"):
             if "\t" in entry:
                 meta, name = entry.split("\t", 1)
-                out[name] = meta.split()[0]
+                fields = meta.split()
+                out[name] = fields[0]
+                if len(fields) >= 3:
+                    self.trusted_oids[name] = fields[2]
         return out
 
     def git_link(self):
@@ -949,7 +1130,32 @@ class _Run(object):
         missing = sorted(n for n, mode in self.trusted.items() if mode != "160000" and n not in state)
         if missing:
             raise RunProblem("the fresh copy does not hold every file of the commit (%s)" % ", ".join(missing[:5]))
+        self.refuse_copy_not_commit(state)
         return {"copy": state, "git": self.git_link(), "home": disk_state(self.root / "home")}
+
+    def refuse_copy_not_commit(self, state):
+        """Red team 7, C3: every tracked file of the fresh copy holds git's own bytes and mode for the tree under
+        test (the blob's sha256, 100755 executable or 100644 not, 120000 a link with the blob as its target).
+        A checkout filter (smudge, line endings) or anything else that changed a file stops the run."""
+        wanted = {n: o for n, o in self.trusted_oids.items() if self.trusted.get(n) != "160000"}
+        blobs = blob_digests(self.repo, sorted(set(wanted.values())))
+        wrong = []
+        for name, oid in sorted(wanted.items()):
+            mode, entry = self.trusted[name], state.get(name)
+            digest, small = blobs.get(oid, (None, None))
+            if mode == "120000":
+                ok = (entry is not None and entry[0] == "link" and small is not None
+                      and os.fsencode(entry[2] or "") == small)
+            else:
+                ok = (entry is not None and entry[0] == "file" and entry[2] == digest
+                      and entry[1] == (mode == "100755"))
+            if not ok:
+                wrong.append(name)
+        if wrong:
+            raise RunProblem("the fresh copy does not match the commit byte for byte (%s%s): a checkout filter or "
+                             "something else changed what git holds, so Factory would test other code than the "
+                             "commit" % (", ".join(wrong[:5]), " and %d more" % (len(wrong) - 5) if len(wrong) > 5
+                                         else ""))
 
     def setup_changes(self, snapshot):
         """(refused [(path, why)], output {path: sha256}, home {path: sha256}) since `snapshot`."""
@@ -973,7 +1179,11 @@ class _Run(object):
             elif any(name == p or name.startswith(p + "/") for p in protected if p):
                 refused.append((name, "a file the piece owns, a test or a file its checks run"))
             elif in_output_dirs(name, dirs):
-                output[name] = now[name][-1]
+                why = self.output_problem(name, now[name], self.copy, output_top(name, dirs), in_dependency_dirs(name))
+                if why:
+                    refused.append((name, why))
+                else:
+                    output[name] = self.output_entry(self.copy, name, now[name])
             else:
                 refused.append((name, "a new file outside the dependency and build output folders"))
         home_before = snapshot["home"]
@@ -983,13 +1193,72 @@ class _Run(object):
                 continue
             if startup_hook(name):
                 refused.append(("~/" + name, "a Python or Node start-up file in the run's own HOME"))
+                continue
+            dependency = any(part in ("site-packages", "dist-packages", "node_modules") for part in name.split("/")[:-1])
+            why = self.output_problem(name, entry, self.root / "home", "", dependency)
+            if why:
+                refused.append(("~/" + name, why))
             else:
-                home[name] = entry[-1]
+                home[name] = self.output_entry(self.root / "home", name, entry)
         self.setup_output = {"dirs": dirs, "files": output, "home_files": home}
         return refused
 
+    def output_problem(self, name, entry, base, top, dependency):
+        """Red team 7, C3: why one new file a setup step left must be refused, or None. Anywhere: a link that
+        points outside its own output folder (a venv's python link to the interpreter apart), or something
+        that is not a plain file or link. Outside the dependency folders (node_modules, .venv, venv): any code,
+        an executable file or a file named like code (CODE_SUFFIXES), since it is tested but never merged."""
+        if entry is None:
+            return None
+        if entry[0] == "other":
+            return "not a plain file or link"
+        if entry[0] == "link":
+            target = os.path.realpath(os.path.join(str(base), name))
+            folder = os.path.join(str(base), top) if top else str(base)
+            if inside_folder(target, folder) or self.interpreter_link(name, target):
+                return None
+            return "a link that points outside its output folder"
+        if not dependency and is_code(name, entry):
+            return "code outside the dependency folders (an executable file or a file named like code)"
+        return None
+
+    def interpreter_link(self, name, target):
+        """True for a virtual environment's link to its Python (.venv/bin/python3 -> the interpreter): a plain
+        executable file outside the run and the project."""
+        parts = name.split("/")
+        if len(parts) < 3 or parts[-2] != "bin" or parts[-3] not in (".venv", "venv") \
+                or not re.match(r"^python[0-9.]*$", parts[-1]):
+            return False
+        return (os.path.isfile(target) and os.access(target, os.X_OK) and not inside_folder(target, self.root)
+                and not inside_folder(target, self.repo))
+
+    @staticmethod
+    def output_entry(base, name, entry):
+        """One setup output file as sealed in the manifest: sha256 of its bytes, git-style mode and link target."""
+        if entry[0] == "link":
+            target = os.path.join(str(base), name)
+            try:
+                digest = _sha_file(os.path.realpath(target)) if os.path.isfile(target) else None
+            except OSError:
+                digest = None
+            return {"sha256": digest, "mode": "120000", "link": entry[2]}
+        return {"sha256": entry[2], "mode": "100755" if entry[1] else "100644"}
+
+    def refuse_lockfile_changes(self, what):
+        """Red team 7, C3: the dependency lockfiles (LOCKFILES, requirements*.txt) are sealed into the evidence
+        before the install; a setup step that changes, adds or removes one stops the run, since what it then
+        installs is not what the commit's lockfiles reproduce."""
+        now = self.lockfile_prints()
+        changed = sorted(n for n in set(now) | set(self.lockfiles) if now.get(n) != self.lockfiles.get(n))
+        if changed:
+            self.lockfiles_changed = changed
+            raise RunProblem("the %s changed the dependency lockfile %s; the dependencies it installed would not be "
+                             "the ones the commit's lockfiles reproduce, so Factory did not run the check"
+                             % (what, ", ".join(changed[:5])))
+
     def refuse_setup_changes(self, snapshot, what):
         """Stop the run when a setup step changed project files or left code outside the output folders."""
+        self.refuse_lockfile_changes(what)
         refused = self.setup_changes(snapshot)
         if refused:
             shown = ", ".join("%s (%s)" % (name, why) for name, why in refused[:5])
@@ -1000,10 +1269,13 @@ class _Run(object):
                              "so it did not run the check" % (what, shown, more))
 
     def execute(self, candidate, mutation, infra_check):
-        from contracts import check_one
+        from contracts import check_one, lock_problems
         problems = check_one(self.contract) if isinstance(self.contract, dict) else ["the contract is not an object"]
         if problems:
             raise RunProblem("the contract is not whole: %s" % " | ".join(problems))
+        problems = lock_problems(self.contract)  # red team 7, H1: every check names its folder and runs inside it
+        if problems:
+            raise RunProblem("Factory cannot lock what judges the goal: %s" % " | ".join(problems))
         if self.mode not in MODES:
             raise RunProblem("the mode %s is not one of %s" % (json.dumps(self.mode), ", ".join(MODES)))
         if self.run_as:
@@ -1041,14 +1313,19 @@ class _Run(object):
                            "setup step")
             self.refuse_setup_changes(snapshot, "setup step")
         if self.setup_output is None:
-            self.setup_changes(snapshot)  # no setup step: the (empty) output is still written down
+            self.refuse_setup_changes(snapshot, "checkout")  # no setup step: what is there is still checked and written down
         # tested_tree stays the tree Factory read before setup: every tracked file was found unchanged
+        self.locked = self.locked_state()
         if subject.get("start_cmd"):
             began = time.time()
-            proc = self.launch("start", subject["start_cmd"], self.env())
+            proc = self.launch("start", subject["start_cmd"], self.env("app"), "app")
             self.background.append((proc, began))
             self.wait_ready(proc, subject.get("ready") or {})
+        self.refuse_app_gone("before the check ran")
+        self.recheck_locked("before the check ran")
         self.run_check()
+        self.refuse_app_gone("while the check ran")
+        self.recheck_locked("while the check ran")
         infra = infra_check(self.run_id) if callable(infra_check) else None
         outcome, reason = classify(self.check_exit, self.report, timed_out=self.timed_out, infra=infra)
         if outcome in ("pass", "fail") and (self.contract.get("action") or {}).get("fresh_input") is True \
@@ -1058,6 +1335,9 @@ class _Run(object):
                 "the check's output nor its report shows it, so Factory cannot tell the check used it.")
         if outcome in ("pass", "fail"):
             confirm = self.run_confirm()
+            if confirm is not None:
+                self.refuse_app_gone("while the confirmation ran")
+                self.recheck_locked("while the confirmation ran")
             if confirm is not None and outcome == "pass":
                 if confirm["timed_out"] or confirm["exit_code"] != 0:
                     outcome, reason = "couldnt_tell", ("Couldn't tell: the check passed, but the independent "
@@ -1068,6 +1348,12 @@ class _Run(object):
                     outcome, reason = "fail", ("The check passed, but the independent confirmation printed %s "
                                                "and the contract expects %s." % (
                                                    json.dumps(confirm["output"][:200]), json.dumps(confirm["expected"])))
+        sealed = (len(self.setup_output["files"]) + len(self.setup_output["home_files"])) if self.setup_output else 0
+        if outcome == "pass" and sealed:
+            # red team 7, C3: what passed is the commit plus the sealed setup output; the pass says so
+            reason = "%s Tested with the commit plus the setup output sealed in %s/setup-output.json (%d files; " \
+                     "dependencies are tested, not merged)." % (
+                         (reason or "").rstrip(), self.evidence_rel, sealed)
         self.outcome, self.reason = outcome, reason
 
     # -- after the run -----------------------------------------------------
@@ -1101,9 +1387,11 @@ class _Run(object):
                 item[stream + "_sha256"] = _sha_file(target)
         if self.setup_output is not None:
             listing = {"dirs": self.setup_output["dirs"],
-                       "files": [{"path": k, "sha256": v} for k, v in sorted(self.setup_output["files"].items())],
-                       "home_files": [{"path": k, "sha256": v}
-                                      for k, v in sorted(self.setup_output["home_files"].items())]}
+                       "files": [dict(v, path=k) for k, v in sorted(self.setup_output["files"].items())],
+                       "home_files": [dict(v, path=k) for k, v in sorted(self.setup_output["home_files"].items())],
+                       "lockfiles": self.lockfiles,
+                       "note": "Tested with the commit and never merged: reproduce these dependencies from the "
+                               "commit's lockfiles."}
             target = self.evidence / "setup-output.json"
             with open(str(target), "x", encoding="utf-8") as handle:
                 handle.write(json.dumps(listing, indent=1, sort_keys=True) + "\n")
@@ -1143,7 +1431,9 @@ class _Run(object):
             "confirm": self.confirm, "gateway_lines": json.loads(lib.redact(json.dumps(lines, default=str))),
             "outcome": self.outcome, "reason": self.reason, "labels": self.labels(),
             "isolation": SANDBOX_NOTE if getattr(self, "box", None) is not None else ISOLATION_NOTE,
-            "sandbox": ({"on": True, "profile_sha256": hashlib.sha256(self.box.profile.encode("utf-8")).hexdigest()}
+            "sandbox": ({"on": True, "profile_sha256": hashlib.sha256(self.box.profile.encode("utf-8")).hexdigest(),
+                         "profiles": {part: hashlib.sha256(box.profile.encode("utf-8")).hexdigest()
+                                      for part, box in sorted((getattr(self, "boxes", None) or {}).items())}}
                         if getattr(self, "box", None) is not None else {"on": False}),
             "user": self.run_as or "same user",
             "started": self.started_ts, "ended": lib.now(), "duration_s": round(time.time() - self.started, 3),
@@ -1160,6 +1450,9 @@ class _Run(object):
         return out
 
     def cleanup(self, keep):
+        for box in (getattr(self, "boxes", None) or {}).values():
+            if box is not getattr(self, "box", None):
+                box.close()
         if getattr(self, "box", None) is not None:
             self.box.close()
         if self.copy is not None and self.copy.exists():
@@ -1224,5 +1517,10 @@ def run_contract(contract, candidate_commit, mode, env_extra, mutation=None, *, 
                   "approval": approval, "start": run.started_ts}
         if isinstance(run.check_exit, int):
             fields["exit_code"] = run.check_exit
+        output = manifest.get("setup_output") or {}
+        if output.get("file"):
+            # red team 7, C3: the record names the sealed setup output and the lockfiles the run was tested with
+            fields.update(setup_manifest=output["file"], setup_manifest_sha256=output.get("sha256"))
+        fields["lockfiles"] = manifest.get("lockfiles") or {}
         lib.append(run.build_dir, fields)
     return result

@@ -226,6 +226,10 @@ def _folder(value):
 # build output. A name of one part matches a folder of that name at any depth (a/node_modules/...); a longer
 # path matches that folder only. subject.output_dirs adds to these.
 DEFAULT_OUTPUT_DIRS = ("node_modules", ".venv", "venv", "dist", "build", "__pycache__", "target")
+# Red team 7, C3: the dependency folders among them. Only there may setup output hold code (an executable file or
+# a file named like code); it is tested, sealed by manifest and never merged. In the other output folders it is
+# refused, and Python's byte code never lands in the copy (each run keeps it in its own folder).
+DEPENDENCY_DIRS = ("node_modules", ".venv", "venv")
 
 
 def output_dirs_of(contract):
@@ -369,37 +373,38 @@ def direct_script(cmd):
 
 def lock_problems(contract):
     """Plain problems when a contract's check or confirmation runs files Factory cannot lock (red team 4,
-    item 3): a check_cmd that is not a direct project file needs action.check_dir (red team 6, H2: a
-    check_files list alone may leave out a helper, so it is kept only for a command that runs one project file
-    directly), and a confirm_cmd that is not one needs evidence.confirm_files, naming every project file the
-    command runs."""
+    item 3): every check_cmd needs action.check_dir, the folder that holds the whole check (red team 7, H1:
+    a direct script imports helpers too, so a script alone is not its closure), and a script it runs directly
+    must be inside that folder. A confirm_cmd that is not a direct project file needs evidence.confirm_files,
+    naming every project file the command runs."""
     if not isinstance(contract, dict):
         return []
     goal = contract.get("goal") if isinstance(contract.get("goal"), str) else "a contract"
     action = contract.get("action") if isinstance(contract.get("action"), dict) else {}
     evidence = contract.get("evidence") if isinstance(contract.get("evidence"), dict) else {}
     out = []
-    for cmd, files, field in ((action.get("check_cmd"), action.get("check_files"), "action.check_files"),
-                              (evidence.get("confirm_cmd"), evidence.get("confirm_files"), "evidence.confirm_files")):
-        if not cmd or direct_script(cmd):
-            continue
-        if field == "action.check_files" and check_dir_of(contract):
-            continue  # red team 5, O-H2: the whole check folder is locked
+    check = action.get("check_cmd")
+    folder = check_dir_of(contract)
+    if check and not folder:
+        shown = check if isinstance(check, str) else " ".join(str(x) for x in check)
+        out.append('%s: the check %s names no check folder. Name the folder that holds the whole check (its '
+                   'runner, its tests and their helpers) in "action.check_dir"; every file in it is locked with '
+                   'the tests, so a helper the check imports cannot be changed to make it pass. A list in '
+                   '"action.check_files" is not enough, because a helper left off it is not locked.'
+                   % (goal, json.dumps(shown[:120])))
+    script = direct_script(check) if check else None
+    if script and folder and not script.startswith(folder + "/"):
+        out.append('%s: the check runs %s, which is outside its check folder %s. Move the file the check runs into '
+                   'the check folder, so it and everything next to it are locked with the tests.'
+                   % (goal, script, folder))
+    # the check is covered by its folder (above); a confirmation that runs other code names its files
+    cmd, files = evidence.get("confirm_cmd"), evidence.get("confirm_files")
+    if cmd and not direct_script(cmd) and not _file_list(files):
         shown = cmd if isinstance(cmd, str) else " ".join(str(x) for x in cmd)
-        if field == "action.check_files":
-            out.append('%s: the command %s does not name the project file it runs, so Factory cannot lock what '
-                       'judges the goal. Name the folder that holds the whole check (its runner, its tests and '
-                       'their helpers) in "action.check_dir"; every file in it is locked with the tests. A list '
-                       'in "action.check_files" is not enough for such a command, because a helper left off it '
-                       'is not locked; check_files is kept only for a command that runs one project file '
-                       'directly.' % (goal, json.dumps(shown[:120])))
-            continue
-        if _file_list(files):
-            continue
         out.append('%s: the command %s does not name the project file it runs, so Factory cannot lock what '
                    'judges the goal. List every project file it runs (the test runner script, the test files, '
-                   'package.json for npm, the Makefile for make) in "%s"; they are locked with the tests.'
-                   % (goal, json.dumps(shown[:120]), field))
+                   'package.json for npm, the Makefile for make) in "evidence.confirm_files"; they are locked '
+                   'with the tests.' % (goal, json.dumps(shown[:120])))
     return out
 
 
@@ -771,6 +776,15 @@ def _plan_problems(items, pieces, repo):
         if folder:
             if repo is not None and not (Path(repo) / folder).is_dir():
                 out.append('%s: "action.check_dir" names %s, which is not a folder in the project' % (goal, folder))
+            if repo is not None:
+                # red team 7, H1: the files the check command names are in its folder or are a piece's locked tests
+                tests = [t for piece in pieces for t in piece.get("test_files") or []]
+                action = item.get("action") if isinstance(item.get("action"), dict) else {}
+                for name in command_files(action.get("check_cmd"), repo):
+                    if not name.startswith(folder + "/") and not _owned_by(tests, name):
+                        out.append("%s: the check runs %s, which is neither in its check folder %s nor a piece's "
+                                   "locked test file, so what it loads is not locked with the check"
+                                   % (goal, name, folder))
             for other in pieces:
                 hits = [str(e).rstrip("/") for e in other.get("owns_files") or []
                         if str(e).rstrip("/") == folder or str(e).rstrip("/").startswith(folder + "/")
