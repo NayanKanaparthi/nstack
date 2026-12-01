@@ -65,7 +65,7 @@ def contract(goal="G1.1", **changes):
             "services": [],
         },
         "start_state": {"setup_cmd": "python3 seed.py", "note": "An empty item list."},
-        "action": {"check_cmd": "python3 checks/run_checks.py items_check", "fresh_input": True,
+        "action": {"check_cmd": "python3 checks/run_checks.py items_check", "check_dir": "checks", "fresh_input": True,
                    "fresh_input_note": "The item name is FACTORY_FRESH.", "timeout_s": 60},
         "expect": {"must": ["The reply names the fresh item with a count of one"],
                    "must_not": ["A second stored copy of the item"]},

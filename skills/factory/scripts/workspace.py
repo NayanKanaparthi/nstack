@@ -1069,7 +1069,10 @@ def build_driver_spec(build_arg, cwd):
             "max_rounds": fields.get("max_rounds", 5), "max_minutes": fields.get("max_minutes", 60),
             "no_progress_rounds": fields.get("no_progress_rounds", 2), "check_cmd": fields.get("check_cmd"),
             "owns_files": lists["owns_files"], "test_files": lists["test_files"],
-            "check_files": sorted({f for c in lists["criteria"] for f in check_files.get(c, [])}),
+            # the piece's own test files are locked when they are written (often in the check folder, which every
+            # check names since red team 7, H1), so they are not locked here before the test writer runs
+            "check_files": sorted({f for c in lists["criteria"] for f in check_files.get(c, [])}
+                                  - set(lists["test_files"])),
             "tests_by": fields.get("tests_by"), "purpose": fields.get("purpose"),
             "builder_company": role_company(cfg, "maker"),
             "builder_runner": role_runner(cfg, "maker"),

@@ -257,6 +257,7 @@ def module_check_contract(check_files=None, check_dir=None):
     contract["action"]["check_cmd"] = "python3 -m checks.run test_price"
     if check_files is not None:
         contract["action"]["check_files"] = check_files
+    contract["action"].pop("check_dir", None)
     if check_dir is not None:  # red team 6, H2: an indirect check needs its whole folder
         contract["action"]["check_dir"] = check_dir
     return {"version": 1, "contracts": [contract]}

@@ -262,9 +262,17 @@
     {
       "id": "check-files-complete",
       "status": "on trust",
-      "text": "A contract's `action.check_files` (for a command that runs one project file directly) and `evidence.confirm_files` list every project file its commands run. Factory cannot tell whether the list is complete; a file left off it is not locked.",
+      "text": "A contract's `action.check_files` and `evidence.confirm_files` list every project file its commands run. Factory cannot tell whether the list is complete; a file left off it is not locked.",
       "claims": [
         "Factory cannot tell whether a `check_files` list is complete; a file left off it is not locked."
+      ]
+    },
+    {
+      "id": "check-runtime-loads",
+      "status": "on trust",
+      "text": "Code a check loads at run time from outside its check folder and locked files (a dynamic import, a plugin, an installed package, another program it starts) is not locked either; Factory cannot see it.",
+      "claims": [
+        "Code a check loads at run time from outside its check folder and locked files (a dynamic import, a plugin, an installed package, another program it starts) is not locked either; Factory cannot see it."
       ]
     },
     {
@@ -1027,12 +1035,16 @@
         "test_the_runners_settings_files_are_locked_with_the_tests",
         "test_a_file_the_work_removes_from_the_check_folder_stops_the_contract_run",
         "test_a_runner_settings_file_the_work_adds_stops_the_contract_run",
-        "test_control_work_that_changes_only_the_code_passes"
+        "test_control_work_that_changes_only_the_code_passes",
+        "test_a_direct_check_without_a_check_folder_is_refused",
+        "test_a_direct_check_script_outside_its_check_folder_is_refused",
+        "test_the_runner_itself_refuses_a_check_without_its_folder",
+        "test_a_plan_check_naming_a_file_outside_its_folder_and_the_tests_is_refused"
       ],
       "claims": [
         "Every file in the check folder is locked, no piece may own anything in it, and a contract run compares the folder in the work with the project's on both sides, so work that added, changed or removed a file in it, other than the piece's own test files, is refused.",
         "The test runner's settings files (pytest.ini, setup.cfg, tox.ini, every conftest.py, jest, vitest and playwright config files, .mocharc files and package.json with its scripts) are locked with the tests the same way, and a contract run refuses work that added, changed or removed one.",
-        "`factory contracts check`, approval and the gate refuse without them, and `action.check_files` alone is accepted only for a command that runs one project file directly."
+        "`factory contracts check`, approval, the gate and the contract run itself refuse without them, and `factory contracts check` also refuses a check command that names a project file outside its folder that is not a piece's locked test file."
       ]
     },
     {
@@ -1052,15 +1064,49 @@
         "test_a_root_sitecustomize_the_install_adds_is_refused",
         "test_a_python_start_up_file_the_install_puts_in_the_runs_home_is_refused",
         "test_control_output_in_default_and_declared_folders_passes_and_is_sealed_by_manifest",
-        "test_output_dirs_must_be_folders_inside_the_project"
+        "test_output_dirs_must_be_folders_inside_the_project",
+        "test_a_copy_that_differs_from_the_commits_bytes_is_refused",
+        "test_an_install_that_changes_the_lockfile_is_refused",
+        "test_control_dependencies_are_kept_sealed_and_named_by_the_pass"
       ],
       "claims": [
         "Each contract run checks its own install, build and setup steps by the same rule: a change, removal or mode change of a tracked file, or a change to an owned, test, check or confirm file, stops that run with a plain reason.",
         "Factory takes git's state right before the install; an install, build or setup step that changes, removes or re-modes a file git tracks, or touches an owned, test, check or confirm file, stops the run as \"Couldn't tell\" with a plain reason that names the files, and the tested tree is recorded after the last setup step.",
-        "In each contract run Factory reads the commit's file list from the project's own git, never from the copy's `.git`, and hashes every file before the install; after each install, build and setup step every tracked file must be unchanged (content, mode, link), the copy's link to git unchanged, every new file inside a dependency or build output folder (node_modules, .venv, venv, dist, build, __pycache__ and target at any depth, plus the contract's `subject.output_dirs`), and no Python or Node start-up file (a .pth file, sitecustomize.py, usercustomize.py, ~/.node_modules) left in the run's own HOME, or the run stops, so the tracked files tested are the recorded commit's.",
-        "In each contract run, Factory reads the commit's file list from the project's own git (never the copy's `.git`) and hashes every file before the install; an install, build or setup step that changes, removes or re-modes a tracked file, changes the copy's link to git, touches an owned, test, check or confirm file, adds a file outside the dependency and build output folders (node_modules, .venv, venv, dist, build, __pycache__, target, and the contract's `subject.output_dirs`), or leaves a Python or Node start-up file in the run's own HOME stops the run.",
-        "Dependency and build output in those folders is part of what was tested but is not merged: Factory records it by manifest, the path and sha256 of every file, in the run's sealed evidence.",
-        "The dependency and build output in those folders, and what the steps left in the run's HOME, are part of what was tested but are not merged: Factory records them by manifest, the path and sha256 of every file, in `setup-output.json` in the run's evidence, sealed through the run's manifest."
+        "In each contract run, Factory reads the commit's file list from the project's own git (never the copy's `.git`) and hashes every file before the install; an install, build or setup step that changes, removes or re-modes a tracked file, changes the copy's link to git, touches an owned, test, check or confirm file, adds a file outside the dependency and build output folders (node_modules, .venv, venv, dist, build, __pycache__, target, and the contract's `subject.output_dirs`), leaves code (an executable file or a file named like code) outside node_modules, .venv and venv or a link that points outside its output folder, changes a dependency lockfile, or leaves a Python or Node start-up file in the run's own HOME stops the run, and the fresh copy must match the commit's git objects byte for byte before any of them runs.",
+        "Dependency and build output in those folders is part of what was tested but is not merged: Factory records it by manifest, the path, sha256, mode and link target of every file, in the run's sealed evidence, and a pass names that manifest.",
+        "In each contract run Factory reads the commit's file list and every file's git object from the project's own git, never from the copy's `.git`, compares the fresh copy with them byte for byte and mode for mode (a checkout filter that changed a file stops the run) and hashes every file before the install; after each install, build and setup step every tracked file must be unchanged (content, mode, link), the copy's link to git unchanged, the dependency lockfiles unchanged, every new file inside a dependency or build output folder (node_modules, .venv, venv, dist, build, __pycache__ and target at any depth, plus the contract's `subject.output_dirs`), and no Python or Node start-up file (a .pth file, sitecustomize.py, usercustomize.py, ~/.node_modules) left in the run's own HOME, or the run stops, so the tracked files tested are the recorded commit's, byte for byte.",
+        "The dependency and build output in those folders, and what the steps left in the run's HOME, are part of what was tested but are not merged: Factory records them by manifest, the path, sha256, mode and link target of every file with the sha256 of each dependency lockfile, in `setup-output.json` in the run's evidence, sealed through the run's manifest; the run's record line names that manifest and the lockfiles, and a pass with setup output says it was tested with the commit plus that manifest."
+      ]
+    },
+    {
+      "id": "setup-output-code-only-in-dependencies",
+      "status": "enforced",
+      "text": "In a contract run, setup output may hold code only inside the dependency folders, links stay inside their output folder, and Python byte code never lands in the copy.",
+      "tests": [
+        "test_byte_code_the_install_plants_next_to_the_source_is_refused",
+        "test_a_dependency_link_that_points_outside_its_folder_is_refused",
+        "test_importable_build_output_outside_the_dependency_folders_is_refused",
+        "test_executable_output_outside_the_dependency_folders_is_refused",
+        "test_control_a_build_step_that_compiles_python_leaves_nothing_in_the_copy"
+      ],
+      "claims": [
+        "Setup output may hold code only inside the dependency folders (node_modules, .venv and venv, and site-packages or node_modules in the run's HOME): an executable file or a file named like code anywhere else, and a link that points outside its own output folder (a virtual environment's link to its Python apart), stop the run, and Python's byte code never lands in the copy, since each part of a run keeps it in its own folder (`PYTHONPYCACHEPREFIX`)."
+      ]
+    },
+    {
+      "id": "contract-run-separate-parts",
+      "status": "enforced",
+      "text": "In a contract run the started app cannot write the copy, the check's files or its results (a try stops it and the run is couldn't tell), and every locked file is hashed again before and after the check.",
+      "tests": [
+        "test_an_app_that_rewrites_the_check_before_it_runs_is_couldnt_tell",
+        "test_an_app_that_rewrites_the_junit_report_while_the_check_runs_is_couldnt_tell",
+        "test_without_the_sandbox_the_hash_recheck_still_catches_a_rewritten_check",
+        "test_a_check_file_changed_while_the_check_runs_is_caught_after_it",
+        "test_control_an_honest_app_writes_its_data_and_temp_and_the_check_passes"
+      ],
+      "claims": [
+        "A started app that tries to write the copy, the run's HOME, the setup or check folders or the check's results is stopped at once by the sandbox, and the run is \"Couldn't tell\".",
+        "Every locked file (the check and confirmation files, the check folder, the test runner's settings, the dependency manifests and the piece's own files and tests) is hashed again right before the check starts, right after it ends and after the confirmation, and any change makes the run \"Couldn't tell\", with the sandbox on or off."
       ]
     },
     {
@@ -1122,8 +1168,8 @@
         "An agent's own program may read the files it needs to sign in, and never write the files that hold its settings or standing instructions.",
         "Project commands cannot reach the internet: on this computer they reach only their own run's app, spare ports, gateway and proxy, never ports 4242 and 7878, plus the hosts you approve, over https through Factory's proxy.",
         "On macOS every agent run (`factory run`, the driver's builders, test writers and checkers, reviewers, the researcher, summaries, preflight's model probes) and every command that runs the project's code (installs, builds, piece checks, the fast tests, every `factory step` except release steps, eval runs and eval measures, `factory run --kind command`, bootstrap's engine-test runs, and every command of a contract run: install, build, setup, start, ready, check and confirm) start inside `/usr/bin/sandbox-exec` with rules Factory writes for that one command (`scripts/sandbox.py`).",
-        "Project commands: no reading or writing of the Factory home, the build folder, the gateway's key files or the private folders; writing only in the run's own folder (its copy, HOME, TMPDIR, data and results); outbound network only to their own run's ports on this computer, never ports 4242 and 7878, plus the approved hosts over https through Factory's proxy (`HTTPS_PROXY`); no signals to programs outside the sandbox.",
-        "With the sandbox on (the default on macOS), every agent and every project command Factory runs for pieces and contract runs runs inside it and cannot read or write the Factory home, so it cannot reach the record key, the record, the outbox or `factory contracts approve`."
+        "With the sandbox on (the default on macOS), every agent and every project command Factory runs for pieces and contract runs runs inside it and cannot read or write the Factory home, so it cannot reach the record key, the record, the outbox or `factory contracts approve`.",
+        "Project commands: no reading or writing of the Factory home, the build folder, the gateway's key files or the private folders; writing only in the run's own folder, each part of a contract run in its own places (setup steps in the copy, HOME, their TMPDIR and the data folder; the started app only in the data folder and its own TMPDIR; the check in the copy, HOME, the data folder, its own TMPDIR and its fresh results folder, which nothing else in the run can write); outbound network only to their own run's ports on this computer, never ports 4242 and 7878, plus the approved hosts over https through Factory's proxy (`HTTPS_PROXY`); no signals to programs outside the sandbox."
       ]
     },
     {

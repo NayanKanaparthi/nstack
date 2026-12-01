@@ -176,6 +176,7 @@ TEST_WITH_HELPER = "import expected  # a helper the check imports from its own f
 def dir_check_contract(check_dir="checks", check_files=None):
     contract = sup.price_contract()
     contract["action"]["check_cmd"] = "python3 -m checks.run test_price"
+    contract["action"].pop("check_dir", None)
     if check_dir is not None:
         contract["action"]["check_dir"] = check_dir
     if check_files is not None:
@@ -253,8 +254,8 @@ class CheckFolderIsLockedWhole(Base):
 
     def test_a_python_check_importing_an_unlocked_project_module_gets_a_warning(self):
         test = "import helper_math  # a helper outside the locked files\n" + sup.TEST_PRICE_STRONG
-        # red team 6, H2: check_files alone is kept only for a command that runs one project file directly
-        data = dir_check_contract(check_dir=None, check_files=["checks/test_price.py"])
+        # red team 7, H1: every check names its folder; a helper outside it is still only warned about
+        data = dir_check_contract(check_dir="checks", check_files=["checks/test_price.py"])
         data["contracts"][0]["action"]["check_cmd"] = "python3 checks/run.py test_price"
         project = self.project(pieces=("price",), price_test=test, contracts=data)
         self.commit(project, {"helper_math.py": "def off():\n    return 10\n"})

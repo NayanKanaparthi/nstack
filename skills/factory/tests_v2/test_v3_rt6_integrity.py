@@ -120,7 +120,8 @@ class SetupCannotTestOtherCode(Base):
         self.assertEqual(result["outcome"], "couldnt_tell", "the check passed on a module the install added: %s"
                          % result["reason"])
         self.assertIn("checks/price.py", result["reason"])
-        self.assertIn("outside the dependency and build output folders", result["reason"])
+        # red team 7, H1: checks/ is now the check folder of every check, so the shadow is a locked-file change
+        self.assertIn("a file its checks run", result["reason"])
 
     def test_a_root_sitecustomize_the_install_adds_is_refused(self):
         project = self.install_project("write sitecustomize.py 'import_os=1'")
@@ -176,6 +177,7 @@ class SetupCannotTestOtherCode(Base):
 def indirect_contract(check_dir=None, check_files=None):
     contract = sup.price_contract()
     contract["action"]["check_cmd"] = "python3 -m checks.run test_price"
+    contract["action"].pop("check_dir", None)
     if check_dir is not None:
         contract["action"]["check_dir"] = check_dir
     if check_files is not None:
