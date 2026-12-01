@@ -891,6 +891,18 @@
       "claims": [
         "A test in the kit (`tests/test_doc_claims.py`) fails when a sentence in README, SKILL, PROCESS or REFERENCE carries a label the list does not back, claims an on-trust rule as enforced, states a rule with no label, or when an on-trust rule is missing from Known limits."
       ]
+    },
+    {
+      "id": "breaks-too-small-code",
+      "status": "enforced",
+      "text": "A goal whose code is too small for at least 3 judged breaks is Couldn't tell with a plain reason, and contracts check warns about it at plan time.",
+      "tests": [
+        "test_the_gate_says_the_code_is_too_small",
+        "test_contracts_check_warns_when_the_files_are_too_small"
+      ],
+      "claims": [
+        "`factory contracts check` warns about such a goal at plan time when its files already exist."
+      ]
     }
   ]
 }
