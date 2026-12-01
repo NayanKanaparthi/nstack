@@ -121,18 +121,22 @@ SEAM_HELP = {
                "notices them. Test files are never broken. Changes nothing."),
 }
 SEAM_HELP["research"] = (
-    "factory research \"<question>\" [--for plan | --for piece <id>] [--goal \"...\"] [--why \"...\"] "
+    "factory research \"<question>\" [--for plan | --for piece <id>] [--goal <goal id>] "
     "[--build project/id] [--timeout S]",
-    "Ask the researcher role to look up, on the web, how others solve this. It returns 2 to 4 options with "
-    "sources and one recommendation, saved as research/<id>.md in the build folder. Only plain words are "
-    "sent: a question holding code, file contents, keys or personal details is not sent.")
+    "Ask the researcher role to look up, on the web, how others solve this. The question must be listed under "
+    "\"research\" in a goal's contract that the owner approved; only that question and the goal's approved "
+    "claim are sent, to the researcher's model company and the web services it uses. It returns 2 to 4 options "
+    "with sources and one recommendation, saved as research/<id>.md in the build folder. A source counts only "
+    "when the researcher's tool trace shows it fetched the page; others are shown as not confirmed.")
 SEAM_HELP["report"] = (
-    "factory report --for owner [--json] [--build project/id] | --check-message <file> [--dry-run]",
-    "--for owner prints the facts computed from the record: counts, models by role, the company behind each "
-    "review, test results, goal results, departures and four flags. --check-message compares a draft message "
-    "to the owner with those facts: every number and model name must be in them, and the words independent, "
-    "all tests pass, proven, verified and done need their flag. A message that passes is saved in the build's "
-    "outbox folder; one that fails gets one plain line per problem and nothing is saved.")
+    "factory report --for owner [--json] [--message [--dry-run]] [--build project/id] | --check-message <file>",
+    "--for owner prints the facts computed from the sealed record: counts, models by role, the company behind "
+    "each review and how it ended, test results, goal results, what was not checked, departures and the flags. "
+    "It refuses when any record line is not sealed or was changed. --message writes the message to the owner "
+    "from a fixed template filled from those facts and saves it in the build's outbox folder; only messages made "
+    "this way go there. --check-message checks a draft and never saves it: each number must match the field it "
+    "names, model names must be in the facts, and claim words such as independent, all tests pass, proven, "
+    "verified, done, ready to ship or secure, and their synonyms, need their flag.")
 SEAM_HELP["services"] = (
     "factory services check [--connect] [--json]",
     "List each outside service in the settings: whether the gateway can carry it (anything it cannot carry "
@@ -733,8 +737,8 @@ def _is_builder(name):
 
 
 INCIDENT_HOW = ("an incident is closed only with a rule id and that rule's status: --rule <id> from "
-                "factory rules list (its status comes from the list), or a new id with --rule-status on-trust, "
-                "or --rule-status enforced --rule-test <the test that proves it>")
+                "factory rules list (its status comes from the list), or a new id with --rule-status on-trust "
+                "(only rules on the list can be enforced)")
 
 
 def _incident_rule(rule_id, status, test):

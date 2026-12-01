@@ -65,7 +65,7 @@ class GoalBoard(unittest.TestCase):
         self.assertEqual(item["result_label"], "Passed its contract")
         self.assertEqual(item["claim"], boards.CLAIMS["G1.1"])
         self.assertEqual(item["claim_from"], "run", "the claim is the one in the sealed run, not a file that may change")
-        self.assertEqual([b["label"] for b in item["badges"]], ["Tests catch breaks", "Not sandboxed", "Same user"])
+        self.assertEqual([b["label"] for b in item["badges"]], ["Caught Factory's code changes", "Not sandboxed", "Same user"])
         caught = [b for b in item["badges"] if b["key"] == "catches_breaks"][0]
         self.assertEqual(caught["behind"], "The check caught 4 of 5 breaks. 1 more was thrown out because the "
                                            "code did not build or start.")
@@ -97,16 +97,17 @@ class GoalBoard(unittest.TestCase):
         real = item["badges"][0]
         self.assertEqual(real["tip"], "A real call to the service was recorded, and a wrong reply from it made the "
                                       "check fail.")
-        self.assertEqual(real["behind"], "2 real calls were recorded with the service's own request id in the "
-                                         "normal runs. With a wrong reply on purpose, the check failed.")
+        self.assertEqual(real["behind"], "Recorded with the service's own request id in the normal runs (model: 2 "
+                                         "real calls). With a wrong reply on purpose from each service, the check "
+                                         "failed.")
         wrong = [r for r in item["runs"] if r["mode"] == "wrong_reply"][0]
         self.assertEqual((wrong["mode_label"], wrong["short"]), ("Wrong reply", "Caught"))
         self.assertIsNone(wrong["break_detail"], "a wrong reply is not shown as a break of the code")
         down = [r for r in item["runs"] if r["mode"] == "unavailable"][0]
         self.assertEqual((down["mode_label"], down["short"]), ("Service down", "As the contract asks"))
-        # the record also claims Tests catch breaks, but no break was run for this goal
-        self.assertEqual(item["notes"], ["The record gives this goal the badge Tests catch breaks, but its runs "
-                                         "show 0 of 0 breaks caught, so the badge is not shown."])
+        # the record also claims the breaks badge (the engine's word: Tests catch breaks), but no break was run
+        self.assertEqual(item["notes"], ["The record gives this goal the badge Caught Factory's code changes, but "
+                                         "its runs show 0 of 0 breaks caught, so the badge is not shown."])
         self.assertIn("1 goal has a badge on the record that its runs do not back, so that badge is not shown. "
                       "Open the goals to read why.", self.goals["warnings"])
 
@@ -171,7 +172,7 @@ class GoalBoard(unittest.TestCase):
             self.assertNotRegex(text.lower(), r"\bproven\b|\bproves?\b|\bproof\b", text)
         words = [w["word"] for w in self.goals["words"]]
         for needed in ("Passed its contract", "Failed", "Couldn't tell", "Not checked for real", "Used the real service",
-                       "Tests catch breaks", "Not sandboxed", "Same user", "Needs review", "Normal run",
+                       "Caught Factory's code changes", "Not sandboxed", "Same user", "Needs review", "Normal run",
                        "Break by Factory", "Thrown out", "Wrong reply", "Service down", "Control run", "Evidence",
                        "Contract"):
             self.assertIn(needed, words)
@@ -295,7 +296,7 @@ class GoalBoard(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         lines = done.stdout.splitlines()
         self.assertTrue(lines[1].startswith("GOALS  2 of 6 goals passed their contracts. 1 of 6 failed"), lines[:3])
-        self.assertIn("  G1.1  Passed its contract   Tests catch breaks, Not sandboxed, Same user", done.stdout)
+        self.assertIn("  G1.1  Passed its contract   Caught Factory's code changes, Not sandboxed, Same user", done.stdout)
         self.assertIn("  G2.1  Couldn't tell: the model service was down", done.stdout)
         self.assertIn("  G2.2  Not checked for real: No test account for payments yet.", done.stdout)
         self.assertIn(lib.WHAT_A_PASS_MEANS, done.stdout)

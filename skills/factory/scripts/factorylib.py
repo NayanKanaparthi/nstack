@@ -48,7 +48,7 @@ KINDS += RECORD_KINDS
 # Written only by the kit (contracts.py, runner.py). Kept out of KINDS on purpose, so
 # `factory log event --kind ...` can never write an approval or a run result by hand.
 CONTRACT_KINDS = ("contract_approval", "contract_run", "goal_result")
-# The "Tests catch breaks" rule, fixed in code (red team 3, item 9): the check must catch at least 80 percent
+# The "Caught Factory's code changes" rule (the engine's records call it "Tests catch breaks"), fixed in code (red team 3, item 9): the check must catch at least 80 percent
 # of the breaks Factory could judge, and at least 3 must be judged. No setting lowers it; the engine seals it
 # on each goal result and the board uses the same values.
 BREAKS_MIN_RATIO = 0.8
@@ -3951,9 +3951,11 @@ REVIEW_WORDS = {"person": "a person", "security": "a security review", "accessib
 BADGES = {
     "real_service": ("Used the real service",
                      "A real call to the service was recorded, and a wrong reply from it made the check fail."),
-    "catches_breaks": ("Tests catch breaks",
-                       "Factory broke the code on purpose in small ways, and the check failed on at least "
-                       "8 of every 10 of those breaks."),
+    "catches_breaks": ("Caught Factory's code changes",
+                       "Factory changed the code on purpose in small ways, and the check failed on at least 8 of "
+                       "every 10 of those changes. It shows the check notices changes to the code. It does not "
+                       "show that the check tests what the code does: a check that compares the code's text "
+                       "could earn it too."),
     "not_sandboxed": ("Not sandboxed",
                       "The checks ran on this computer, not sealed off from it, so code made to fool them "
                       "still could."),
@@ -3978,7 +3980,7 @@ GOAL_WORDS = [
                              "counted as passed."),
     ("Not checked yet", "Factory has not run this goal's check yet."),
     ("Used the real service", BADGES["real_service"][1]),
-    ("Tests catch breaks", BADGES["catches_breaks"][1]),
+    ("Caught Factory's code changes", BADGES["catches_breaks"][1]),
     ("Not sandboxed", BADGES["not_sandboxed"][1]),
     ("Same user", BADGES["same_user"][1]),
     ("Needs review", "A pass does not cover this goal on its own. A person, or a security, accessibility "
@@ -3995,7 +3997,8 @@ GOAL_WORDS = [
     ("Control run", "Factory makes a harmless change, one extra comment line. The check must still pass, "
                     "so a check that fails on everything is not mistaken for a good one."),
     ("Evidence", "The files Factory saved from each run: what the check printed, the test report and a "
-                 "sealed list of everything recorded. Agents cannot write them."),
+                 "sealed list of everything recorded. The board shows a file only while it matches the sealed "
+                 "list. An agent running as your own user could still reach the key that seals it."),
 ]
 WHAT_A_PASS_MEANS = ("A pass means Factory ran the check itself, on this computer, and saw what the "
                      "contract asks for. It does not cover cases the contract leaves out, and code made "
@@ -4185,7 +4188,8 @@ def _badge_key(item):
         return "separate_user", None
     if text in ("used real service", "real call recorded"):
         return "real_service", None
-    if text in ("catches breaks", "mutation sensitive"):
+    if text in ("catches breaks", "mutation sensitive", "tests catch breaks", "caught factory's code changes",
+                "caught factorys code changes", "caught code changes"):
         return "catches_breaks", None
     match = re.match(r"^needs (?:a )?review:? *(person|security|accessibility|performance)$", text)
     if match:
@@ -4320,23 +4324,31 @@ def _run_view(line, manifest, problem, faults, services, now_e):
         "manifest": line.get("manifest") if isinstance(line.get("manifest"), str) else None,
         "evidence_ok": problem is None, "evidence": [], "break_detail": None, "calls": 0,
         "service": line.get("service") if isinstance(line.get("service"), str) else None,
-        "changed_reply": False, "gateway_503": False,
+        "changed_reply": False, "gateway_503": False, "calls_by": {}, "changed_services": [],
+        "down_services": [],
     }
     if manifest is not None:
         for call in manifest.get("gateway_lines") or []:
             if not isinstance(call, dict) or (view["service"] and call.get("service") != view["service"]):
                 continue
-            # the gateway's own record that the fault was really delivered (red team 3, item 7)
+            name = call.get("service") if isinstance(call.get("service"), str) else None
+            # the gateway's own record that the fault was really delivered (red team 3, item 7), per service
             if call.get("mode") == "wrong" and call.get("changed") is True and call.get("upstream_called"):
                 view["changed_reply"] = True
+                if name and name not in view["changed_services"]:
+                    view["changed_services"].append(name)
             if call.get("mode") == "unavailable" and call.get("status") == 503:
                 view["gateway_503"] = True
+                if name and name not in view["down_services"]:
+                    view["down_services"].append(name)
         mutation = manifest.get("mutation") if isinstance(manifest.get("mutation"), dict) else None
         if mode in ("code_break", "unrelated") and mutation and isinstance(mutation.get("description"), str):
             view["break_detail"] = redact_plain(mutation["description"])[:200]
         for call in manifest.get("gateway_lines") or []:
             if isinstance(call, dict) and call.get("upstream_called") and call.get("request_id"):
                 view["calls"] += 1
+                if isinstance(call.get("service"), str):
+                    view["calls_by"][call["service"]] = view["calls_by"].get(call["service"], 0) + 1
         view["evidence"] = _evidence_list(manifest, line["manifest"])
     return view
 
@@ -4424,21 +4436,54 @@ def _pass_gaps(views, contract, faults, services):
         if not _breaks_enough(caught, valid):
             gaps.append("the check caught %d of %d breaks" % (caught, valid))
     for service in services:
-        for mode, proof_key in (("wrong_reply", "changed_reply"), ("unavailable", "gateway_503")):
+        for mode, proof_key in (("wrong_reply", "changed_services"), ("unavailable", "down_services")):
             expect = faults.get(mode)
             if expect not in ("fail", "pass"):
                 continue
+            # the gateway's record must show the fault for this very service (red team 4, old item 12)
             found = [v for v in views if v["mode"] == mode and v.get("service") in (None, service)]
-            if not any(v["outcome"] == expect and v[proof_key] for v in found):
+            if not any(v["outcome"] == expect and service in v[proof_key] for v in found):
                 gaps.append("no run shows %s for the service %s" % (
                     "a wrong reply delivered" if mode == "wrong_reply" else "the service made unavailable",
                     service))
     return gaps
 
 
+def contract_digest(contract):
+    """sha256 of a contract's canonical JSON, the same fingerprint an approval and a run record."""
+    body = json.dumps(contract, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+STALE_REASON = "the contract or your approval changed after this check ran"
+
+
+def _stale_gap(round_runs, decision, current_hash, current_known):
+    """Why a recorded pass is out of date against the contract file now and your latest decision, or None."""
+    if decision is None or decision.get("decision") != "approved":
+        return "you have not approved this goal's contract", "the contract that was checked is not approved"
+    if not current_known:
+        return ("the contract file your approval names cannot be read now",
+                "the contract file your approval names cannot be read now, so the pass cannot be compared "
+                "with it")
+    if current_hash is None:
+        return ("this goal is no longer in the contract file your approval names",
+                "this goal is no longer in the contract file your approval names")
+    checked = {line.get("contract_sha256") for line in round_runs}
+    if not round_runs or None in checked or checked != {current_hash}:
+        return STALE_REASON, "the contract that was checked is not the contract in the plan now"
+    if decision.get("hash") != current_hash:
+        return STALE_REASON, "the contract in the plan now is not the one you approved"
+    return None
+
+
 def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, waiver, build_dir, key, now_e,
-               notes):
-    """One goal as the board shows it. `notes` collects (kind, plain sentence) for what does not add up."""
+               notes, current_hash=None, current_known=True):
+    """One goal as the board shows it. `notes` collects (kind, plain sentence) for what does not add up.
+
+    `current_hash` is the fingerprint of the goal's contract in the plan file now (None when the goal is not
+    in it), `current_known` False when that file cannot be read. A recorded pass stands only while the runs,
+    the contract now and your latest approval all hold the same contract (red team 4, old item 12)."""
     latest = results[-1] if results else None
     # the runs of the latest round: named by the result, else those since the result before it
     if latest and isinstance(latest.get("run_ids"), list) and latest["run_ids"]:
@@ -4485,11 +4530,17 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
     elif result == "passed":
         # the board does its own sums from the sealed runs (red team 3, item 12)
         missing = _pass_gaps(views, contract, faults, services)
+        stale = _stale_gap(round_runs, approvals[-1] if approvals else None, current_hash, current_known)
         if missing:
             notes.append(("adds_up", "The record says this goal passed its contract, but its sealed runs do not "
                                      "add up to a pass (%s), so it is shown as couldn't tell." % missing[0]))
             result = "couldnt_tell"
             reasons.append(ADDS_UP_REASON)
+        elif stale:
+            notes.append(("stale", "The record says this goal passed its contract, but %s, so the pass is out of "
+                                   "date and it is shown as couldn't tell." % stale[1]))
+            result = "couldnt_tell"
+            reasons.append(stale[0])
     if latest is not None and result == "couldnt_tell":
         # a plain reason Factory wrote for the owner is used as given; any other reason is put in plain words
         own = latest.get("reason_plain")
@@ -4524,19 +4575,29 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
     survived = sum(1 for v in breaks if v["outcome"] == "pass")
     thrown = sum(1 for v in breaks if v["outcome"] == "couldnt_tell")
     wrong = [v for v in views if v["mode"] == "wrong_reply"]
-    calls = sum(v["calls"] for v in normal)
+    calls_by = {}
+    for view in normal:
+        for name, count in view["calls_by"].items():
+            calls_by[name] = calls_by.get(name, 0) + count
     if result == "passed":
         for bkey, kind in claimed:
             if bkey == "real_service":
-                if calls and any(v["outcome"] == "fail" and v["changed_reply"] for v in wrong):
+                # every service the contract names, each on its own: a real call in the normal runs and a
+                # wrong reply from that very service that made the check fail (red team 4, old item 12)
+                backed = [name for name in services if calls_by.get(name)
+                          and any(v["outcome"] == "fail" and name in v["changed_services"] for v in wrong)]
+                if services and len(backed) == len(services):
+                    each = "; ".join("%s: %s" % (name, _count_phrase(calls_by[name], "%d real call",
+                                                                     "%d real calls")) for name in services)
                     badges.append(_badge("real_service", behind=(
-                        "%s with the service's own request id in the normal runs. With a wrong reply on "
-                        "purpose, the check failed." % _count_phrase(calls, "%d real call was recorded",
-                                                                       "%d real calls were recorded"))))
+                        "Recorded with the service's own request id in the normal runs (%s). With a wrong reply "
+                        "on purpose from each service, the check failed." % each)))
                 else:
+                    missing = [name for name in services if name not in backed]
                     notes.append(("badge", "The record gives this goal the badge Used the real service, but its "
-                                           "runs do not show a recorded real call and a caught wrong reply, so "
-                                           "the badge is not shown."))
+                                           "runs do not show a recorded real call and a caught wrong reply for %s, "
+                                           "so the badge is not shown." % (
+                                               "every service" if not missing else "the service %s" % missing[0])))
             elif bkey == "catches_breaks":
                 valid = caught + survived
                 if _breaks_enough(caught, valid):
@@ -4545,8 +4606,9 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
                     badges.append(_badge("catches_breaks", behind="The check caught %d of %d breaks.%s" % (
                         caught, valid, extra)))
                 else:
-                    notes.append(("badge", "The record gives this goal the badge Tests catch breaks, but its runs "
-                                           "show %d of %d breaks caught, so the badge is not shown." % (caught, valid)))
+                    notes.append(("badge", "The record gives this goal the badge Caught Factory's code changes, but "
+                                           "its runs show %d of %d breaks caught, so the badge is not shown."
+                                           % (caught, valid)))
     review = _review_kind(contract, latest)
     if review:
         badges.append(_badge("needs_review", review))
@@ -4599,6 +4661,9 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
             approval = {"state": "waived", "text": "You marked this goal as not checked for real."}
         elif checked_hash and decision.get("hash") and checked_hash != decision.get("hash"):
             approval = {"state": "changed", "text": "The contract that was checked is not the one you approved."}
+            notes.append(("contract", approval["text"]))
+        elif current_known and current_hash and decision.get("hash") and current_hash != decision.get("hash"):
+            approval = {"state": "changed", "text": "The contract in the plan now is not the one you approved."}
             notes.append(("contract", approval["text"]))
         else:
             approval = {"state": "approved", "text": "You approved this contract before it was checked."
@@ -4707,6 +4772,14 @@ def goals_board(build_dir, plan_pieces=None, now_e=None):
                     contract, source = found, "plan"
                     break
         decisions = approvals.get(goal, [])
+        current_hash, current_known = None, False
+        if decisions:
+            path = decisions[-1].get("plan_file")
+            if isinstance(path, str) and path.endswith(".json"):
+                _contract_from_plan_file(path, goal, cache)
+                current_known = cache.get(path) is not None
+                found = _contract_from_plan_file(path, goal, cache) if current_known else None
+                current_hash = contract_digest(found) if found is not None else None
         waiver = None
         if decisions and decisions[-1]["decision"] == "waived":
             waiver = {"reason": redact_plain(str(decisions[-1].get("reason") or ""))[:300] or None,
@@ -4717,7 +4790,7 @@ def goals_board(build_dir, plan_pieces=None, now_e=None):
         piece = latest.get("piece") if latest is not None and isinstance(latest.get("piece"), str) else piece_of.get(goal)
         notes = []
         items.append(_goal_view(goal, runs.get(goal, []), results.get(goal, []), decisions, contract, source,
-                                piece, waiver, build_dir, key, now_e, notes))
+                                piece, waiver, build_dir, key, now_e, notes, current_hash, current_known))
         for kind, _text in notes:
             note_counts[kind] = note_counts.get(kind, set()) | {goal}
     names = {p.get("id"): p.get("name") for p in plan_pieces or [] if isinstance(p, dict)}
@@ -4752,6 +4825,10 @@ _NOTE_WARNINGS = (
               "shown.")),
     ("contract", ("%d goal was checked with a contract that is not the one you approved.",
                   "%d goals were checked with a contract that is not the one you approved.")),
+    ("stale", ("%d goal is recorded as passed, but its contract or your approval changed after the check, so "
+               "it is shown as couldn't tell until it is checked again.",
+               "%d goals are recorded as passed, but their contract or your approval changed after the check, "
+               "so they are shown as couldn't tell until they are checked again.")),
 )
 
 

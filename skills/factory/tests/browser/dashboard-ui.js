@@ -760,7 +760,7 @@ async function goalCases(browser, home) {
     equal(await state.page.locator('[data-fx=goal][data-goal="G2.2"] [data-fx=goal-waiver]').innerText(), 'Your reason: No test account for payments yet.');
     equal(await state.page.locator('[data-fx=goal][data-goal="G3.1"] [data-fx=goal-text]').innerText(),
       'Factory ran the check itself, and a run did not match the contract. The check did not see what the contract asks for.');
-    check((await state.page.locator('[data-fx=goal][data-goal="G1.2"] [data-fx=goal-note]').innerText()).startsWith('The record gives this goal the badge Tests catch breaks'), 'note missing');
+    check((await state.page.locator('[data-fx=goal][data-goal="G1.2"] [data-fx=goal-note]').innerText()).startsWith("The record gives this goal the badge Caught Factory's code changes"), 'note missing');
     equal(new URL(state.page.url()).search, '?build=toy%2Fpg-goals&view=goals');
     equal(await state.page.locator('[data-fx=footer] .fx2-foot-msg').innerText(), 'Select any goal to see every run and its evidence.');
     await state.page.reload({waitUntil: 'domcontentloaded', timeout: 3000}); await settleData(state.page);
@@ -779,7 +779,7 @@ async function goalCases(browser, home) {
     const state = await openGoals(browser, home, {path: '/?build=toy/pg-goals&view=goals'});
     const card = state.page.locator('[data-fx=goal][data-goal="G1.2"]');
     equal(await card.locator('[data-fx=badge] .fx2-badge-l').allInnerTexts(), ['Used the real service', 'Not sandboxed', 'Same user']);
-    equal(await state.page.locator('[data-fx=goal][data-goal="G1.1"] [data-fx=badge] .fx2-badge-l').allInnerTexts(), ['Tests catch breaks', 'Not sandboxed', 'Same user']);
+    equal(await state.page.locator('[data-fx=goal][data-goal="G1.1"] [data-fx=badge] .fx2-badge-l').allInnerTexts(), ["Caught Factory's code changes", 'Not sandboxed', 'Same user']);
     equal(await state.page.locator('[data-fx=goal][data-goal="G2.2"] [data-fx=badge] .fx2-badge-l').allInnerTexts(), ['Needs review: security']);
     const real = card.locator('[data-badge=real_service]');
     const tip = real.locator('[data-fx=badge-tip]');
@@ -878,7 +878,7 @@ async function goalCases(browser, home) {
     const titles = await state.page.locator('[data-fx=legend-title]').allInnerTexts();
     equal(titles.length, 16 + 19);
     for (const word of ['Passed its contract', 'Failed', "Couldn't tell", 'Not checked for real', 'Not checked yet', 'Used the real service',
-      'Tests catch breaks', 'Not sandboxed', 'Same user', 'Needs review', 'Normal run', 'Break by Factory', 'Thrown out',
+      "Caught Factory's code changes", 'Not sandboxed', 'Same user', 'Needs review', 'Normal run', 'Break by Factory', 'Thrown out',
       'Wrong reply', 'Service down', 'Control run', 'Evidence', 'Contract', 'Goal']) check(titles.includes(word), `${word} missing from the word guide`);
     await state.page.locator('[data-fx=legend-group]').nth(1).evaluate((node) => node.scrollIntoView({block: 'start'}));
     await state.page.screenshot({path: shot('T-DB-95-word-guide-goals.png')});

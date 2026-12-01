@@ -142,7 +142,7 @@ class Traps(GateCase):
         for raw in ("test_G2_1", "Traceback", "FACTORY_FRESH", "HEY", "OK"):
             self.assertNotIn(raw, summary)
         status = project.factory("status")
-        self.assertIn("G2.1  Passed its contract   Used the real service, Tests catch breaks", status.stdout)
+        self.assertIn("G2.1  Passed its contract   Used the real service, Caught Factory's code changes", status.stdout)
         self.assertIn("2 of 2 goals passed their contracts", status.stdout)
         conform = json.loads(project.factory("conform", "--json").stdout)
         self.assertEqual(conform["contracts"]["merged_without_proof"], [])

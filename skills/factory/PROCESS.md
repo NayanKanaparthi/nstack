@@ -37,7 +37,7 @@ Two human gates. Between them nothing waits on the owner unless a breaker fires.
 | Checker | Runs everything, judges each rubric item with evidence. | Never the same session as the maker. [on trust] |
 | Stuck diagnosis | Looks at a piece when one rubric item fails twice. | A different vendor than the maker. [on trust] |
 | Final reviewer | One pass over the full diff before GATE B. | A different vendor than the maker. [on trust] |
-| Researcher | Looks up on the web how others solve a goal, before the plan and when a goal fails twice. Returns 2 to 4 options with sources and one recommendation. | Gets plain public words only, has web tools only, and its notes are passed on as quoted data. Asked before each non-trivial goal. [on trust] |
+| Researcher | Looks up on the web how others solve a goal, before the plan and when a goal fails twice. Returns 2 to 4 options with sources and one recommendation. | Gets only questions the owner approved in the plan and the goal's approved claim, has web tools only, and its notes are passed on as quoted data. Asked before each non-trivial goal. [on trust] |
 | Summaries | Mechanical work, log summaries. | A local model when the material is private. |
 
 Roles and models are settings, not part of the process. A project may add roles the kit has never heard of. They are probed, logged and shown like any other.
@@ -151,7 +151,7 @@ A piece loops until its goal is met.
 
 Failure classes are a fixed list: `spec-ambiguity`, `test-wrong`, `impl-bug`, `env-tooling`, `flaky`, `scope-creep`, `context-overflow`, `model-stall`. Work that was not planned is logged as `scope-creep`. Improvements noticed along the way go to `IMPROVEMENTS.md`, and the planner triages them at the next planning round.
 
-Every incident ends as a check or an honest label. When a rule is broken, the orchestrator logs an incident (`factory log event --kind incident`) as soon as it notices. [on trust] An incident is closed only with a rule id and that rule's status: a rule on the kit's list brings its own status (enforced by a named test, or on trust), and a new rule needs `--rule-status on-trust` or `--rule-status enforced --rule-test <test name>`. [enforced by code] `factory rules audit` lists every rule on trust with the last time it was broken; read it at the retro and turn a rule that keeps breaking into a check.
+Every incident ends as a check or an honest label. When a rule is broken, the orchestrator logs an incident (`factory log event --kind incident`) as soon as it notices. [on trust] An incident is closed only with a rule id and that rule's status: a rule on the kit's list brings its own status (enforced, with its named tests, or on trust), and a new rule is on trust and needs `--rule-status on-trust`; only rules on the list can be enforced. [enforced by code] `factory rules audit` lists every rule on trust with the last time it was broken, from sealed record lines; read it at the retro and turn a rule that keeps breaking into a check.
 
 ## The log
 

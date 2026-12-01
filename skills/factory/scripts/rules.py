@@ -3,25 +3,34 @@
 
     factory rules list [--status enforced|on-trust] [--json]
     factory rules audit [--json]
+    factory rules verify [--rule <id>] [--json]
 
-The list lives in `rules.json` next to the docs. Each rule has an id, a status (`enforced`: a
-named test in this kit fails when it breaks, or `on trust`: an instruction no code checks), its
-words, the tests that prove it (for enforced rules) and the doc sentences that state it.
+The list lives in `rules.json` next to the docs. Each rule has an id, a status (`enforced`: the
+rule names tests in this kit meant to fail when it breaks, or `on trust`: an instruction no code
+checks), its words, the tests named for it (for enforced rules) and the doc sentences that state it.
+Only a rule on this list can be enforced: an incident that names a rule not on the list is closed
+as on trust.
 
 `audit` lists every rule that is on trust with the last time an incident or a departure on any
-build in the Factory home broke it. An incident is closed only with a rule id and that rule's
-status (factory log event --kind incident --rule <id>), so the audit can count it.
+build in the Factory home broke it. It reads only sealed record lines; lines that are not sealed or
+were changed are counted and named as not used. An incident is closed only with a rule id and that
+rule's status (factory log event --kind incident --rule <id>), so the audit can count it.
 
 The same file holds the doc check the kit's tests run: every `[enforced by code]` or `[on trust]`
 label in README, SKILL, PROCESS and REFERENCE must sit after a sentence that rules.json maps to a
 rule with that status, enforced rules must name tests that exist, and every on-trust rule must be
-listed under "Rules on trust" in REFERENCE.md.
+listed under "Rules on trust" in REFERENCE.md. The doc check only finds the test names. `verify`
+also runs every named test of the enforced rules, each in its own process, and fails when one of
+them fails, errors or is skipped. Neither can tell whether a test really proves its rule: people
+judge that by reading the test.
 
 Python 3.9, standard library only. Nothing here changes a file.
 """
 
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -83,8 +92,8 @@ def by_id(data=None):
 def incident_rule(rule_id, status=None, test=None, data=None):
     """The rule fields an incident is closed with, or raises ValueError with a plain reason.
 
-    A rule on the list brings its own status and tests. A rule that is not on the list needs its
-    status said: on-trust, or enforced with the name of the test that proves it."""
+    A rule on the list brings its own status and tests. A rule that is not on the list is on trust:
+    only rules on the list, whose tests the kit names and can run, may be called enforced."""
     if not isinstance(rule_id, str) or not RULE_ID_RE.match(rule_id.strip()):
         raise ValueError("an incident is closed only with a rule id (letters, digits, dot and dash, for "
                          "example maker-checker-apart; see factory rules list)")
@@ -98,52 +107,71 @@ def incident_rule(rule_id, status=None, test=None, data=None):
     if known is not None:
         if given is not None and given != known["status"]:
             raise ValueError("rule %s is %s on the rule list, not %s" % (rule_id, known["status"], given))
+        if (test or "").strip():
+            raise ValueError("rule %s is on the rule list, which names its tests; --rule-test is not taken" % rule_id)
         return {"rule_id": rule_id, "rule_status": known["status"], "rule_tests": list(known.get("tests") or []),
                 "rule_listed": True}
     if given is None:
-        raise ValueError("rule %s is not on the rule list, so say its status: --rule-status on-trust, or "
-                         "--rule-status enforced --rule-test <the test that proves it>" % rule_id)
-    if given == "enforced" and not (test or "").strip():
-        raise ValueError("an enforced rule needs the test that proves it: --rule-test <test name>")
-    return {"rule_id": rule_id, "rule_status": given,
-            "rule_tests": [test.strip()] if given == "enforced" else [], "rule_listed": False}
+        raise ValueError("rule %s is not on the rule list, so say its status: --rule-status on-trust" % rule_id)
+    if given == "enforced":
+        raise ValueError("rule %s is not on the rule list, so it cannot be called enforced: only rules in "
+                         "rules.json, with tests the kit names and runs (factory rules verify), are enforced. "
+                         "Close it with --rule-status on-trust, or add the rule and its tests to rules.json first"
+                         % rule_id)
+    if (test or "").strip():
+        raise ValueError("--rule-test is not taken: a rule on trust has no test")
+    return {"rule_id": rule_id, "rule_status": "on trust", "rule_tests": [], "rule_listed": False}
 
 
 # ---------------------------------------------------------------------------
 # the audit
 # ---------------------------------------------------------------------------
 
-def _broken_lines(home):
-    """(build name, line) for every incident and departure line of every build in the Factory home."""
+def _lib():
+    folder = str(Path(__file__).resolve().parent)
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+    import factorylib
+    return factorylib
+
+
+def _broken_lines(home, skipped=None):
+    """(build name, line) for every sealed incident and departure line of every build in the Factory home.
+
+    Lines whose seal is missing or does not hold are not used; `skipped` (a dict) gets their count per build."""
+    lib = _lib()
     found = []
     runs = Path(home) / "runs"
     if not runs.is_dir():
         return found
     for project in sorted(p for p in runs.iterdir() if p.is_dir()):
         for build in sorted(p for p in project.iterdir() if p.is_dir()):
-            try:
-                text = (build / "trace.jsonl").read_text(encoding="utf-8", errors="replace")
-            except OSError:
+            if not (build / "trace.jsonl").is_file():
                 continue
-            for raw in text.splitlines():
-                try:
-                    line = json.loads(raw)
-                except ValueError:
-                    continue
-                if isinstance(line, dict) and line.get("kind") in ("incident", "deviation"):
-                    found.append(("%s/%s" % (project.name, build.name), line))
+            name = "%s/%s" % (project.name, build.name)
+            sealed = lib.sealed_lines_readonly(build)[0]
+            kinds = ("incident", "deviation")
+            for line in sealed:
+                if line.get("kind") in kinds:
+                    found.append((name, line))
+            if skipped is not None:
+                every = [line for line in lib.raw_lines(build) if line.get("kind") in kinds]
+                missing = len(every) - len([line for line in sealed if line.get("kind") in kinds])
+                if missing > 0:
+                    skipped[name] = missing
     return found
 
 
-def audit(home, data=None):
+def audit(home, data=None, skipped=None):
     """Every on-trust rule with the last time it was broken: [{"id", "text", "listed", "last", "build",
-    "times"}], the rules on the list first, then on-trust ids that only incidents name."""
+    "times"}], the rules on the list first, then on-trust ids that only incidents name. Sealed lines
+    only; `skipped` (a dict) gets the count of incident and departure lines not used, per build."""
     data = data if data is not None else load()
     rules = [dict(rule) for rule in data["rules"] if rule["status"] == "on trust"]
     known = {rule["id"] for rule in data["rules"]}
     extra = {}
     hits = {}
-    for build, line in _broken_lines(home):
+    for build, line in _broken_lines(home, skipped):
         rule_id = line.get("rule_id") if isinstance(line.get("rule_id"), str) else line.get("rule")
         if not isinstance(rule_id, str):
             continue
@@ -307,6 +335,71 @@ def check_docs(texts=None, data=None, kit_dir=None):
     return problems
 
 
+def find_test_id(name, kit_dir=None):
+    """The unittest id (folder.module.Class[.method]) of a test named in rules.json, or None."""
+    kit_dir = Path(kit_dir) if kit_dir else KIT_DIR
+    pattern = re.compile(r"^(\s*)(def|class)\s+%s\s*\(" % re.escape(name), re.M)
+    for folder in ("tests", "tests_v2"):
+        for path in sorted((kit_dir / folder).glob("test_*.py")):
+            source = path.read_text(encoding="utf-8", errors="replace")
+            match = pattern.search(source)
+            if not match:
+                continue
+            module = "%s.%s" % (folder, path.stem)
+            if match.group(2) == "class":
+                return "%s.%s" % (module, name)
+            owner = None
+            for found in re.finditer(r"^class\s+(\w+)\s*[(:]", source[:match.start()], re.M):
+                owner = found.group(1)
+            return "%s.%s.%s" % (module, owner, name) if owner else None
+    return None
+
+
+def run_tests(data=None, kit_dir=None, rule_ids=None, timeout=1800, env=None):
+    """Run every named test of the enforced rules, each in its own process (python -m unittest <id>).
+
+    Returns [{"rule", "test", "id", "ok", "why"}]. A test passes only when its process ends with exit 0
+    and ran at least one test that was not skipped."""
+    kit_dir = Path(kit_dir) if kit_dir else KIT_DIR
+    data = data if data is not None else load(kit_dir / "rules.json")
+    child = dict(os.environ if env is None else env)
+    child.setdefault("FACTORY_OSASCRIPT_BIN", "/usr/bin/true")
+    child["PYTHONDONTWRITEBYTECODE"] = "1"
+    out = []
+    for rule in data["rules"]:
+        if rule["status"] != "enforced" or (rule_ids and rule["id"] not in rule_ids):
+            continue
+        for test in rule.get("tests") or []:
+            test_id = find_test_id(test, kit_dir)
+            row = {"rule": rule["id"], "test": test, "id": test_id, "ok": False, "why": None}
+            out.append(row)
+            if test_id is None:
+                row["why"] = "no test of that name was found in tests or tests_v2"
+                continue
+            try:
+                done = subprocess.run([sys.executable, "-m", "unittest", test_id], cwd=str(kit_dir), env=child,
+                                      stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                row["why"] = "it ran past %d seconds" % timeout
+                continue
+            except OSError as exc:
+                row["why"] = "it could not be started (%s)" % exc
+                continue
+            tail = (done.stderr or "").strip().splitlines()
+            ran = re.search(r"^Ran (\d+) tests?", done.stderr or "", re.M)
+            skipped = re.search(r"skipped=(\d+)", tail[-1] if tail else "")
+            count = int(ran.group(1)) if ran else 0
+            if done.returncode != 0:
+                row["why"] = "it failed: %s" % (tail[-1] if tail else "exit %d" % done.returncode)
+            elif count == 0:
+                row["why"] = "it ran no tests"
+            elif skipped and int(skipped.group(1)) >= count:
+                row["why"] = "it was skipped"
+            else:
+                row["ok"] = True
+    return out
+
+
 def _label(status):
     return "[enforced by code]" if status == "enforced" else "[on trust]"
 
@@ -317,16 +410,20 @@ def _label(status):
 
 HELP = """usage: factory rules list [--status enforced|on-trust] [--json]
        factory rules audit [--json]
+       factory rules verify [--rule <id>] [--json]
 
 list   The kit's rules from rules.json: each rule's id, whether code enforces it (and the test
        that proves it) or it is on trust, and its words.
 audit  Every rule that is on trust, with the last time an incident or a departure on any build
-       broke it. Changes nothing.
+       broke it, from sealed record lines only. Changes nothing.
+verify Runs every test the enforced rules name, each in its own process, and fails when one of
+       them fails, errors or is skipped. It shows the tests pass today; whether a test proves its
+       rule is judged by reading it. Slow: some tests run whole builds.
 
 An incident is closed with a rule id from this list:
   factory log event --kind incident --rule <id> ...
-A rule that is not on the list needs its status: --rule-status on-trust, or
---rule-status enforced --rule-test <test name>.
+A rule that is not on the list is on trust: --rule-status on-trust. Only rules on the list
+can be enforced.
 """
 
 
@@ -375,11 +472,13 @@ def main(argv=None):
             sys.stderr.write("factory: rules: unknown arguments %s (try: factory rules --help)\n" % " ".join(rest))
             return 2
         lib, home = _home()
-        rows = audit(home, data)
+        skipped = {}
+        rows = audit(home, data, skipped)
         if want_json:
-            sys.stdout.write(json.dumps(rows, indent=2) + "\n")
+            sys.stdout.write(json.dumps({"rules": rows, "not_sealed": skipped}, indent=2) + "\n")
             return 0
-        sys.stdout.write("Rules on trust and when each was last broken, from every build in %s:\n" % home)
+        sys.stdout.write("Rules on trust and when each was last broken, from the sealed lines of every build in "
+                         "%s:\n" % home)
         for row in rows:
             if row["last"]:
                 when = "last broken %s in %s (%d time%s on the record)" % (
@@ -388,8 +487,36 @@ def main(argv=None):
                 when = "never broken on the record"
             sys.stdout.write("  %s: %s\n      %s%s\n" % (row["id"], when, row["text"],
                                                         "" if row["listed"] else " (not on the rule list)"))
+        for name, count in sorted(skipped.items()):
+            sys.stdout.write("Not used: %d incident or departure line%s in %s %s not sealed or %s changed.\n" % (
+                count, "" if count == 1 else "s", name, "is" if count == 1 else "are",
+                "was" if count == 1 else "were"))
         return 0
-    sys.stderr.write("factory: rules: unknown subcommand '%s' (list, audit)\n" % action)
+    if action == "verify":
+        rule_ids = []
+        while rest[:1] == ["--rule"] and len(rest) >= 2:
+            rule_ids.append(rest[1])
+            rest = rest[2:]
+        if rest:
+            sys.stderr.write("factory: rules: unknown arguments %s (try: factory rules --help)\n" % " ".join(rest))
+            return 2
+        known = {rule["id"]: rule for rule in data["rules"]}
+        for rule_id in rule_ids:
+            if rule_id not in known or known[rule_id]["status"] != "enforced":
+                sys.stderr.write("factory: rules: %s is not an enforced rule on the list\n" % rule_id)
+                return 2
+        rows = run_tests(data, rule_ids=rule_ids or None)
+        bad = [row for row in rows if not row["ok"]]
+        if want_json:
+            sys.stdout.write(json.dumps(rows, indent=2) + "\n")
+        else:
+            for row in rows:
+                sys.stdout.write("  %s  %s: %s\n" % ("passed" if row["ok"] else "FAILED", row["rule"],
+                                                       row["test"] + ("" if row["ok"] else " (%s)" % row["why"])))
+            sys.stdout.write("%d of %d named tests passed, each run in its own process.\n"
+                             % (len(rows) - len(bad), len(rows)))
+        return 1 if bad else 0
+    sys.stderr.write("factory: rules: unknown subcommand '%s' (list, audit, verify)\n" % action)
     return 2
 
 
