@@ -210,12 +210,9 @@ class GoalBoard(unittest.TestCase):
                 lines[index] = json.dumps(line)
         (build / "trace.jsonl").write_text("\n".join(lines) + "\n")
         goals = lib.goals_board(build)
-        ids = [i["id"] for i in goals["items"]]
-        self.assertEqual(ids.count("G3.1"), 1)
-        item = [i for i in goals["items"] if i["id"] == "G3.1"][0]
-        self.assertEqual(item["runs"], [], "a changed line is not trusted")
-        self.assertIn("1 line about goals in the record is not sealed or was changed, so it is not shown",
-                      goals["warnings"])
+        # red team 7, C1: a record whose chain breaks backs no result at all; one plain warning instead
+        self.assertEqual(goals["items"], [], "a changed line is not trusted, and neither is the rest")
+        self.assertEqual(goals["warnings"], [lib.RECORD_DOUBT_WARNING])
 
     def test_a_changed_manifest_hides_that_runs_evidence(self):
         build = self.copy_build()

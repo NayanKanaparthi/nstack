@@ -7,7 +7,9 @@ one. The gateway holds the owner's real key (the project never sees it), forward
 real service over a verified secure connection, writes one record line per call with the
 service's own request id, and enforces the owner's call limit for the whole build. Each run's gateway has
 its own secret token: the address the project is handed ends with it (http://127.0.0.1:PORT/factory-...),
-and a request without it is refused, so another run or an agent cannot use this run's gateway.
+and a request without it is refused. The token is not a secret from other programs of the same user (macOS lets
+them read the project's environment, inside the sandbox too); what keeps another run and every agent away is
+that their sandbox closes this port to them (sandbox.py, red team 7, H2).
 
 Modes, per run and per service:
   pass         forward the call and return the real reply.

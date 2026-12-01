@@ -150,7 +150,7 @@ def _broken_lines(home, skipped=None):
             if not (build / "trace.jsonl").is_file():
                 continue
             name = "%s/%s" % (project.name, build.name)
-            sealed = lib.sealed_lines_readonly(build)[0]
+            sealed = lib.seal_checked_lines_readonly(build)[0]  # an audit: never authority
             kinds = ("incident", "deviation")
             for line in sealed:
                 if line.get("kind") in kinds:

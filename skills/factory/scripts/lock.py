@@ -168,12 +168,18 @@ def _lib():
 
 
 def hand_lock_lines(build_dir):
-    """(sealed hand_lock lines in order, count of hand_lock lines whose seal does not hold)."""
-    lib = _lib()
-    trusted, _goal_untrusted = lib.sealed_lines_readonly(build_dir)
-    sealed = [line for line in trusted if line.get("kind") == HAND_KIND]
-    raw = [line for line in lib.raw_lines(build_dir) if line.get("kind") == HAND_KIND]
+    """(sealed hand_lock lines in order, count of hand_lock lines that are not trusted). Read through the one
+    anchor-aware reader (red team 7, C1): on any record or anchor finding no lock line is trusted."""
+    sealed, _findings = _hand_lock_record(build_dir)
+    raw = [line for line in _lib().raw_lines(build_dir) if line.get("kind") == HAND_KIND]
     return sealed, max(0, len(raw) - len(sealed))
+
+
+def _hand_lock_record(build_dir):
+    """(trusted hand_lock lines, record findings) from lib.trusted_record, read only."""
+    lib = _lib()
+    trusted, findings = lib.trusted_record(build_dir, readonly=True)
+    return [line for line in trusted if line.get("kind") == HAND_KIND], findings
 
 
 def hand_locks(build_dir):
@@ -193,6 +199,13 @@ def hand_problems(build_dir):
     from pathlib import Path
     lines, untrusted = hand_lock_lines(build_dir)
     problems = []
+    findings = _hand_lock_record(build_dir)[1]
+    if findings:
+        # red team 7, C1: lines cut from the end of the record could have taken lock lines with them, so a
+        # record in doubt fails closed even when no lock line is left to count
+        problems.append({"node": None, "path": None, "sha_now": None,
+                         "why": "the record does not match its seals or its anchor (%s), so the test locks "
+                                "cannot be trusted" % findings[0].split(": ", 1)[-1]})
     if untrusted:
         problems.append({"node": None, "path": None, "sha_now": None,
                          "why": "%d test lock line%s in the record %s not sealed or %s changed, so the locks "
@@ -424,6 +437,13 @@ def cmd_change(args):
     rel, why = _relative(root, args.files[0])
     if why:
         _refuse(why + ".", "lock file refused")
+    # a record in doubt is named first: its lock lines are not trusted either (red team 7, C1)
+    sealed, findings = _sealed_record(build_dir)
+    if findings:
+        _refuse("the record has lines that were changed, removed or typed by hand (%s), so it cannot show who "
+                "ruled the test wrong. %s" % ("; ".join(findings[:3]) + (" and %d more" % (len(findings) - 3)
+                                                                         if len(findings) > 3 else ""), CHANGE_HOW),
+                "lock change on a tampered record")
     line = hand_locks(build_dir).get((args.node, rel))
     if line is None:
         _refuse("%s is not locked for piece %s, so there is nothing to change. Lock it with factory lock add."
@@ -433,12 +453,6 @@ def cmd_change(args):
     if sha == line["sha256"]:
         _refuse("%s is the same as when it was locked, so there is nothing to change." % rel,
                 "lock change with no change")
-    sealed, findings = _sealed_record(build_dir)
-    if findings:
-        _refuse("the record has lines that were changed, removed or typed by hand (%s), so it cannot show who "
-                "ruled the test wrong. %s" % ("; ".join(findings[:3]) + (" and %d more" % (len(findings) - 3)
-                                                                         if len(findings) > 3 else ""), CHANGE_HOW),
-                "lock change on a tampered record")
     index = _record_index(build_dir, sealed)
     lock_at = None
     for position, raw in enumerate(sealed):

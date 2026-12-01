@@ -7,7 +7,8 @@ It is the same mechanism Claude Code's and Codex's own sandboxes use on macOS. E
 run (test writer, builder, checker, reviewers, researcher, summaries, preflight's model probes) is started
 inside a profile Factory writes for that one command. Everything it starts inherits the profile. Release steps
 are the one exception: they run outside it only when the owner passes --owner-unsandboxed, are recorded as
-owner-run and are never evidence (red team 6, C1).
+owner-run and are never evidence (red team 6, C1), and their commands come only from the owner's machine
+settings file, never a project's factory.json (red team 7, C4).
 
 What a project command's profile does:
   - no reading and no writing of the Factory home (every build folder, the record and its key, the
@@ -29,8 +30,11 @@ What an agent's profile does:
   - the same denials of the Factory home, build folders, key files and private folders, except the
     exact files its own program needs to sign in (AGENT_PROGRAMS, checked on this Mac on 2026-12-01);
   - writing only in the folder it works in (its piece's copy, never its .git) and its own temporary folder;
-  - network open (it must reach its model provider), but never Factory's own ports 4242 and 7878, never a
-    socket in the owner's home folder, and no listening on any network port;
+  - network open to other computers (it must reach its model provider), but no port on this computer except a
+    local model server, the owner's local web proxy and `sandbox.agent_ports` (red team 7, H2: a run's gateway
+    and proxy token can be read from that run's processes, since macOS lets any program of the same user read
+    another's environment and no Seatbelt operation stops KERN_PROCARGS2, so what keeps an agent away is that
+    the port is closed to it), never a socket in the owner's home folder, and no listening on any network port;
   - the same helpers closed, except the keychain service for a program that signs in with it (claude) or
     checks certificates with it (codex);
   - a scrubbed environment (agent_env, red team 6, H5);
@@ -190,7 +194,13 @@ def settings_problems(value, label="the machine settings"):
                         or not all(isinstance(x, str) for x in v) for k, v in entry.items()):
                     out.append('%s: "sandbox.agent_paths.%s" must be {"read": [...], "write": [...], '
                                '"protect": [...], "services": [...], "env": [...]}' % (label, name))
-    known = ("mode", "reason", "private", "hosts", "write", "agent_paths", "agent_env")
+    ports = value.get("agent_ports")
+    if ports is not None and (not isinstance(ports, list) or not all(
+            isinstance(x, int) and not isinstance(x, bool) and 0 < x < EPHEMERAL_FIRST and x not in NEVER_PORTS
+            for x in ports)):
+        out.append('%s: "sandbox.agent_ports" must be a list of port numbers below %d (not 4242 or 7878): the '
+                   'ports on this computer agents may reach, such as a local model server' % (label, EPHEMERAL_FIRST))
+    known = ("mode", "reason", "private", "hosts", "write", "agent_paths", "agent_env", "agent_ports")
     for key in value:
         if key not in known:
             out.append('%s: "sandbox.%s" is not known (use %s)' % (label, key, ", ".join(known)))
@@ -227,7 +237,9 @@ def config(cfg):
            "write": [w for w in raw.get("write") or [] if isinstance(w, str) and w.strip()],
            "agent_paths": raw.get("agent_paths") if isinstance(raw.get("agent_paths"), dict) else {},
            "agent_env": [n for n in raw.get("agent_env") or [] if isinstance(n, str)
-                         and re.match(r"^[A-Za-z_][A-Za-z0-9_]*\*?$", n)]}
+                         and re.match(r"^[A-Za-z_][A-Za-z0-9_]*\*?$", n)],
+           "agent_ports": [n for n in raw.get("agent_ports") or [] if isinstance(n, int) and not isinstance(n, bool)
+                           and 0 < n < EPHEMERAL_FIRST]}
     return out
 
 
@@ -422,9 +434,10 @@ def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), 
     return text
 
 
-def agent_profile(write, guard, private, program_paths, extra_write=(), work=()):
+def agent_profile(write, guard, private, program_paths, extra_write=(), work=(), loopback=()):
     """The Seatbelt profile for one agent run. program_paths: {"read", "write", "protect", "services"} of its
-    program. work: the folder it works in, whose git metadata it never writes."""
+    program. work: the folder it works in, whose git metadata it never writes. loopback: the only ports on this
+    computer it may reach (agent_loopback_ports); every other one is closed (red team 7, H2)."""
     own = list(write) + list(extra_write)
     text = "(version 1)\n(allow default)\n"
     text += "; files: written only in its own folder and its temporary folder\n(deny file-write*)\n"
@@ -450,6 +463,13 @@ def agent_profile(write, guard, private, program_paths, extra_write=(), work=())
     text += "; other processes: no signals\n(deny signal)\n(allow signal (target same-sandbox))\n"
     text += "; the Factory home, the build folders and the gateway's key files: never read or written\n"
     text += _rule("deny", "file-read* file-write*", _filters(guard))
+    # red team 7, H2: no port on this computer either (every run's gateway, proxy and app listen there, and a
+    # run's token can be read from its processes), except the few the owner's tools need (agent_loopback_ports).
+    # Last in the profile: on macOS 26 an allow for one port stops holding when a unix-socket rule follows it.
+    text += "; ports on this computer: none, except the owner's local tools\n"
+    text += '(deny network-outbound (remote ip "localhost:*"))\n'
+    text += _rule("allow", "network-outbound", ['(remote ip "localhost:%d")' % p for p in _ports(loopback)])
+    text += _rule("deny", "network-outbound", ['(remote ip "localhost:%d")' % p for p in NEVER_PORTS])
     return text
 
 
@@ -640,6 +660,21 @@ def agent_env(cfg, program, tmp, environ=None):
     return env
 
 
+# The ports on this computer an agent may still reach (red team 7, H2): a local model server (Ollama's 11434),
+# the owner's own local web proxy when HTTPS_PROXY names one, and the owner's `sandbox.agent_ports`. Each must be
+# below 49152, so it can never be one of the ports the system hands out for Factory's gateways, proxies and apps.
+AGENT_LOOPBACK_DEFAULT = (11434,)
+EPHEMERAL_FIRST = 49152
+PROXY_NAMES = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+
+
+def agent_loopback_ports(cfg, environ=None):
+    environ = os.environ if environ is None else environ
+    found = list(AGENT_LOOPBACK_DEFAULT) + list(config(cfg)["agent_ports"])
+    found += loopback_ports([environ.get(name) for name in PROXY_NAMES if environ.get(name)])
+    return [p for p in _ports(found) if p < EPHEMERAL_FIRST]
+
+
 def for_agent(cfg, build_dir, folder, tmp, program, what="the agent"):
     """The Box for one agent run, or None when the sandbox is off. folder: the folder it works in (its
     piece's copy); tmp: its own temporary folder. Raises SandboxError when it is on and cannot be used."""
@@ -650,7 +685,7 @@ def for_agent(cfg, build_dir, folder, tmp, program, what="the agent"):
     _refuse_inside(what, (folder, tmp), guard)
     paths = program_paths(cfg, program)
     profile = agent_profile([p for p in (folder, tmp) if p], guard, conf["private"], paths, conf["write"],
-                            [folder] if folder else [])
+                            [folder] if folder else [], agent_loopback_ports(cfg))
     why = applies(profile)
     if why:
         raise SandboxError(refusal(what, why))
@@ -812,6 +847,8 @@ BLOCKS = (
     "never the copy's git metadata (.git).",
     "Project commands cannot reach the internet: only their own run's app, gateway and proxy on this computer, and "
     "the hosts you approve. Another run's gateway and proxy refuse them without that run's own secret.",
+    "Agents cannot reach any port on this computer except a local model server, your own local web proxy and the "
+    "ports you allow, so they cannot use a run's gateway or proxy even if they read its secret.",
     "Project commands can listen only on their own app's ports; agents cannot listen on any network port.",
     "Project commands and agents cannot start background jobs, run AppleScript, send Apple events or open other "
     "apps. They cannot use the clipboard or Spotlight, or reach your ssh-agent, gpg-agent or Docker; project code "
@@ -822,11 +859,13 @@ BLOCKS = (
 DOES_NOT_BLOCK = (
     "Agents can still send the code they were given to their model provider; their network stays open.",
     "Project commands and agents can still read your other files that are not on the private list.",
-    "Any program you run outside Factory can read the environment of your other programs, so a key you export in "
-    "your shell is not hidden from them; keep service keys in a key file.",
+    "Any program running as you, inside the sandbox too, can read the environment of your other programs, Factory's "
+    "own included, so a key you export in your shell is not hidden; keep service keys in a key file.",
     "An agent program that keeps its sign-in in a file can read that file, because it must sign in, and its "
     "network is open. An agent program that signs in with your keychain can ask it for items, and macOS asks you "
     "first for any item that is not its own.",
+    "Agents run as your own user, so the sandbox does not protect everything you can do; running them under a "
+    "separate account is the full fix, and Factory does not do that yet.",
     "A project's app may listen on all addresses of its own port during a run, so other computers on your network "
     "could reach that one port while it runs.",
     "Release steps run outside the sandbox, with your keys and network, only when you ask for that yourself.",

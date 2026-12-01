@@ -13,5 +13,6 @@
   },
   "notify": {"channels": ["desktop"], "command": null, "connector": null},
   "private_patterns_file": null,
+  "release": {"/full/path/to/your/project": {"preflight": [], "steps": [], "smoke": []}},
   "sandbox": {"mode": "on", "hosts": ["registry.npmjs.org", "pypi.org", "files.pythonhosted.org"]}
 }

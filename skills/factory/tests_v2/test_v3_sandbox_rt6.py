@@ -136,9 +136,13 @@ class EveryProjectPathIsBoxed(Root):
             "evals": {"metrics": [{"id": "M1", "cmd": cmd + " && echo 1", "timeout_s": 60, "target": ">=1"}],
                       "sets": [{"id": "safe", "name": "Safe", "file": "evals/safe.jsonl", "cmd": cmd,
                                 "example_timeout_s": 60, "scorer": {"type": "exact"},
-                                "targets": {"accuracy": ">=1"}}]},
-            "release": {"smoke": [{"name": "ping", "cmd": "python3 probe.py %s %s" % (self.key, self.marker),
-                                   "timeout_s": 60}]}}))
+                                "targets": {"accuracy": ">=1"}}]}}))
+        # release commands come only from the owner's machine settings file (red team 7, C4)
+        machine = self.state / "config.json"
+        value = json.loads(machine.read_text()) if machine.is_file() else {}
+        value["release"] = {str(self.project): {"smoke": [{"name": "ping", "cmd": "python3 probe.py %s %s" % (
+            self.key, self.marker), "timeout_s": 60}]}}
+        machine.write_text(json.dumps(value))
         self.env = dict(v3.base_env(self.state), OWNER_SERVICE_KEY=OWNER_KEY,
                         AWS_SECRET_ACCESS_KEY="aws-" + OWNER_KEY)
 

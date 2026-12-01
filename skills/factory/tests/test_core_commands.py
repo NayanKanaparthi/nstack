@@ -125,7 +125,7 @@ class InitAndConfigTests(FactoryTestCase):
         material = copy.deepcopy(base); material["roles"] = {"maker": {"runner": "claude", "model": "x", "material": "public"}}; cases.append((material, "material"))
         binary = copy.deepcopy(base); binary["runners"] = {"opencode": {"bin": "/tmp/x"}}; cases.append((binary, "runners.opencode.bin"))
         timeout_missing = copy.deepcopy(base); timeout_missing["tests"] = {"fast": {"cmd": "true"}}; cases.append((timeout_missing, "timeout_s"))
-        timeout_zero = copy.deepcopy(base); timeout_zero["release"] = {"steps": [{"name": "x", "cmd": "true", "timeout_s": 0}]}; cases.append((timeout_zero, "timeout_s"))
+        timeout_zero = copy.deepcopy(base); timeout_zero["tests"] = {"fast": {"cmd": "true", "timeout_s": 0}}; cases.append((timeout_zero, "timeout_s"))  # release commands live in the machine file now (red team 7, C4)
         for index, (value, key) in enumerate(cases):
             with self.subTest(key=key):
                 folder = self.tmp / ("bad-config-%02d" % index)

@@ -703,7 +703,11 @@ def main(argv=None):
             return lib.EXIT.USAGE
         try:
             build = lib.select_build(args.build)
-            sys.stdout.write(verified_message(build.dir, args.show))
+            # red team 7, M1: one shared record lock through checking the record, hashing the facts and writing
+            # every byte, so no line can be added between the check and the words the owner reads
+            with lib.shared_record_lock(build.dir):
+                sys.stdout.write(verified_message(build.dir, args.show))
+                sys.stdout.flush()
         except lib.FactoryError as exc:
             sys.stderr.write(exc.line() + "\n")
             return exc.code

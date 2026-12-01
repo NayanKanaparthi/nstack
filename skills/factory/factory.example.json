@@ -6,7 +6,6 @@
     "fast": {"cmd": "python3 -m unittest -q", "timeout_s": 60}
   },
   "evals": {"metrics": [], "sets": []},
-  "release": {"preflight": [], "steps": [], "smoke": []},
   "roles": {
     "planner": {"runner": "claude", "model": "claude-fable-5-2", "effort": "medium"},
     "plan-reviewer": {"runner": "codex", "model": "gpt-5.6-sol", "effort": "xhigh",

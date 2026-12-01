@@ -68,7 +68,11 @@ class _Parser(argparse.ArgumentParser):
 def _parser():
     parser = _Parser(prog="factory preflight", add_help=True,
                      description="Check that the machine is ready for a build.")
-    parser.add_argument("--release", action="store_true", help="also run the release login checks")
+    parser.add_argument("--release", action="store_true", help="also run the release login checks (with "
+                        "--owner-unsandboxed: they run outside Factory's sandbox with your keys)")
+    parser.add_argument("--owner-unsandboxed", dest="owner_unsandboxed", action="store_true",
+                        help="with --release only: you run the release login checks from your machine settings "
+                             "file outside Factory's sandbox")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
     parser.add_argument("--only", action="append", default=[], metavar="NAME")
     parser.add_argument("--skip", action="append", default=[], metavar="NAME")
@@ -566,7 +570,8 @@ def build_plan(cfg, release):
         entries = ((cfg.get("release") or {}).get("preflight")) or []
         if not entries:
             checks.append(Check("release", [], lambda res: ("WARN", "no release checks configured",
-                                                              "add release.preflight entries to factory.json")))
+                                                              "add release.preflight entries for this project "
+                                                              "folder to your machine settings file")))
         for index, entry in enumerate(entries):
             name = str(entry.get("name") or "step %d" % (index + 1))
             key = local_task(("local", "release", index), (lambda e=entry: _check_release(cfg, e)))
@@ -679,7 +684,7 @@ def _write_result(payload):
     return folder / name
 
 
-def _log_span(build, started_epoch, ok, summary):
+def _log_span(build, started_epoch, ok, summary, owner_run=False):
     end = lib.now_epoch()
     fields = {
         "kind": "command", "actor": "orchestrator", "node": "preflight",
@@ -688,6 +693,10 @@ def _log_span(build, started_epoch, ok, summary):
         "duration_s": max(0, int(round(end - started_epoch))),
         "cmd": "factory preflight", "notes": summary,
     }
+    if owner_run:
+        # red team 7, C4: the release login checks ran outside the sandbox at the owner's request; never evidence
+        fields.update({"cmd": "factory preflight --release --owner-unsandboxed", "step": "release.preflight",
+                       "unsafe": "owner-run", "evidence": False, "sandbox": "owner-run outside"})
     if not ok:
         fields["failure_class"] = "env-tooling"
     lib.append(build.dir, fields)
@@ -702,6 +711,17 @@ def main(argv):
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else 0
 
+    if args.release and not args.owner_unsandboxed:
+        # red team 7, C4: release login checks run outside Factory's sandbox with your keys, like release steps
+        sys.stderr.write("factory: preflight: the release login checks run outside Factory's sandbox with your own "
+                         "keys and network, so Factory runs them only when you ask for that yourself: factory "
+                         "preflight --release --owner-unsandboxed. They come only from your machine settings file, "
+                         "never from the project's factory.json.\n")
+        return lib.EXIT.USAGE
+    if args.owner_unsandboxed and not args.release:
+        sys.stderr.write("factory: preflight: --owner-unsandboxed goes only with --release\n")
+        return lib.EXIT.USAGE
+
     started = lib.now_epoch()
     try:
         cfg, settings_from, settings_warnings = lib.load_config_full(Path(os.getcwd()))
@@ -714,6 +734,10 @@ def main(argv):
         sys.stderr.write("factory: preflight: the setting %s is not valid: %s\n" % bad)
         return lib.EXIT.USAGE
 
+    if args.release:
+        for warning in settings_warnings:
+            if warning.startswith('factory.json: "release" was ignored'):
+                sys.stderr.write("factory: preflight: %s\n" % warning)
     checks, tasks = build_plan(cfg, args.release)
     known = [c.name for c in checks]
     for token in list(args.only) + list(args.skip):
@@ -818,7 +842,8 @@ def main(argv):
         build = None
     if build is not None:
         try:
-            _log_span(build, started, ok, summary)
+            _log_span(build, started, ok, summary, owner_run=bool(args.release and any(
+                row["name"].startswith("release:") for row in rows)))
         except lib.FactoryError as exc:
             sys.stderr.write(exc.line() + "\n")
     return lib.EXIT.OK if ok else lib.EXIT.NO

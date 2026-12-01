@@ -1079,13 +1079,15 @@ def cmd_step(argv):
     if not (cwd / "factory.json").is_file():
         _fail(lib.EXIT.MISSING, "this folder has no factory.json, so there are no project steps. "
               "Run 'factory init' in the project folder.", "no factory.json here")
-    cfg = _config()
+    cfg, _sources, warnings = lib.load_config_full(cwd)
     entries = _step_entries(cfg)
     entry = entries.get(args.name)
     if entry is None:
         known = ", ".join(sorted(entries)) or "none are set in factory.json"
-        _fail(lib.EXIT.USAGE, "this project has no step called \"%s\". Steps that exist: %s"
-              % (args.name, known), "unknown step name")
+        ignored = [w for w in warnings if w.startswith('factory.json: "release" was ignored')]
+        _fail(lib.EXIT.USAGE, "this project has no step called \"%s\". Steps that exist: %s%s"
+              % (args.name, known, (". " + ignored[0]) if ignored and args.name.startswith("release.") else ""),
+              "unknown step name")
     command = entry.get("cmd")
     if not isinstance(command, str) or not command.strip():
         _fail(lib.EXIT.USAGE, "the step \"%s\" has no command in factory.json" % args.name,

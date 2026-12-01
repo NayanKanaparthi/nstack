@@ -1113,12 +1113,12 @@
       ],
       "claims": [
         "Agents and project commands cannot read or change the Factory home: the build folders, the record and its key, the seals, the outbox and your machine settings.",
-        "Agents and project commands cannot read the gateway's key files or your private folders (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.claude`, `~/.codex`, your keychains, browser profiles and the rest of the `sandbox.private` list).",
+        "Agents and project commands cannot read the gateway's key files or your private folders (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.claude`, `~/.codex`, your keychains, browser profiles and the rest of the `sandbox.private` list), apart from the sign-in files of an agent's own program below.",
         "Agents and project commands can write only in the folder they work in (a piece's own copy, or the folder a contract run made) and their own temporary folders.",
         "Nothing inside the sandbox can stop or signal Factory or your other programs.",
         "So an agent cannot read the record key, add a sealed line to the record, approve a contract with `factory contracts approve`, or edit a message in the outbox, and a project check cannot read the build folder or the gateway's key.",
         "Agents cannot read or change the Factory home or the build folder, so never ask an agent to run `factory` commands; you run them.",
-        "Agents: the same denials, except the exact files their own program needs to sign in; writing only in the folder they work in (never its `.git`) and their own temporary folder; network open, this computer's other ports included, except ports 4242 and 7878 and sockets in your home folder; no signals outside.",
+        "Agents: the same denials, except the exact files their own program needs to sign in; writing only in the folder they work in (never its `.git`) and their own temporary folder; network open to other computers, sockets in your home folder closed; no signals outside.",
         "An agent's own program may read the files it needs to sign in, and never write the files that hold its settings or standing instructions.",
         "Project commands cannot reach the internet: on this computer they reach only their own run's app, spare ports, gateway and proxy, never ports 4242 and 7878, plus the hosts you approve, over https through Factory's proxy.",
         "On macOS every agent run (`factory run`, the driver's builders, test writers and checkers, reviewers, the researcher, summaries, preflight's model probes) and every command that runs the project's code (installs, builds, piece checks, the fast tests, every `factory step` except release steps, eval runs and eval measures, `factory run --kind command`, bootstrap's engine-test runs, and every command of a contract run: install, build, setup, start, ready, check and confirm) start inside `/usr/bin/sandbox-exec` with rules Factory writes for that one command (`scripts/sandbox.py`).",
@@ -1166,11 +1166,13 @@
         "test_a_message_with_no_sealed_line_is_refused",
         "test_a_message_whose_facts_changed_after_it_was_written_is_refused",
         "test_control_the_message_is_shown_while_its_facts_hold",
-        "test_a_message_line_without_a_facts_fingerprint_is_refused"
+        "test_a_message_line_without_a_facts_fingerprint_is_refused",
+        "test_the_check_and_the_whole_write_happen_under_a_shared_record_lock"
       ],
       "claims": [
         "Read each one right before sending with `factory report --show-message <file>`: it prints the message only when its fingerprint is still the one on its sealed record line and the facts it was written from still hold, and refuses a message changed after Factory wrote it or one whose facts changed since (a later failed check, a reopened call, a changed result).",
-        "It prints the message only when every line of the record is sealed, the chain and its anchor are whole, the file's fingerprint is the one on its sealed `owner_message` line, and the facts recomputed now have the fingerprint that line sealed (`facts_sha256`); a message changed after Factory wrote it, one no sealed line names, or one whose facts changed since it was written (\"the facts changed since this message was written\") is refused and nothing is printed."
+        "It prints the message only when every line of the record is sealed, the chain and its anchor are whole, the file's fingerprint is the one on its sealed `owner_message` line, and the facts recomputed now have the fingerprint that line sealed (`facts_sha256`); a message changed after Factory wrote it, one no sealed line names, or one whose facts changed since it was written (\"the facts changed since this message was written\") is refused and nothing is printed.",
+        "It holds a shared lock on the record from that check through the last byte it prints, so no line can be added to the record in between."
       ]
     },
     {
@@ -1187,6 +1189,25 @@
       "claims": [
         "The record's anchor: every append updates, under the record's lock, the number of sealed lines and the last seal in `<Factory home>/anchors/<project>/<build>.json`, outside the build folder; when the anchor cannot be written the append fails loudly and its line is taken back out, so no line is left unanchored.",
         "Reading the record requires exactly that many sealed lines ending in that seal: lines removed from the end, and sealed lines added after the anchor (by someone holding the record key but not the anchor), are findings, the owner report refuses such a record, and Factory adds nothing more to it."
+      ]
+    },
+    {
+      "id": "record-fails-closed",
+      "status": "enforced",
+      "text": "Every reader that grants or proves something (approvals and waivers, verdicts, goal results, the merge guard, test locks, the board and the owner report) reads the record through one anchor-aware reader that returns nothing when the record or its anchor has any finding; the board then shows one warning instead of results.",
+      "claims": [
+        "When the record and that count disagree, nothing on the record counts: no approval, waiver, result, test lock or merge proof.",
+        "The anchor governs every reading that grants or proves something: approvals and waivers, verdicts, goal results, the merge guard, test locks, the board and the owner report all read the record through one reader (`trusted_record`) that returns no line at all when the record or its anchor has any finding (a missing anchor, a cut or extended tail, a broken chain, an unsealed line), so lines cut from the end never bring an older approval or result back and sealed lines added past the anchor never count; the board then shows one plain warning instead of results."
+      ],
+      "tests": [
+        "test_cutting_the_newest_approval_does_not_bring_the_older_one_back",
+        "test_cutting_a_failed_result_does_not_bring_the_older_pass_back",
+        "test_an_approval_sealed_after_the_anchor_is_not_trusted",
+        "test_a_pass_and_a_verdict_sealed_after_the_anchor_are_not_trusted",
+        "test_a_missing_anchor_gives_no_authority",
+        "test_a_hand_typed_line_gives_no_authority",
+        "test_cutting_a_lock_line_off_the_record_still_refuses",
+        "test_the_board_command_shows_the_one_warning"
       ]
     },
     {
@@ -1216,7 +1237,7 @@
       ],
       "claims": [
         "Every command that runs your project's code runs inside the sandbox with the short environment, except release steps: installs, builds, piece checks, fast tests, every `factory step` except release steps, eval runs and eval measures, `factory run --kind command`, bootstrap's engine-test runs and every command of a contract run.",
-        "Every path that runs project code runs it inside the project sandbox with the short environment, so none can read the record key or your exported keys: eval runs (`factory eval run`), eval measures and every other `factory step` except release steps, `factory run --kind command` and bootstrap's engine-test runs; preflight's model probes run under the agent rules."
+        "Every path that runs project code runs it inside the project sandbox with the short environment, so none can read the record key and none starts with your exported keys in its environment: eval runs (`factory eval run`), eval measures and every other `factory step` except release steps, `factory run --kind command` and bootstrap's engine-test runs; preflight's model probes run under the agent rules."
       ]
     },
     {
@@ -1299,6 +1320,37 @@
         "Agents start with a short environment: no exported service keys, `SSH_AUTH_SOCK`, cloud settings, `FACTORY_HOME` or build name.",
         "The agent's environment: agents start with a scrubbed environment (no exported service keys, `SSH_AUTH_SOCK`, cloud settings, `FACTORY_HOME` or build name), and you may add names with `sandbox.agent_env`.",
         "Codex may read only the `~/.codex` folder itself, `auth.json` and `config.toml`, and write only `installation_id`."
+      ]
+    },
+    {
+      "id": "release-machine-only",
+      "status": "enforced",
+      "text": "Release commands come only from the owner's machine settings file, under the project folder's path; a project's release block is ignored with a warning, and preflight --release, like every release step, needs --owner-unsandboxed.",
+      "claims": [
+        "Release commands (`release.preflight`, `release.steps` and `release.smoke`) come only from your machine settings file, listed under the project folder's full path; a `release` block in a project's `factory.json` is ignored with a warning, and `factory preflight --release` also needs `--owner-unsandboxed`.",
+        "Release commands (`release.preflight`, `release.steps` and `release.smoke`) come only from your machine settings file, under the project folder's full path, for example `\"release\": {\"/Users/you/code/app\": {\"preflight\": [...], \"steps\": [...], \"smoke\": [...]}}`; a `release` block in a project's `factory.json` is ignored with a warning, so a file anyone working on the project could change never names a command Factory runs outside the sandbox.",
+        "The release login checks of `factory preflight --release` also run outside the sandbox, as your own user, so `factory preflight --release` refuses to run them without `--owner-unsandboxed` too."
+      ],
+      "tests": [
+        "test_preflight_release_never_runs_a_command_from_the_project_file",
+        "test_a_release_step_from_the_project_file_never_runs",
+        "test_control_the_owners_machine_release_check_runs_only_with_the_owners_flag",
+        "test_control_the_owners_machine_release_step_runs_with_the_owners_flag",
+        "test_release_commands_for_another_folder_do_not_apply_here"
+      ]
+    },
+    {
+      "id": "sandbox-agent-no-loopback",
+      "status": "enforced",
+      "text": "Agents reach no port on this computer except a local model server, the owner's local web proxy and the ports the owner lists, so a token read from a run's programs cannot be used against its gateway or proxy.",
+      "claims": [
+        "Agents cannot reach any port on this computer except a local model server (Ollama's 11434), a local web proxy your `HTTPS_PROXY` names and the ports you list in `sandbox.agent_ports`, so an agent that reads a run's token from that run's programs still cannot use its gateway or proxy.",
+        "No port on this computer is open to an agent except a local model server (Ollama's 11434), a local web proxy your `HTTPS_PROXY` names and the ports you list in `sandbox.agent_ports`, never ports 4242 and 7878, so an agent that reads a run's token from that run's programs still cannot use its gateway or proxy, or reach a contract run's app."
+      ],
+      "tests": [
+        "test_an_agent_with_a_stolen_token_cannot_use_the_runs_gateway_or_proxy",
+        "test_an_agent_cannot_reach_any_run_port_on_this_computer",
+        "test_control_an_agent_still_reaches_a_local_port_the_owner_allows"
       ]
     }
   ]

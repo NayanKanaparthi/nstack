@@ -1623,14 +1623,14 @@ def _record_seals(text):
     return seals
 
 
-def _walk_record(build_dir):
+def _walk_record(build_dir, readonly=False):
     """List of (number, line, seal_holds, finding). None when it cannot be judged.
 
     An append writes its lines, then the anchor, under the record's lock; a reader without the lock can land
     between the two and see sealed lines the anchor does not name yet. That one finding is read again a few
-    times before it stands (a line someone added by hand stays)."""
+    times before it stands (a line someone added by hand stays). `readonly` never makes a record key."""
     for _attempt in range(ANCHOR_RETRIES):
-        walked, extra = _walk_record_once(build_dir)
+        walked, extra = _walk_record_once(build_dir, readonly)
         if not extra:
             return walked
         time.sleep(0.05)
@@ -1640,13 +1640,13 @@ def _walk_record(build_dir):
 ANCHOR_RETRIES = 20
 
 
-def _walk_record_once(build_dir):
+def _walk_record_once(build_dir, readonly=False):
     """(walked, True when the only doubt is sealed lines after the anchor) for _walk_record."""
     try:
         raw = (Path(build_dir) / "trace.jsonl").read_bytes().decode("utf-8", "replace")
     except OSError:
         return None, False
-    key = _record_key(build_dir)
+    key = _record_key_readonly(build_dir) if readonly else _record_key(build_dir)
     if not key:
         return None, False
     marked = _sealed_marker(build_dir).exists()
@@ -1717,12 +1717,51 @@ def record_findings(build_dir):
     return [why for _n, _l, _ok, why in walked if why]
 
 
-def _trusted_lines(build_dir):
-    """Only lines whose seal holds; all lines when sealing is not possible here."""
-    walked = _walk_record(build_dir)
+RECORD_UNTRUSTED_NO_KEY = "Record integrity: the build has no record key, so no seal can be checked"
+
+
+def trusted_record(build_dir, readonly=False):
+    """(authority lines, findings): the one reader of the record for anything that grants or proves something
+    (approvals and waivers, verdicts, goal results, merge proof, test locks, the board, the owner's report).
+
+    Red team 7, C1: it fails closed. When the record or its anchor has any finding (a line changed, removed or
+    typed by hand, an unsealed line once sealing began, the anchor missing, or fewer or more sealed lines than
+    the anchor names), no line is returned at all, only the findings: a valid seal on one line says nothing
+    when lines after it were cut off or added past the anchor. Without a record key nothing is trusted either.
+    `readonly` never makes a record key (views only read). A build with no record has neither."""
+    if not (Path(build_dir) / "trace.jsonl").is_file():
+        return [], []
+    walked = _walk_record(build_dir, readonly)
     if walked is None:
-        return _trace_lines(build_dir)
-    return [line for _n, line, ok, _why in walked if ok]
+        if not _sealed_marker(build_dir).exists() and not _anchored_marker(build_dir).exists():
+            return [], []  # a record from before sealing: nothing on it is authority, and nothing is in doubt
+        return [], [RECORD_UNTRUSTED_NO_KEY]
+    findings = [why for _n, _l, _ok, why in walked if why]
+    if findings:
+        return [], findings
+    return [line for _n, line, ok, _why in walked if ok], []
+
+
+@contextlib.contextmanager
+def shared_record_lock(build_dir):
+    """Hold a shared lock on the build's record for the block (red team 7, M1): every append takes the record's
+    exclusive lock and writes its lines and its anchor under it, so nothing can be added while this is held.
+    Never take it around code that appends to the same record (that would wait on itself)."""
+    path = str(Path(build_dir) / "trace.jsonl")
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        raise BuildNotFound("factory: no log found at %s" % path)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)  # closing the descriptor releases the lock
+
+
+def _trusted_lines(build_dir):
+    """Lines whose seal holds on a record that matches its anchor; none at all on any finding (trusted_record)."""
+    return trusted_record(build_dir)[0]
 
 
 def _trace_lines(build_dir):
@@ -1841,7 +1880,7 @@ def append(build_dir, fields, messages=None):
 # settings (SPEC 2)
 # ---------------------------------------------------------------------------
 
-PROJECT_ONLY_KEYS = ("project", "constitution", "plan_dir", "tier_default", "tests", "evals", "release")
+PROJECT_ONLY_KEYS = ("project", "constitution", "plan_dir", "tier_default", "tests", "evals")
 KNOWN_KEYS = PROJECT_ONLY_KEYS + ("roles", "vendors", "runners", "public_roots", "notify", "timers",
                                   "private_safe_prefixes", "probe_model", "private_patterns_file",
                                   "preflight", "plain_words_ok")
@@ -1850,7 +1889,16 @@ KNOWN_KEYS += ("install_cmd", "run_as")  # the clean runner (runner.py)
 KNOWN_KEYS += ("services",)
 KNOWN_KEYS += ("research",)  # the researcher (research.py): in_build, stack, timeout_s
 KNOWN_KEYS += ("sandbox",)  # Factory's sandbox (sandbox.py): machine settings file only
-MACHINE_ONLY_KEYS = ("sandbox",)
+# red team 7, C4: release commands (release.preflight, release.steps, release.smoke) run outside the sandbox with
+# the owner's keys, so only the owner's machine settings file defines them, per project folder:
+# "release": {"/path/to/project": {"preflight": [...], "steps": [...], "smoke": [...]}}
+KNOWN_KEYS += ("release",)
+MACHINE_ONLY_KEYS = ("sandbox", "release")
+RELEASE_GROUPS = ("preflight", "steps", "smoke")
+RELEASE_IN_PROJECT_WARNING = (
+    'factory.json: "release" was ignored. Release commands run outside Factory\'s sandbox with your own keys, so '
+    'Factory reads them only from your machine settings file (%s), under the project folder\'s path. A project '
+    'file anyone working on the project could change never defines them.')
 
 DEFAULT_TIMERS = {
     "wake_s": 480, "quiet_s": 600, "stale_s": 1800, "node_timebox_s": 2400,
@@ -2133,16 +2181,6 @@ def _check_layer(raw, label, is_project, base_dir, effective_notify):
             for index, entry in enumerate(evals.get("metrics", [])):
                 check_command(entry, "evals.metrics[%d]" % index)
             _check_eval_settings(evals, bad)
-        release = raw.get("release")
-        if release is not None:
-            if not isinstance(release, dict):
-                bad('"release" must be an object')
-            for group in ("preflight", "steps", "smoke"):
-                entries = release.get(group, [])
-                if not isinstance(entries, list):
-                    bad('"release.%s" must be a list' % group)
-                for index, entry in enumerate(entries):
-                    check_command(entry, "release.%s[%d]" % (group, index))
         constitution = raw.get("constitution")
         if constitution is not None:
             if not isinstance(constitution, str) or not constitution:
@@ -2152,6 +2190,27 @@ def _check_layer(raw, label, is_project, base_dir, effective_notify):
                 target = Path(base_dir) / target
             if not target.is_file():
                 bad('"constitution" points to a file that does not exist')
+
+    if not is_project:
+        release = raw.get("release")
+        if release is not None:
+            if not isinstance(release, dict):
+                bad('"release" must be an object of project folders, each with its release commands')
+            for folder, groups in release.items():
+                if not isinstance(folder, str) or not os.path.isabs(os.path.expanduser(folder)):
+                    bad('"release" holds %s; each key must be the full path of a project folder, holding '
+                        '{"preflight": [...], "steps": [...], "smoke": [...]}' % json.dumps(folder))
+                if not isinstance(groups, dict):
+                    bad('"release.%s" must be an object with "preflight", "steps" and "smoke" lists' % folder)
+                for group in groups:
+                    if group not in RELEASE_GROUPS:
+                        bad('"release.%s.%s" is not known; use %s' % (folder, group, ", ".join(RELEASE_GROUPS)))
+                for group in RELEASE_GROUPS:
+                    entries = groups.get(group, [])
+                    if not isinstance(entries, list):
+                        bad('"release.%s.%s" must be a list' % (folder, group))
+                    for index, entry in enumerate(entries):
+                        check_command(entry, "release.%s.%s[%d]" % (folder, group, index))
 
     roots = raw.get("public_roots")
     if roots is not None:
@@ -2428,12 +2487,18 @@ def load_config_full(cwd=None):
 
     for key in MACHINE_ONLY_KEYS:
         if key in project:
-            # only the owner's machine file may set the sandbox: a project file an agent could change never
-            # turns it off or widens it
-            warnings.append('factory.json: "%s" is read from the machine settings file (%s) only and was ignored'
+            # only the owner's machine file may set the sandbox or release commands: a project file an agent could
+            # change never turns the sandbox off, widens it, or names a command Factory runs outside it
+            warnings.append(RELEASE_IN_PROJECT_WARNING % machine_path if key == "release" else
+                            'factory.json: "%s" is read from the machine settings file (%s) only and was ignored'
                             % (key, machine_path))
             project = {k: v for k, v in project.items() if k != key}
+    release_by_folder = machine.get("release") if isinstance(machine.get("release"), dict) else {}
+    machine = {k: v for k, v in machine.items() if k != "release"}
     cfg = deep_merge(deep_merge(DEFAULT_SETTINGS, machine), project)
+    release = release_for_folder(release_by_folder, base)
+    if release is not None:
+        cfg["release"] = copy.deepcopy(release)
     vendors = cfg.get("vendors")
     if isinstance(vendors, dict):
         both = [name for name in vendors.get("required", []) if name in vendors.get("optional", [])]
@@ -2446,13 +2511,28 @@ def load_config_full(cwd=None):
     for leaf in _leaves(cfg):
         if not leaf:
             continue
-        if _has_path(project, leaf):
+        if leaf == "release" or leaf.startswith("release."):
+            sources[leaf] = "machine"
+        elif _has_path(project, leaf):
             sources[leaf] = "project"
         elif _has_path(machine, leaf):
             sources[leaf] = "machine"
         else:
             sources[leaf] = "default"
     return cfg, sources, warnings
+
+
+def release_for_folder(release_by_folder, folder):
+    """The release commands the machine settings file names for this project folder, or None (red team 7, C4).
+    Keys are matched as real paths, so a link or a trailing slash names the same folder."""
+    try:
+        here = os.path.realpath(str(folder))
+    except OSError:
+        return None
+    for key, groups in (release_by_folder or {}).items():
+        if isinstance(key, str) and isinstance(groups, dict) and os.path.realpath(os.path.expanduser(key)) == here:
+            return groups
+    return None
 
 
 def load_config(cwd=None):
@@ -4213,7 +4293,20 @@ def _record_key_readonly(build_dir):
 
 
 def sealed_lines_readonly(build_dir):
-    """(lines whose seal holds, count of goal lines that are not sealed or whose seal does not hold).
+    """(lines whose seal holds, count of goal lines that are not trusted). Read only, anchor aware (red team 7,
+    C1): when the record or its anchor has any finding no line is trusted, so every goal line counts as not
+    trusted. Without a record key nothing can be trusted either."""
+    trusted, findings = trusted_record(build_dir, readonly=True)
+    if findings:
+        return [], len([line for line in raw_lines(build_dir) if line.get("kind") in GOAL_LINE_KINDS])
+    return trusted, len([line for line in raw_lines(build_dir) if line.get("kind") in GOAL_LINE_KINDS
+                         and "seal" not in line])
+
+
+def seal_checked_lines_readonly(build_dir):
+    """(lines whose own seal holds, count of goal lines that are not sealed or whose seal does not hold), line
+    by line and without the anchor. Not for authority (use trusted_record): only for audits that must still
+    count what the sealed lines say when other lines were tampered with (factory rules audit).
 
     Read only. Without a record key nothing can be trusted, so every goal line counts as unsealed."""
     try:
@@ -4922,13 +5015,26 @@ def _contract_from_plan_file(path, goal, cache):
     return None
 
 
+RECORD_DOUBT_WARNING = ("The record of this build does not match its seals or its anchor (lines were changed, "
+                        "removed or added outside Factory), so no goal results are shown. Run factory check to "
+                        "see what is wrong.")
+
+
 def goals_board(build_dir, plan_pieces=None, now_e=None):
     """Everything the board shows about goals: one entry per goal, the honest summary and warnings.
 
     Read only. Returns {"items": [...], "summary": {...} or None, "warnings": [...], "words": [...],
     "pass_means": text}."""
     build_dir = Path(build_dir)
-    trusted, untrusted = sealed_lines_readonly(build_dir)
+    trusted, findings = trusted_record(build_dir, readonly=True)
+    if findings:
+        # red team 7, C1: a record that does not match its seals or its anchor backs no result at all, so the
+        # board shows one plain warning instead of results (no goal, pass or badge from a record in doubt)
+        return {"items": [], "summary": None, "warnings": [RECORD_DOUBT_WARNING], "words": [
+            {"word": w, "meaning": m} for w, m in GOAL_WORDS], "pass_means": WHAT_A_PASS_MEANS, "sandbox": None,
+            "record_findings": [redact_plain(str(why)) for why in findings[:5]]}
+    untrusted = len([line for line in raw_lines(build_dir) if line.get("kind") in GOAL_LINE_KINDS
+                     and "seal" not in line])
     key = _record_key_readonly(build_dir)
     warnings = []
     if untrusted:

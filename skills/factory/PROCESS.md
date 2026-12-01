@@ -188,7 +188,7 @@ Gate questions are plain: one question, one suggested answer, one sentence why. 
 
 ## Release
 
-Preflight at the start of the day, not the end: `factory preflight --release` runs each `release.preflight` entry (for example a registry login check). If one fails, the day's outcome is a tagged, checked release candidate, not a release.
+Preflight at the start of the day, not the end: `factory preflight --release --owner-unsandboxed` runs each `release.preflight` entry the owner's machine settings file lists for this project folder (for example a registry login check), outside Factory's sandbox. If one fails, the day's outcome is a tagged, checked release candidate, not a release.
 
 Release candidate:
 1. Clean tree on the feature branch, all CI green, fast suite green, end-to-end journey green from the built package.

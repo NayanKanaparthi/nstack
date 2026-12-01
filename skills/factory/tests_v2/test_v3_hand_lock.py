@@ -172,7 +172,7 @@ class StopsTheHandPath(HandLockCase):
                 line["sha256"] = "0" * 64
             edited.append(json.dumps(line))
         path.write_text("\n".join(edited) + "\n")
-        self.refused(self.factory("step", "tests.fast"), "not sealed or was changed")
+        self.refused(self.factory("step", "tests.fast"), "cannot be trusted")  # the whole record fails closed (red team 7, C1)
         self.assertFalse(self.marker.exists())
 
 

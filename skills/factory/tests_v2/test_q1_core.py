@@ -75,19 +75,20 @@ class Q1Case(unittest.TestCase):
             "notify": {"channels": []},
             "limits": {"max_agents": 3},
             "tests": {"fast": {"cmd": "/usr/bin/true", "timeout_s": 2}},
-            "release": {
-                "steps": [{
-                    "name": "publish", "work_id": "work-good", "timeout_s": 2,
-                    "cmd": "%s -c \"from pathlib import Path; Path(r'%s').write_text('released')\""
-                           % (PYTHON, self.release_marker),
-                }],
-            },
             "timers": {"default_cmd_timeout_s": 2, "kill_grace_s": 0.1,
                        "notify_desktop_s": 0.2, "notify_command_s": 0.2},
         }
         self.write_config()
         self.write_json(self.state / "config.json", {
             "private_patterns_file": str(self.patterns),
+            # release commands come only from the owner's machine settings file (red team 7, C4)
+            "release": {str(self.project): {
+                "steps": [{
+                    "name": "publish", "work_id": "work-good", "timeout_s": 2,
+                    "cmd": "%s -c \"from pathlib import Path; Path(r'%s').write_text('released')\""
+                           % (PYTHON, self.release_marker),
+                }],
+            }},
         })
         self.prompt = self.tmp / "prompt.txt"
         self.prompt.write_text("Check the Q1 fixture.\n")

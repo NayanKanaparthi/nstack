@@ -174,11 +174,13 @@ class E4OwnRetryRealDriverTests(E4OwnRetryCase):
         self.assertEqual(first.returncode, 3, first.stdout + first.stderr)
         self.assertFalse((self.repo / "a.txt").exists())
         self.assertEqual((self.repo / "b.txt").read_text(), "approved work for B\n")
-        with (self.build / "trace.jsonl").open("a") as stream:
-            stream.write(json.dumps({
-                "kind": "deviation", "node": "A", "failure_class": "more_rounds",
-                "next_round": 2, "more_rounds": 1,
-            }) + "\n")
+        # the owner's grant of one more round, written through the record's own sealed append: a hand-typed
+        # line would put the whole record in doubt, and then nothing on it counts (red team 7, C1)
+        import factorylib  # noqa: E402  (v3_support put the kit's scripts on the path)
+        factorylib.append(self.build, {
+            "kind": "deviation", "node": "A", "failure_class": "more_rounds",
+            "next_round": 2, "more_rounds": 1,
+        })
 
         restarted = self.run_drive()
 
