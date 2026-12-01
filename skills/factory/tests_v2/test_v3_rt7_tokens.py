@@ -181,10 +181,11 @@ class StolenTokensAreNoUse(unittest.TestCase):
         self.assertTrue(sandbox.settings_problems({"agent_ports": [50000]}))
         self.assertTrue(sandbox.settings_problems({"agent_ports": [4242]}))
         self.assertEqual(sandbox.settings_problems({"agent_ports": [11435]}), [])
-        # red team 8, H2: a proxy named only in the environment is never opened; one the owner lists is
+        # red team 8, H2: a proxy named only in the environment is never opened; red team 9, H2: nor one the owner
+        # lists (Factory's agent proxy chains to that one)
         self.assertEqual(sandbox.agent_loopback_ports({}, {"HTTPS_PROXY": "http://127.0.0.1:3128"}), [11434])
         self.assertEqual(sandbox.agent_loopback_ports({"sandbox": {"agent_proxy": "http://127.0.0.1:3128"}}),
-                         [11434, 3128])
+                         [11434])
         self.assertEqual(sandbox.agent_loopback_ports({}, {"HTTPS_PROXY": "http://u:t" + chr(64) + "127.0.0.1:60001"}), [11434])
 
 

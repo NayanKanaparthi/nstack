@@ -232,6 +232,12 @@ DEFAULT_OUTPUT_DIRS = ("node_modules", ".venv", "venv", "dist", "build", "__pyca
 DEPENDENCY_DIRS = ("node_modules", ".venv", "venv")
 
 
+def in_dependency_folder(name):
+    """True when the project path or owned-files entry `name` is a dependency folder (DEPENDENCY_DIRS) or inside
+    one, at any depth."""
+    return any(part in DEPENDENCY_DIRS for part in str(name).replace("\\", "/").split("/"))
+
+
 def output_dirs_of(contract):
     """The folders where a contract run's setup steps may leave new files: the defaults and subject.output_dirs."""
     subject = contract.get("subject") if isinstance(contract, dict) and isinstance(contract.get("subject"), dict) else {}
@@ -772,6 +778,20 @@ def _plan_problems(items, pieces, repo):
             for name in files:
                 if isinstance(name, str) and not _owned_by(piece.get("owns_files"), name):
                     out.append('%s: "subject.files" names %s, which the piece %s does not own' % (goal, name, piece["id"]))
+        # red team 9, H1: a piece may own files in a dependency folder only as code under test, named in the
+        # subject.files of every goal it serves; anything else there could decide its own check
+        for other in pieces:
+            if goal not in (other.get("criteria") or []):
+                continue
+            for entry in other.get("owns_files") or []:
+                name = str(entry).strip()
+                name = (name[2:] if name.startswith("./") else name).rstrip("/")
+                if in_dependency_folder(name) and not _owned_by(
+                        [str(f).rstrip("/") for f in files if isinstance(f, str)], name):
+                    out.append("%s: the piece %s owns %s, inside a dependency folder (%s), and the goal's "
+                               "subject.files does not name it. A builder's file there could decide the check "
+                               "without being the code under test: name it in subject.files or do not own it"
+                               % (goal, other["id"], entry, ", ".join(DEPENDENCY_DIRS)))
         folder = check_dir_of(item)
         if folder:
             if repo is not None and not (Path(repo) / folder).is_dir():

@@ -397,9 +397,12 @@ class AgentsReachNoAddressOfThisComputer(unittest.TestCase):
         self.assertEqual(sandbox.settings_problems({"agent_proxy": url}), [])
         self.assertTrue(sandbox.settings_problems({"agent_proxy": "ftp://x"}))
         box = self.agent({"sandbox": {"agent_proxy": url}})
-        self.assertEqual(self.connect(box, "127.0.0.1", port), "CONNECTED")
+        # red team 9, H2: used through Factory's agent proxy, which chains to it; never opened to the agent itself
+        self.assertEqual(self.connect(box, "127.0.0.1", box.proxy.port), "CONNECTED")
+        self.assertEqual(box.proxy.upstream, ("http", "127.0.0.1", port, None))
+        self.assertEqual(self.connect(box, "127.0.0.1", port), "ERRNO %d" % errno.EPERM)
         env = sandbox.agent_env({"sandbox": {"agent_proxy": url}}, "claude", str(self.tmp), environ={}, box=box)
-        self.assertEqual(env["HTTPS_PROXY"], url)
+        self.assertEqual(env["HTTPS_PROXY"], box.proxy.url())
 
     def test_control_an_agent_reaches_factorys_own_proxy_and_its_local_model_server_port(self):
         box = self.agent()

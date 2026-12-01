@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """The clean runner (Factory v3, SPEC sections 2 and 4): Factory runs a goal's check itself.
 
-For one run it makes a fresh git worktree of the exact candidate commit, gives it a fresh HOME, TMPDIR,
-data folder and port, installs, builds, sets up, starts the app in the background and waits until it is
+For one run it makes a fresh git worktree of the exact candidate commit in a staging folder, gives it a fresh
+HOME, TMPDIR, data folder and port, and installs, builds and sets up there. Then (red team 9, C1) it moves the
+staging folder aside, stops the setup processes still running from it (by process id), and builds a new run
+folder no setup step could write: the tree under test written from git's own bytes and modes, the sealed setup
+output copied byte for byte. There, on new ports, it starts the app in the background and waits until it is
 ready, runs the contract's check with a time limit, runs the independent confirmation, stops only the
 processes it started (by their own process group), then writes a sealed evidence manifest into the build
 folder (outside the copy) and one `contract_run` line on the record.
@@ -21,8 +24,11 @@ before and after the check (red team 7, C2). Every file in the copy, the data fo
 name (no hard link, no file twice by device and inode), the sealed setup output is hashed again around the check,
 and the check cannot read the piece's files that are not the goal's subject.files (red team 8, C1 and H1). The fresh copy is compared with git's own bytes, and setup output
 may hold code only in the dependency folders, sealed by manifest and named by a pass (red team 7, C3).
-Known limits, said plainly in every result: the run is on this computer, as your own user unless run_as is
-set; a process that leaves its process group (setsid, a daemon) is not stopped.
+Known limits: the run is on this computer, as your own user unless run_as is set (the labels say so). A setup
+process that leaves its process group (setsid, a daemon) and also leaves the staging folder (no working folder,
+program or open file there) is not found or stopped; it can write nothing the check reads and cannot listen on
+the run's new ports, but it could still call the run's gateway. A result and the owner's report say so plainly
+whenever Factory found a setup process still running after setup or could not look for one.
 Python 3.9, standard library only.
 """
 
@@ -377,8 +383,8 @@ def _git(repo, *args, timeout=120):
     return subprocess.run(["git", "-C", str(repo)] + list(args), capture_output=True, text=True, timeout=timeout)
 
 
-def free_port():
-    """A free port on 127.0.0.1 (never 4242 or 7878)."""
+def free_port(avoid=()):
+    """A free port on 127.0.0.1 (never 4242 or 7878, nor one in `avoid`)."""
     for _ in range(100):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -386,7 +392,7 @@ def free_port():
             port = sock.getsockname()[1]
         finally:
             sock.close()
-        if port not in NEVER_PORTS:
+        if port not in NEVER_PORTS and port not in (avoid or ()):
             return port
     raise RunProblem("no free port was found on this computer")
 
@@ -551,6 +557,249 @@ def blob_digests(repo, oids):
         except OSError:
             pass
         proc.wait(timeout=60)
+        proc.stdout.close()
+    return out
+
+
+def _safe_name(name):
+    parts = name.split("/")
+    return bool(name) and not name.startswith("/") and all(p and p not in (".", "..") for p in parts) \
+        and ".git" not in [p.lower() for p in parts]
+
+
+def safe_makedirs(top, rel):
+    """Make the folder `rel` inside `top`, never through a link and never outside `top`."""
+    if not _safe_name(rel):
+        raise RunProblem("Factory will not make the folder %s in the run folder" % rel)
+    here = str(top)
+    for part in rel.split("/"):
+        here = os.path.join(here, part)
+        try:
+            os.mkdir(here, 0o755)
+        except FileExistsError:
+            pass
+        info = os.lstat(here)
+        if not stat.S_ISDIR(info.st_mode):
+            raise RunProblem("%s in the run folder is not a folder" % os.path.relpath(here, str(top)))
+
+
+def _write_new(target, data_chunks, executable):
+    """Write a new file (never through a link, never over one) and return the sha256 of what was written."""
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                 0o755 if executable else 0o644)
+    digest = hashlib.sha256()
+    with os.fdopen(fd, "wb") as out:
+        for chunk in data_chunks:
+            digest.update(chunk)
+            out.write(chunk)
+    os.chmod(target, 0o755 if executable else 0o644)
+    return digest.hexdigest()
+
+
+def write_git_files(repo, modes, oids, dest):
+    """Red team 9, C1: write every entry of a tree ({path: git mode}, {path: blob id}) into `dest` from git's own
+    bytes (`git cat-file --batch` in the project's repository): a 100755 file executable, 100644 not, a 120000 link
+    with the blob as its target (made last, so no file is ever written through one), a 160000 entry an empty
+    folder as a checkout leaves it."""
+    names = sorted(modes)
+    for name in names:
+        if not _safe_name(name):
+            raise RunProblem("the commit names a path Factory will not write (%s)" % name)
+    links = []
+    proc = subprocess.Popen(["git", "-C", str(repo), "cat-file", "--batch"], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        for name in names:
+            mode = modes[name]
+            parent = name.rsplit("/", 1)[0] if "/" in name else ""
+            if parent:
+                safe_makedirs(dest, parent)
+            if mode == "160000":
+                safe_makedirs(dest, name)
+                continue
+            proc.stdin.write((oids[name] + "\n").encode("ascii"))
+            proc.stdin.flush()
+            header = proc.stdout.readline().split()
+            if len(header) < 3 or header[1] != b"blob":
+                raise RunProblem("git could not give the bytes of %s" % name)
+            size = int(header[2])
+
+            def chunks(left=size):
+                while left > 0:
+                    chunk = proc.stdout.read(min(left, 1 << 20))
+                    if not chunk:
+                        raise RunProblem("git gave fewer bytes than it named for %s" % name)
+                    left -= len(chunk)
+                    yield chunk
+            if mode == "120000":
+                links.append((name, b"".join(chunks())))
+            else:
+                _write_new(os.path.join(str(dest), name), chunks(), mode == "100755")
+            proc.stdout.read(1)  # the newline after the blob
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        proc.wait(timeout=60)
+        proc.stdout.close()
+    for name, target in links:
+        os.symlink(os.fsdecode(target), os.path.join(str(dest), name))
+
+
+def copy_sealed(source_top, target_top, name, entry):
+    """Copy one sealed setup output entry ({"sha256", "mode", "link"?}, runner._Run.output_entry) from the moved
+    staging folder into the run folder. True when what was copied is what was sealed: a link is made again with
+    its sealed target (and the staging one must still have it); a file's bytes are hashed as they are copied."""
+    if not _safe_name(name):
+        return False
+    source, target = os.path.join(str(source_top), name), os.path.join(str(target_top), name)
+    parent = name.rsplit("/", 1)[0] if "/" in name else ""
+    if parent:
+        safe_makedirs(target_top, parent)
+    if entry.get("mode") == "120000":
+        try:
+            if os.readlink(source) != entry.get("link"):
+                return False
+        except OSError:
+            return False
+        os.symlink(entry["link"], target)
+        return True
+    try:
+        fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            return False
+        executable = entry.get("mode") == "100755"
+        digest = _write_new(target, iter(lambda: handle.read(1 << 20), b""), executable)
+    return digest == entry.get("sha256")
+
+
+def copy_plain_tree(source_top, target_top):
+    """Copy the data folder setup left (never sealed: the app may change it) into the run folder: folders and
+    plain files byte for byte, links made again with their own target text, nothing else (no socket, no pipe)."""
+    source_top = str(source_top)
+    for here, folders, files in os.walk(source_top):
+        rel_here = os.path.relpath(here, source_top)
+        rel_here = "" if rel_here == "." else rel_here.replace(os.sep, "/")
+        keep = []
+        for name in folders:
+            path = os.path.join(here, name)
+            rel = (rel_here + "/" + name) if rel_here else name
+            if os.path.islink(path):
+                files.append(name)
+            else:
+                safe_makedirs(target_top, rel)
+                keep.append(name)
+        folders[:] = keep
+        for name in files:
+            path = os.path.join(here, name)
+            rel = (rel_here + "/" + name) if rel_here else name
+            target = os.path.join(str(target_top), rel)
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                os.symlink(os.readlink(path), target)
+            elif stat.S_ISREG(info.st_mode):
+                try:
+                    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                except OSError:
+                    continue
+                with os.fdopen(fd, "rb") as handle:
+                    _write_new(target, iter(lambda: handle.read(1 << 20), b""), bool(info.st_mode & stat.S_IXUSR))
+
+
+LSOF = "/usr/sbin/lsof"
+LEFTOVER_ROUNDS = 8
+
+
+def processes_in(folder, run_as=None):
+    """(sorted process ids, None) of the processes with their working folder, program or an open file inside
+    `folder` (`lsof -t +D folder`, limited to that folder), Factory's own process left out; or (None, the plain
+    reason they could not be listed)."""
+    if not os.access(LSOF, os.X_OK):
+        return None, "%s is missing on this computer" % LSOF
+    argv = [LSOF, "-t", "+D", str(folder)]
+    if run_as:
+        argv = [SUDO, "-n", "-u", run_as, "--"] + argv
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, "lsof could not be run (%s)" % exc
+    said = [line for line in (done.stderr or "").splitlines() if line.strip() and "WARNING" not in line]
+    found = sorted({int(x) for x in (done.stdout or "").split() if x.isdigit()} - {os.getpid()})
+    if done.returncode not in (0, 1) or (said and not found):
+        return None, "lsof said: %s" % (said[0] if said else "exit %d" % done.returncode)
+    return found, None
+
+
+def started_since(pids, since):
+    """The process ids among `pids` whose process started at or after the time `since` (seconds; `ps -o lstart`,
+    to the second): a process left from setup started after the run did, so a program of the owner's that only
+    happens to look into the staging folder is never stopped."""
+    if not pids:
+        return []
+    try:
+        done = subprocess.run(["/bin/ps", "-o", "pid=,lstart=", "-p", ",".join(str(p) for p in pids)],
+                              capture_output=True, text=True, timeout=30, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
+    except (OSError, subprocess.SubprocessError):
+        return list(pids)
+    out = []
+    for line in (done.stdout or "").splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        try:
+            began = time.mktime(time.strptime(parts[1].strip(), "%a %b %d %H:%M:%S %Y"))
+        except ValueError:
+            began = since
+        if began >= since - 1:
+            out.append(int(parts[0]))
+    return sorted(out)
+
+
+def _kill(pid, run_as=None):
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        if run_as:
+            subprocess.run([SUDO, "-n", "-u", run_as, "--", "/bin/kill", "-9", str(pid)], capture_output=True,
+                           timeout=10)
+
+
+def stop_setup_leftovers(folder, run_as=None, since=None):
+    """Red team 9, C1: find and stop (SIGKILL, by process id) every process still running from the setup steps
+    once they ended: each one whose working folder, program or an open file is inside the moved staging `folder`.
+    Never by name. Looked for again until none is found (a process may start another before it stops).
+    Returns {"checked", "found" [process ids], "stopped", "left" [process ids still there], "problem", "how"}."""
+    out = {"checked": False, "found": [], "stopped": True, "left": [], "problem": None,
+           "how": "lsof -t +D on the staging folder (working folder, program and open files)"}
+    for _round in range(LEFTOVER_ROUNDS):
+        pids, problem = processes_in(folder, run_as)
+        if pids is None:
+            out.update(checked=False, problem=problem)
+            return out
+        if since is not None:
+            pids = started_since(pids, since)
+        out["checked"] = True
+        if not pids:
+            out["left"] = []
+            return out
+        for pid in pids:
+            if pid not in out["found"]:
+                out["found"].append(pid)
+            _kill(pid, run_as)
+        out["left"] = pids
+        time.sleep(0.2)
+    pids, _problem = processes_in(folder, run_as)
+    out["left"] = started_since(pids or [], since) if since is not None else (pids or [])
+    out["stopped"] = not out["left"]
     return out
 
 
@@ -671,32 +920,51 @@ class _Run(object):
         self.owned = []
         self.tests = []
         self.closed_reads = []
+        self.top = None
+        self.setup_ports = []
+        self.setup_profile_sha256 = None
+        self.setup_processes = None
+        self.run_root = None
+        self.results = None
+        self.worktrees = []
 
     # -- folders and environment -------------------------------------------
 
     def make_folders(self):
-        self.root = Path(tempfile.mkdtemp(prefix="factory-run-", dir=str(self.work_root) if self.work_root else None))
-        if inside_folder(self.root, self.build_dir):
+        self.top = Path(tempfile.mkdtemp(prefix="factory-run-", dir=str(self.work_root) if self.work_root else None))
+        if inside_folder(self.top, self.build_dir):
             raise RunProblem("the run's own folder %s is inside the build folder, which holds the record and its "
-                             "key, so Factory will not run the check" % self.root)
-        # red team 7, C2: each part of the run has its own folders. Setup steps write the copy, HOME, their TMPDIR
-        # and the data folder; the started app only its data folder and its own TMPDIR; the check its results
-        # folder (made now, empty, so nothing else can make it first) and its own TMPDIR.
-        for name in ("home", "tmp", "data", "logs") + tuple(TMP_OF.values())[1:]:
+                             "key, so Factory will not run the check" % self.top)
+        # red team 9, C1: the install, build and setup steps run in a staging folder. When they end, Factory builds
+        # a new folder of its own (switch_to_run_root) and the app, the check and the confirmation run only there.
+        self.root = self.top / "stage"
+        self.root.mkdir()
+        for name in ("home", "tmp", "data", "logs"):
             (self.root / name).mkdir()
-        results = self.root / ("results-" + secrets.token_hex(6))
-        results.mkdir()
-        self.results = results / "junit.xml"
         self.copy = self.root / "copy"
         self.port = free_port()
-        self.make_box()
+        self.setup_port = self.port
+        self.make_box(stage=True)
 
-    def make_box(self):
+    def make_run_folders(self, root):
+        """The run folder's own parts (red team 7, C2): the started app writes only its data folder and its own
+        TMPDIR; the check its results folder (made now, empty, so nothing else can make it first) and its own
+        TMPDIR."""
+        root.mkdir()
+        for name in ("home", "tmp", "data", "logs") + tuple(TMP_OF.values())[1:]:
+            (root / name).mkdir()
+        results = root / ("results-" + secrets.token_hex(6))
+        results.mkdir()
+        self.results = results / "junit.xml"
+
+    def make_box(self, stage=False):
         """Factory's sandbox for every command of this run (sandbox.py): it may write only this run's own
-        folder, each part in its own places (red team 7, C2: setup steps the copy, HOME, TMPDIR and data; the
-        started app its data and its own TMPDIR; the check its own TMPDIR and its results), never read the Factory home, the build folder, a
-        key file or the owner's private folders, and reach only this computer and the hosts the contract
-        (subject.hosts) or the machine settings approve. On but not usable: no command runs."""
+        folder, each part in its own places (red team 7, C2: setup steps the staging copy, HOME, TMPDIR and data;
+        the started app its data and its own TMPDIR; the check its own TMPDIR and its results), never read the
+        Factory home, the build folder, a key file or the owner's private folders, and reach only this computer
+        and the hosts the contract (subject.hosts) or the machine settings approve. On but not usable: no command
+        runs. stage: the setup steps' box in the staging folder; else the boxes of the run folder, made after
+        setup with new ports and a new proxy, so no setup process can listen on or reach them (red team 9, C1)."""
         import sandbox
         subject = (self.contract.get("subject") or {}) if isinstance(self.contract, dict) else {}
         hosts = subject.get("hosts") if isinstance(subject.get("hosts"), list) else []
@@ -706,9 +974,14 @@ class _Run(object):
             # red team 6, H3 and C2: the run reaches only its own app port, spare ports, gateway and proxy on this
             # computer, listens only on its own ports, and never writes the copy's git metadata
             self.box = sandbox.for_project(self.settings, self.build_dir, [self.copy] + own("home", "tmp", "data"),
-                                           hosts, "the contract's setup steps", listen=[self.port],
-                                           reach=sandbox.loopback_ports(self.env_extra.values()), work=[self.copy])
-            if self.box is not None:
+                                           hosts, "the contract's setup steps" if stage else "the contract's run",
+                                           listen=[self.port], reach=sandbox.loopback_ports(self.env_extra.values()),
+                                           work=[self.copy], avoid=self.setup_ports)
+            if self.box is not None and stage:
+                self.boxes = {"setup": self.box}
+                self.setup_ports = sorted(set(self.box.ports) | {self.port})
+                self.setup_profile_sha256 = hashlib.sha256(self.box.profile.encode("utf-8")).hexdigest()
+            elif self.box is not None:
                 # red team 7, C2: the started app may write only its data folder and its own TMPDIR; a write to the
                 # copy, the run's HOME, the setup or check folders or the results stops it (and so the run)
                 trap = [self.copy, self.results.parent] + own("home", "tmp", "logs", "check-tmp", "confirm-tmp")
@@ -732,7 +1005,9 @@ class _Run(object):
         """Red team 8, H1: the files the piece owns that are not the code under test, as project paths. The check
         may not read them, so a helper the builder owns cannot decide the result. The code under test is the
         goal's subject.files; without subject.files every file the piece owns is under test and nothing is
-        closed. The piece's test files, the check folder and every locked file stay readable."""
+        closed. The piece's test files, the check folder and every locked file stay readable. Red team 9, H1: every
+        tracked file is taken from the tree under test itself (git, not a walk of the copy), so a tracked file in
+        node_modules, .venv or venv is closed like any other; files setup made are found by a walk of the copy."""
         from contracts import DEPENDENCY_DIRS, _owned_by, check_dir_of, contract_files
         subject = (self.contract.get("subject") or {}) if isinstance(self.contract, dict) else {}
         clean = lambda v: (v[2:] if v.startswith("./") else v).rstrip("/")  # noqa: E731
@@ -743,8 +1018,12 @@ class _Run(object):
         tests = [clean(f) for f in self.tests if isinstance(f, str) and f.strip()]
         keep = set(contract_files(self.contract, self.copy))
         folder = check_dir_of(self.contract)
+
+        def closed(rel):
+            return (_owned_by(owned, rel) and not _owned_by(under, rel) and not _owned_by(tests, rel)
+                    and rel not in keep and not (folder and rel.startswith(folder + "/")))
+        found = set(rel for rel, mode in (self.trusted or {}).items() if mode != "160000" and closed(rel))
         top = str(self.copy)
-        out = []
         for here, dirs, files in os.walk(top):
             dirs[:] = sorted(d for d in dirs if not (here == top and d == ".git") and d not in DEPENDENCY_DIRS)
             for name in sorted(files):
@@ -752,11 +1031,9 @@ class _Run(object):
                 if os.path.islink(path) or not os.path.isfile(path):
                     continue
                 rel = os.path.relpath(path, top).replace(os.sep, "/")
-                if not _owned_by(owned, rel) or _owned_by(under, rel) or _owned_by(tests, rel) or rel in keep \
-                        or (folder and rel.startswith(folder + "/")):
-                    continue
-                out.append(rel)
-        return out
+                if closed(rel):
+                    found.add(rel)
+        return sorted(found)
 
     def close_check_reads(self):
         """Red team 8, H1: the check's own sandbox profile, made once setup is done: the same writes as before,
@@ -777,9 +1054,14 @@ class _Run(object):
             old.close()
 
     def open_up_for_run_as(self):
+        os.chmod(str(self.top), 0o711)
         os.chmod(str(self.root), 0o711)
-        for name in ("home", "data", self.results.parent.name) + tuple(TMP_OF.values()):
-            os.chmod(str(self.root / name), 0o777)
+        names = ("home", "data") + tuple(TMP_OF.values())
+        if getattr(self, "results", None) is not None and self.results.parent.parent == self.root:
+            names += (self.results.parent.name,)
+        for name in names:
+            if (self.root / name).is_dir():
+                os.chmod(str(self.root / name), 0o777)
         for folder, dirs, files in os.walk(str(self.copy)):
             os.chmod(folder, 0o777)
             for name in files:
@@ -900,6 +1182,7 @@ class _Run(object):
         if done.returncode != 0:
             raise RunProblem("Factory could not make a fresh copy of commit %s (%s)" % (
                 self.commit[:12], (done.stderr or "").strip()[:200]))
+        self.worktrees.append(self.copy)
         head = _git(self.copy, "rev-parse", "HEAD").stdout.strip()
         if head != self.commit:
             raise RunProblem("the fresh copy is on %s, not on the commit asked for" % head[:12])
@@ -1146,8 +1429,10 @@ class _Run(object):
     def alias_folders(self):
         """The folders whose files must each have one name (red team 8, C1): the copy, the data folder, the
         run's HOME and the check's results folder."""
-        return [("the copy", self.copy), ("the data folder", self.root / "data"), ("the run's HOME", self.root / "home"),
-                ("the results folder", self.results.parent)]
+        out = [("the copy", self.copy), ("the data folder", self.root / "data"), ("the run's HOME", self.root / "home")]
+        if self.results is not None:
+            out.append(("the results folder", self.results.parent))
+        return out
 
     def refuse_aliases(self, when):
         """Red team 8, C1: stop (couldn't tell) when a file in the run's folders is a hard link or the same file
@@ -1442,6 +1727,131 @@ class _Run(object):
                              "Factory would then test code that is not the recorded commit and not what merges, "
                              "so it did not run the check" % (what, shown, more))
 
+    # red team 9, C1: a setup process that leaves its process group (setsid, a daemon) keeps the setup profile,
+    # which may write the staging copy, HOME and data folder. So once setup is checked and sealed, Factory itself
+    # (outside every sandbox) moves the staging folder aside, finds and stops what still runs from it, and builds a
+    # new folder no setup profile ever named: the tested tree written from git's own bytes and modes, and the sealed
+    # setup output copied byte for byte (never linked). The app, the check and the confirmation run only there, on
+    # new ports with a new proxy. Seatbelt matches the path a write really reaches, so the setup profile can write
+    # nothing in the moved staging folder, nothing in the new folder, and nothing through the old staging path
+    # (which now leads to the new folder, so a path setup wrote down still reads the same files).
+
+    def switch_to_run_root(self):
+        stage, stage_copy = self.root, self.copy
+        for box in set((getattr(self, "boxes", None) or {}).values()) | {getattr(self, "box", None)}:
+            if box is not None:
+                box.close()  # setup's own proxy stops: its token opens nothing any more
+        self.boxes, self.box = {}, None
+        gone = self.top / ("stage-done-" + secrets.token_hex(6))
+        os.rename(str(stage), str(gone))
+        self.setup_processes = stop_setup_leftovers(gone, self.run_as, since=self.started)
+        if self.setup_processes.get("left"):
+            raise RunProblem("%d setup process%s kept running from the staging folder after Factory stopped %s "
+                             "(process ids %s), so Factory cannot tell what the check would run with"
+                             % (len(self.setup_processes["left"]), "" if len(self.setup_processes["left"]) == 1
+                                else "es", "it" if len(self.setup_processes["left"]) == 1 else "them",
+                                ", ".join(str(p) for p in self.setup_processes["left"][:10])))
+        root = self.top / ("run-" + secrets.token_hex(8))
+        self.make_run_folders(root)
+        copy = root / "copy"
+        self.build_run_copy(copy)
+        self.copy_setup_output(gone, root)
+        copy_plain_tree(gone / "data", root / "data")
+        for item in sorted(os.listdir(str(gone / "logs"))):
+            source = gone / "logs" / item
+            if source.is_file() and not source.is_symlink():
+                shutil.copyfile(str(source), str(root / "logs" / item))
+        os.symlink(root.name, str(stage))  # the old staging path now leads to the run folder
+        self.root, self.copy = root, copy
+        self.port = free_port(avoid=list(self.setup_ports) + [self.setup_port])
+        self.run_root = {"fresh": True, "staging": str(stage), "staging_moved_to": gone.name, "run": root.name,
+                         "setup_port": self.setup_port, "port": self.port,
+                         "setup_profile_sha256": self.setup_profile_sha256}
+        if self.run_as:
+            self.open_up_for_run_as()
+        self.folder_ids = None
+        self.make_box(stage=False)
+        self.refuse_aliases("in the run folder")
+
+    def build_run_copy(self, copy):
+        """The run folder's copy: a git worktree with no checkout, every tracked file of the tree under test written
+        by Factory from git's own bytes and modes, then compared with git again, file for file."""
+        done = _git(self.repo, "worktree", "add", "--detach", "--no-checkout", str(copy), self.commit)
+        if done.returncode != 0:
+            raise RunProblem("Factory could not make the run folder's copy of commit %s (%s)" % (
+                self.commit[:12], (done.stderr or "").strip()[:200]))
+        self.worktrees.append(copy)
+        write_git_files(self.repo, self.trusted, self.trusted_oids, copy)
+        _git(copy, "read-tree", self.tested_tree)
+        _git(copy, "update-index", "-q", "--refresh")
+        state = disk_state(copy, skip_git=True)
+        extra = sorted(n for n in state if n not in self.trusted)
+        if extra:
+            raise RunProblem("the run folder's copy holds files git does not name (%s)" % ", ".join(extra[:5]))
+        missing = sorted(n for n, mode in self.trusted.items() if mode != "160000" and n not in state)
+        if missing:
+            raise RunProblem("the run folder's copy does not hold every file of the commit (%s)" % ", ".join(missing[:5]))
+        self.refuse_copy_not_commit(state)
+
+    def copy_setup_output(self, gone, root):
+        """The sealed setup output (setup_changes) copied from the moved staging folder into the run folder: each
+        file's bytes are hashed as they are copied and must be the sealed sha256 and mode, each link is made again
+        with its sealed target, and the folders setup made in the output folders and HOME are made again. A file
+        that changed after it was sealed stops the run."""
+        if not self.setup_output:
+            return
+        dirs = self.setup_output["dirs"]
+        changed = []
+        for base, place, sealed in (("copy", "copy", self.setup_output["files"]),
+                                    ("home", "home", self.setup_output["home_files"])):
+            source_top, target_top = gone / base, root / place
+            for here, folders, _files in os.walk(str(source_top)):
+                folders[:] = [d for d in folders if not os.path.islink(os.path.join(here, d))
+                              and not (here == str(source_top) and d == ".git")]
+                for name in folders:
+                    rel = os.path.relpath(os.path.join(here, name), str(source_top)).replace(os.sep, "/")
+                    if base == "home" or rel in self.trusted_dirs() or in_output_dirs(rel + "/x", dirs):
+                        safe_makedirs(target_top, rel)
+            for name, entry in sorted(sealed.items()):
+                if not copy_sealed(source_top, target_top, name, entry):
+                    changed.append(name if base == "copy" else "~/" + name)
+        if changed:
+            raise RunProblem("the sealed setup output changed after it was sealed (%s%s), so Factory did not run the "
+                             "check" % (", ".join(changed[:5]), " and %d more" % (len(changed) - 5)
+                                        if len(changed) > 5 else ""))
+
+    def trusted_dirs(self):
+        if getattr(self, "_trusted_dirs", None) is None:
+            found = set()
+            for name in self.trusted:
+                parts = name.split("/")[:-1]
+                for index in range(1, len(parts) + 1):
+                    found.add("/".join(parts[:index]))
+            self._trusted_dirs = found
+        return self._trusted_dirs
+
+    def leftover_note(self):
+        """The plain words a result carries about setup processes that outlived setup (red team 9, C1), or ""."""
+        info = self.setup_processes
+        if not info:
+            return ""
+        if getattr(self, "box", None) is not None:
+            rest = ("The check ran in a new folder and on new ports that no setup process could write or listen on, "
+                    "but a setup process that escaped could not be ruled out: one Factory did not find could still "
+                    "call this run's gateway while the check ran.")
+        else:
+            rest = ("The check ran in a new folder and on new ports, but with the sandbox off a setup process that "
+                    "escaped could not be ruled out: one Factory did not find could still change that folder.")
+        if not info.get("checked"):
+            return "Factory could not check for setup processes still running after setup (%s). %s" % (
+                info.get("problem") or "no reason given", rest)
+        if info.get("found"):
+            count = len(info["found"])
+            return ("Factory found %d setup process%s still running after setup (process id%s %s) and stopped %s. %s"
+                    % (count, "" if count == 1 else "es", "" if count == 1 else "s",
+                       ", ".join(str(p) for p in info["found"][:10]), "it" if count == 1 else "them", rest))
+        return ""
+
     def execute(self, candidate, mutation, infra_check):
         from contracts import check_one, lock_problems
         problems = check_one(self.contract) if isinstance(self.contract, dict) else ["the contract is not an object"]
@@ -1490,7 +1900,9 @@ class _Run(object):
             self.refuse_setup_changes(snapshot, "setup step")
         if self.setup_output is None:
             self.refuse_setup_changes(snapshot, "checkout")  # no setup step: what is there is still checked and written down
-        # tested_tree stays the tree Factory read before setup: every tracked file was found unchanged
+        # tested_tree stays the tree Factory read before setup: every tracked file was found unchanged.
+        # Red team 9, C1: from here on everything runs in a new folder no setup profile could write.
+        self.switch_to_run_root()
         self.locked = self.locked_state()
         self.close_check_reads()
         if subject.get("start_cmd"):
@@ -1531,6 +1943,9 @@ class _Run(object):
                       "not name them, so they are not the code under test and cannot decide the check. If the "
                       "code under test loads one, add it to subject.files." % (
                           (reason or "").rstrip(), ", ".join(self.closed_reads[:5])))
+        note = self.leftover_note()
+        if note:
+            reason = "%s %s" % ((reason or "").rstrip(), note)
         sealed = (len(self.setup_output["files"]) + len(self.setup_output["home_files"])) if self.setup_output else 0
         if outcome == "pass" and sealed:
             # red team 7, C3: what passed is the commit plus the sealed setup output; the pass says so
@@ -1610,12 +2025,15 @@ class _Run(object):
                 "install_cmd": self.settings.get("install_cmd"), "run_as": self.run_as}),
             "mutation": self.mutation, "port": self.port, "fresh": self.fresh,
             "check_closed_reads": list(getattr(self, "closed_reads", None) or []),
+            "run_root": getattr(self, "run_root", None),
+            "setup_processes": getattr(self, "setup_processes", None),
             "services_env": {k: lib.redact(str(v)) for k, v in self.env_extra.items()},
             "ready": self.ready, "steps": self.steps, "processes": self.processes, "junit": self.junit,
             "confirm": self.confirm, "gateway_lines": json.loads(lib.redact(json.dumps(lines, default=str))),
             "outcome": self.outcome, "reason": self.reason, "labels": self.labels(),
             "isolation": SANDBOX_NOTE if getattr(self, "box", None) is not None else ISOLATION_NOTE,
             "sandbox": ({"on": True, "profile_sha256": hashlib.sha256(self.box.profile.encode("utf-8")).hexdigest(),
+                         "setup_profile_sha256": getattr(self, "setup_profile_sha256", None),
                          "profiles": {part: hashlib.sha256(box.profile.encode("utf-8")).hexdigest()
                                       for part, box in sorted((getattr(self, "boxes", None) or {}).items())}}
                         if getattr(self, "box", None) is not None else {"on": False}),
@@ -1639,11 +2057,14 @@ class _Run(object):
                 box.close()
         if getattr(self, "box", None) is not None:
             self.box.close()
-        if self.copy is not None and self.copy.exists():
-            _git(self.repo, "worktree", "remove", "--force", str(self.copy))
+        for copy in reversed(getattr(self, "worktrees", None) or []):
+            # the moved staging copy is no longer where git has it (that path now leads to the run folder): it goes
+            # with the run's folder, and prune then forgets it
+            if not os.path.islink(str(copy.parent)) and os.path.isdir(str(copy)):
+                _git(self.repo, "worktree", "remove", "--force", str(copy))
+        if getattr(self, "top", None) is not None and not keep:
+            shutil.rmtree(str(self.top), ignore_errors=True)
         _git(self.repo, "worktree", "prune")
-        if self.root is not None and not keep:
-            shutil.rmtree(str(self.root), ignore_errors=True)
 
 
 def run_contract(contract, candidate_commit, mode, env_extra, mutation=None, *, repo, build_dir, settings=None,
@@ -1713,5 +2134,11 @@ def run_contract(contract, candidate_commit, mode, env_extra, mutation=None, *, 
             # red team 7, C3: the record names the sealed setup output and the lockfiles the run was tested with
             fields.update(setup_manifest=output["file"], setup_manifest_sha256=output.get("sha256"))
         fields["lockfiles"] = manifest.get("lockfiles") or {}
+        leftovers = manifest.get("setup_processes")
+        if isinstance(leftovers, dict):
+            # red team 9, C1: whether setup processes outlived setup, so the owner's report can say so plainly
+            fields["setup_processes"] = {"checked": bool(leftovers.get("checked")),
+                                         "found": len(leftovers.get("found") or []),
+                                         "sandboxed": bool((manifest.get("sandbox") or {}).get("on"))}
         lib.append(run.build_dir, fields)
     return result

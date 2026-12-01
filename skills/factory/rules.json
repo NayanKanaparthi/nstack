@@ -1076,7 +1076,7 @@
         "In each contract run, Factory reads the commit's file list from the project's own git (never the copy's `.git`) and hashes every file before the install; an install, build or setup step that changes, removes or re-modes a tracked file, changes the copy's link to git, touches an owned, test, check or confirm file, adds a file outside the dependency and build output folders (node_modules, .venv, venv, dist, build, __pycache__, target, and the contract's `subject.output_dirs`), leaves code (an executable file or a file named like code) outside node_modules, .venv and venv or a link that points outside its output folder, changes a dependency lockfile, or leaves a Python or Node start-up file in the run's own HOME stops the run, and the fresh copy must match the commit's git objects byte for byte before any of them runs.",
         "Dependency and build output in those folders is part of what was tested but is not merged: Factory records it by manifest, the path, sha256, mode and link target of every file, in the run's sealed evidence, and a pass names that manifest.",
         "In each contract run Factory reads the commit's file list and every file's git object from the project's own git, never from the copy's `.git`, compares the fresh copy with them byte for byte and mode for mode (a checkout filter that changed a file stops the run) and hashes every file before the install; after each install, build and setup step every tracked file must be unchanged (content, mode, link), the copy's link to git unchanged, the dependency lockfiles unchanged, every new file inside a dependency or build output folder (node_modules, .venv, venv, dist, build, __pycache__ and target at any depth, plus the contract's `subject.output_dirs`), and no Python or Node start-up file (a .pth file, sitecustomize.py, usercustomize.py, ~/.node_modules) left in the run's own HOME, or the run stops, so the tracked files tested are the recorded commit's, byte for byte.",
-        "The dependency and build output in those folders, and what the steps left in the run's HOME, are part of what was tested but are not merged: Factory records them by manifest, the path, sha256, mode and link target of every file with the sha256 of each dependency lockfile, in `setup-output.json` in the run's evidence, sealed through the run's manifest; the run's record line names that manifest and the lockfiles, and a pass with setup output says it was tested with the commit plus that manifest; that output is hashed again right before the check starts, right after it ends and after the confirmation, so a file in it changed, removed or added since it was sealed (new files in the test runners' cache folders .cache, .vite and .vitest apart) makes the run \"Couldn't tell\" and the manifest names what was really tested."
+        "The dependency and build output in those folders, and what the steps left in the run's HOME, are part of what was tested but are not merged: Factory records them by manifest, the path, sha256, mode and link target of every file with the sha256 of each dependency lockfile, in `setup-output.json` in the run's evidence, sealed through the run's manifest; the run's record line names that manifest and the lockfiles, and a pass with setup output says it was tested with the commit plus that manifest; that output is hashed again right before the check starts, right after it ends and after the confirmation, so a file in it changed, removed or added since it was sealed (new files in the test runners' cache folders .cache, .vite and .vitest apart) makes the run \"Couldn't tell\"."
       ]
     },
     {
@@ -1165,7 +1165,7 @@
         "Nothing inside the sandbox can stop or signal Factory or your other programs.",
         "So an agent cannot read the record key, add a sealed line to the record, approve a contract with `factory contracts approve`, or edit a message in the outbox, and a project check cannot read the build folder or the gateway's key.",
         "Agents cannot read or change the Factory home or the build folder, so never ask an agent to run `factory` commands; you run them.",
-        "Agents: the same denials, except the exact files their own program needs to sign in; writing only in the folder they work in (never its `.git`) and their own temporary folder; no direct network connection, only Factory's agent proxy to public addresses (or the proxy you list in `sandbox.agent_proxy`), sockets in your home folder closed; no signals outside.",
+        "Agents: the same denials, except the exact files their own program needs to sign in; writing only in the folder they work in (never its `.git`) and their own temporary folder; no direct network connection, only Factory's agent proxy to public addresses (chained to the proxy you list in `sandbox.agent_proxy` when you list one), sockets in your home folder closed; no signals outside.",
         "An agent's own program may read the files it needs to sign in, and never write the files that hold its settings or standing instructions.",
         "Project commands cannot reach the internet: on this computer they reach only their own run's app, spare ports, gateway and proxy, never ports 4242 and 7878, plus the hosts you approve, over https through Factory's proxy.",
         "On macOS every agent run (`factory run`, the driver's builders, test writers and checkers, reviewers, the researcher, summaries, preflight's model probes) and every command that runs the project's code (installs, builds, piece checks, the fast tests, every `factory step` except release steps, eval runs and eval measures, `factory run --kind command`, bootstrap's engine-test runs, and every command of a contract run: install, build, setup, start, ready, check and confirm) start inside `/usr/bin/sandbox-exec` with rules Factory writes for that one command (`scripts/sandbox.py`).",
@@ -1395,8 +1395,8 @@
       "status": "enforced",
       "text": "Agents connect nowhere directly: only Factory's agent proxy, which refuses this computer's own addresses and every loopback, private and link-local address, a local model server, an owner-listed proxy and the ports the owner lists, so a token read from a run's programs cannot be used against its gateway, proxy or app.",
       "claims": [
-        "Agents cannot connect anywhere directly: they reach the internet only through Factory's agent proxy, which refuses this computer's own addresses and every loopback, private and link-local address, and on this computer only a local model server (Ollama's 11434), a proxy you list in `sandbox.agent_proxy` and the ports you list in `sandbox.agent_ports`, so an agent that reads a run's token from that run's programs still cannot use its gateway or proxy.",
-        "No port on this computer is open to an agent except a local model server (Ollama's 11434), its own Factory agent proxy, a proxy on this computer you list in `sandbox.agent_proxy` and the ports you list in `sandbox.agent_ports`, never ports 4242 and 7878, and no other address is open to it directly, so an agent that reads a run's token from that run's programs still cannot use its gateway or proxy, or reach a contract run's app through any address of this computer.",
+        "Agents cannot connect anywhere directly: they reach the internet only through Factory's agent proxy, which refuses this computer's own addresses and every loopback, private and link-local address, and on this computer only a local model server (Ollama's 11434) and the ports you list in `sandbox.agent_ports`, so an agent that reads a run's token from that run's programs still cannot use its gateway or proxy.",
+        "No port on this computer is open to an agent except a local model server (Ollama's 11434), its own Factory agent proxy and the ports you list in `sandbox.agent_ports`, never ports 4242 and 7878, and no other address is open to it directly, so an agent that reads a run's token from that run's programs still cannot use its gateway or proxy, or reach a contract run's app through any address of this computer.",
         "Seatbelt names no address but localhost and every address, so the private, link-local and loopback ranges are closed through the proxy instead: Factory's agent proxy opens a tunnel only to a public address, and refuses this computer's own addresses (read from its network interfaces, IPv4 and IPv6, with 0.0.0.0 and ::) and every loopback, private, link-local, shared or reserved address, whatever name leads there, and connects only to the address it checked; Factory's proxy for project commands refuses an approved host with such an address the same way."
       ],
       "tests": [
@@ -1418,7 +1418,7 @@
       "status": "enforced",
       "text": "With the sandbox on, a contract run's check cannot read the files its piece owns that are not the goal's subject.files, so a builder-owned helper outside the code under test cannot decide the result.",
       "claims": [
-        "With the sandbox on, the check of a contract that names `subject.files` cannot read the other files its piece owns: a Seatbelt rule in the check's own profile refuses them, so a helper the builder owns that is not the code under test cannot decide the result, while the check folder, the locked files, the piece's tests, the subject files, the dependency folders, the language runtime and the system stay readable."
+        "With the sandbox on, the check of a contract that names `subject.files` cannot read the other files its piece owns: a Seatbelt rule in the check's own profile refuses them, so a helper the builder owns that is not the code under test cannot decide the result, while the check folder, the locked files, the piece's tests, the subject files, the language runtime, the system and the files in the dependency folders that no piece owns stay readable."
       ],
       "tests": [
         "test_a_builder_owned_helper_outside_subject_files_cannot_decide_the_check",
@@ -1438,6 +1438,66 @@
         "test_a_locked_helper_hard_linked_into_the_data_folder_and_edited_by_the_app_never_passes",
         "test_two_names_for_one_file_across_the_runs_folders_are_refused",
         "test_control_honest_dependencies_and_an_honest_app_still_pass"
+      ]
+    },
+    {
+      "id": "contract-run-fresh-root",
+      "status": "enforced",
+      "text": "After the setup steps of a contract run, Factory stops the setup processes it finds still running from the staging folder and builds a new folder no setup step could write, from git's own bytes and the sealed setup output copied byte for byte; the app, the check and the confirmation run only there, on new ports.",
+      "claims": [
+        "When the install, build and setup steps end, Factory moves their staging folder aside, stops every process it finds still running from it (by process id: its working folder, program or an open file is in the staging folder; never by name), and builds a new folder that, with the sandbox on, no setup step could ever write, from the commit's files written from git's own bytes and modes and the sealed setup output copied byte for byte, never linked; the app, the check and the confirmation run only there, on new ports."
+      ],
+      "tests": [
+        "test_a_detached_setup_process_that_swaps_the_subject_during_the_check_never_passes",
+        "test_a_detached_setup_process_hidden_from_the_scan_still_cannot_change_the_run_folder",
+        "test_the_run_folder_is_new_and_the_setup_profile_cannot_write_it_even_through_the_staging_path",
+        "test_control_an_honest_setup_with_dependency_output_still_passes_from_the_new_root"
+      ]
+    },
+    {
+      "id": "contract-run-process-limit-said",
+      "status": "enforced",
+      "text": "A result and the owner's report say plainly that a setup process that escaped could not be ruled out whenever a contract run found one still running after setup or could not look.",
+      "claims": [
+        "A setup process that left the staging folder completely is not found, but with the sandbox on it can write nothing the check reads and cannot listen on the run's ports; it could still call the run's gateway, so a result and the owner's report say plainly that a setup process that escaped could not be ruled out whenever Factory found one or could not look."
+      ],
+      "tests": [
+        "test_a_detached_setup_process_that_swaps_the_subject_during_the_check_never_passes",
+        "test_a_detached_setup_process_hidden_from_the_scan_still_cannot_change_the_run_folder",
+        "test_a_run_that_found_setup_processes_is_said_plainly_to_the_owner",
+        "test_a_run_that_could_not_look_for_setup_processes_is_said_plainly_to_the_owner",
+        "test_with_the_sandbox_off_the_owner_is_told_the_run_folder_could_still_be_changed",
+        "test_control_runs_that_looked_and_found_none_carry_no_process_limit",
+        "test_control_an_honest_setup_with_dependency_output_still_passes_from_the_new_root"
+      ]
+    },
+    {
+      "id": "check-closes-owned-dependency-files",
+      "status": "enforced",
+      "text": "The check cannot read a tracked file its piece owns in node_modules, .venv or venv outside subject.files, and factory contracts check refuses a plan where a piece owns files in a dependency folder its goal's subject.files does not name.",
+      "claims": [
+        "Red team 9: the files the piece owns are taken from the tree under test itself, so a tracked file the piece owns in node_modules, .venv or venv is closed like any other, and `factory contracts check` refuses a plan where a piece owns files in a dependency folder that its goal's `subject.files` does not name."
+      ],
+      "tests": [
+        "test_a_tracked_owned_helper_in_each_dependency_folder_cannot_decide_the_check",
+        "test_control_a_dependency_helper_named_in_subject_files_is_read_and_honest_work_passes",
+        "test_a_piece_that_owns_files_in_a_dependency_folder_outside_subject_files_is_refused",
+        "test_control_an_owned_dependency_file_named_in_subject_files_is_accepted"
+      ]
+    },
+    {
+      "id": "agent-owner-proxy-chained",
+      "status": "enforced",
+      "text": "An owner-listed agent proxy is never open to agents directly: Factory's agent proxy checks every destination and chains to the owner's proxy at its exact address for the checked address.",
+      "claims": [
+        "A proxy you list in `sandbox.agent_proxy` is never open to agents directly: Factory's agent proxy makes the same checks and then asks your proxy, at its exact address, for the very address it checked.",
+        "Red team 9: the agent's sandbox never opens your proxy's port, on this computer or any other address; Factory's agent proxy makes every check above, resolves the name itself and asks your proxy, at the exact address you listed (with the user and password in it, if any), for a tunnel to the very address it checked, never the name."
+      ],
+      "tests": [
+        "test_a_local_owner_proxy_is_not_open_to_the_agent_directly",
+        "test_an_owner_proxy_on_another_address_opens_no_port_on_any_address",
+        "test_factorys_relay_chains_to_the_owner_proxy_and_still_refuses_local_destinations",
+        "test_control_a_proxy_the_owner_lists_in_the_machine_settings_is_used"
       ]
     }
   ]

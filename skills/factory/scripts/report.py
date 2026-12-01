@@ -234,6 +234,33 @@ def _planned_steps(build_dir, meta):
     return ["tests.%s" % name for name in sorted(tests)] if isinstance(tests, dict) else []
 
 
+def process_limit(lines):
+    """Red team 9, C1: the plain limit the owner is told when a contract run found setup processes still running
+    after its setup steps, or could not look for them; None when every run looked and found none."""
+    runs = [line for line in lines if line.get("kind") == "contract_run" and isinstance(line.get("setup_processes"), dict)]
+    found = [r for r in runs if r["setup_processes"].get("found")]
+    unchecked = [r for r in runs if not r["setup_processes"].get("checked")]
+    if not found and not unchecked:
+        return None
+    goals = sorted({str(r.get("goal")) for r in found + unchecked if r.get("goal")})
+    parts = []
+    if found:
+        parts.append("%s found setup processes still running after setup and stopped them"
+                     % lib._count_phrase(len(found), "%d contract run", "%d contract runs"))
+    if unchecked:
+        parts.append("%s could not look for them" % lib._count_phrase(len(unchecked), "%d contract run",
+                                                                       "%d contract runs"))
+    said = "; ".join(parts)
+    if all(r["setup_processes"].get("sandboxed", True) for r in found + unchecked):
+        rest = ("Those checks ran in a new folder and on new ports no setup process could write or listen on, but a "
+                "setup process that escaped could not be ruled out: it could still call its run's gateway while the "
+                "check ran.")
+    else:
+        rest = ("Those checks ran in a new folder and on new ports, but some ran with the sandbox off, so a setup "
+                "process that escaped could not be ruled out: it could still change that folder.")
+    return "%s (%s). %s" % (said[0].upper() + said[1:], ", ".join(goals) or "no goal named", rest)
+
+
 def facts(build_dir):
     """Everything the owner may be told about a build, computed from its sealed record. Read only.
 
@@ -395,6 +422,7 @@ def facts(build_dir):
         "warnings": list(goals.get("warnings") or []),
         "flags": flags,
         "sandboxed": (goals.get("sandbox") or {}).get("label") == lib.SANDBOX_LABEL,
+        "process_limit": process_limit(lines),
     }
 
 
@@ -436,6 +464,8 @@ def facts_text(data):
         out.append("  none on the record")
     for text in data["departures"]:
         out.append("  " + text)
+    if data.get("process_limit"):
+        out.append("Setup processes: %s" % data["process_limit"])
     flags = data["flags"]
     out.append("Flags: independent reviews %s; all tests pass %s; all goals passed %s; finished %s; ready to ship %s."
                % tuple("yes" if flags[key] else "no" for key in ("independent_reviews", "all_tests_pass",
@@ -496,6 +526,8 @@ def owner_message(data):
                                     "%d departures unexplained")))
     out += ["", "Limits:"]
     out += ["- " + text for text in (LIMITS_SANDBOXED if data.get("sandboxed") else LIMITS)]
+    if data.get("process_limit"):
+        out.append("- " + data["process_limit"])
     for warning in data["warnings"]:
         out.append("- " + warning.rstrip(".") + ".")
     if not data["flags"]["finished"]:
