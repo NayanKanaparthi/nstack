@@ -1,4 +1,4 @@
-"""A3: sorting break results, the "Tests catch breaks" badge, the control change, and safe apply/revert.
+"""A3: sorting break results, the "Caught Factory's code changes" badge, the control change, and safe apply/revert.
 
 classify() and badge() are pure functions of the outcomes they are given; these tests call them
 directly with outcome records of the shape Phase B will pass (no stand-ins). apply(), revert() and

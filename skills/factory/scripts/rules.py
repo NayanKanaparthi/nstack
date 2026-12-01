@@ -27,6 +27,7 @@ judge that by reading the test.
 Python 3.9, standard library only. Nothing here changes a file.
 """
 
+import ast
 import json
 import os
 import re
@@ -348,6 +349,13 @@ def find_test_id(name, kit_dir=None):
             module = "%s.%s" % (folder, path.stem)
             if match.group(2) == "class":
                 return "%s.%s" % (module, name)
+            try:  # the class that really holds the method, not a class written inside a string
+                for node in ast.parse(source).body:
+                    if isinstance(node, ast.ClassDef) and any(
+                            isinstance(item, ast.FunctionDef) and item.name == name for item in node.body):
+                        return "%s.%s.%s" % (module, node.name, name)
+            except SyntaxError:
+                pass
             owner = None
             for found in re.finditer(r"^class\s+(\w+)\s*[(:]", source[:match.start()], re.M):
                 owner = found.group(1)

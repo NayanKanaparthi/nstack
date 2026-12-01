@@ -88,7 +88,7 @@ class Traps(GateCase):
         self.assertEqual(result["counts"]["normal_passed"], 2)
         self.assertGreaterEqual(result["counts"]["breaks_survived"], 3, result["counts"])
         self.assertTrue(result["survivors"], result)
-        self.assertNotIn("Tests catch breaks", result["badges"])
+        self.assertNotIn("Caught Factory's code changes", result["badges"])
         self.assertIn("missed too many breaks", " ".join(result["reasons"]))
         self.assertEqual(result["reason_plain"],
                          "Factory broke the code on purpose, and the check missed too many of the breaks.")
@@ -122,11 +122,11 @@ class Traps(GateCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         shout = self.result_of(project, "G2.1")
         self.assertEqual(shout["result"], "passed", shout)
-        for badge in ("Used the real service", "Tests catch breaks", "Not sandboxed", "Same user"):
+        for badge in ("Used the real service", "Caught Factory's code changes", "Not sandboxed", "Same user"):
             self.assertIn(badge, shout["badges"])
         price = self.result_of(project, "G1.1")
         self.assertEqual(price["result"], "passed", price)
-        self.assertIn("Tests catch breaks", price["badges"])
+        self.assertIn("Caught Factory's code changes", price["badges"])
         self.assertNotIn("Used the real service", price["badges"])
         self.assertTrue(project.main_has("shout.py") and project.main_has("price.py"))
         runs = project.kind("contract_run", goal="G2.1")

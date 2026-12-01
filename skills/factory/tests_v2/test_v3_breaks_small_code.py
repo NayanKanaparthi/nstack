@@ -597,7 +597,7 @@ class PriceTest(unittest.TestCase):
         project.drive()
         result = project.kind("goal_result", goal="G1.1")[-1]
         self.assertEqual(result["result"], "couldnt_tell", result)
-        self.assertNotIn("Tests catch breaks", result["badges"])
+        self.assertNotIn("Caught Factory's code changes", result["badges"])
         words = " ".join(result["reasons"]) + " " + result.get("reason_plain", "")
         self.assertIn("the code for this goal is too small for Factory to test the check: add the goal's other "
                       "files to subject.files, or waive the break check for this goal with a reason", words)

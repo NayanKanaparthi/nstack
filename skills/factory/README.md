@@ -44,6 +44,7 @@ How Factory keeps the checks honest:
 - A check that skips a test, runs no tests, stops with an error, or runs past its time limit is **"Couldn't tell"**, never a pass. [enforced by code]
 - **Factory changes the code on purpose** in small ways and runs the check again. A check that still passes on too many of those changes does not get the badge **Caught Factory's code changes**. [enforced by code] The badge shows the check notices changes to the code, not that it tests what the code does: a check that compares the code's text with a saved copy could earn it too.
 - **A harmless change must still pass**, so a check that fails on everything is not mistaken for a good one. [enforced by code]
+- **An install that changes the project's own files stops the piece.** [enforced by code] An install may only add files git does not track, such as installed packages, and those are never tested as the work or merged. [enforced by code]
 
 ## What a pass means, and what it does not
 
@@ -58,7 +59,6 @@ A pass does not mean:
 - **That the code is safe.** The runs are not sandboxed and run as your own user. Code made to notice Factory and behave well only under test could still fool it, and could reach your files.
 - **That a real service was used**, unless the goal has the badge Used the real service. Even then, a request id shows a call happened, not that every part of the reply was used.
 - **That a person looked at it.** Goals that need a person, or a security, accessibility or speed review, say so and keep that label after a pass.
-- **That the merged files are exactly the files that were checked, in every case.** Files the project's install step changes in the test copy are left out of the merge today, so there the merged work can differ from what was checked. This gap is being closed.
 
 An outside red team reviewed this design and gave the exact honest label for a pass: "Factory-observed contract pass; real call recorded; mutation-sensitive; not isolated." On the dashboard that reads: Passed its contract, Used the real service, Caught Factory's code changes, Not sandboxed. Factory never shows the word "proven" for a goal, and every build ends with one honest line, for example: "2 of 6 goals passed their contracts. 1 of 6 couldn't tell: the model service was down. 1 of 6 not checked for real, by your choice: no test account for payments. Not sandboxed: the checks ran on this computer, as your own user." 
 

@@ -116,7 +116,7 @@ class BreakCreditPerGoal(unittest.TestCase):
         for goal in ("G1.1", "G1.2"):
             result = project.kind("goal_result", goal=goal)[-1]
             self.assertNotEqual(result["result"], "passed", result)
-            self.assertNotIn("Tests catch breaks", result["badges"])
+            self.assertNotIn("Caught Factory's code changes", result["badges"])
             self.assertIn("couldn't tell which goal the breaks belong to", " ".join(result["reasons"]))
         self.assertFalse(project.main_has("price.py"))
 
@@ -130,7 +130,7 @@ class BreakCreditPerGoal(unittest.TestCase):
             self.assertEqual(sorted({r["break"]["file"] for r in breaks}), [own], goal)
         price = project.kind("goal_result", goal="G1.1")[-1]
         self.assertEqual(price["result"], "passed", price)
-        self.assertIn("Tests catch breaks", price["badges"])
+        self.assertIn("Caught Factory's code changes", price["badges"])
         label = project.kind("goal_result", goal="G1.2")[-1]
         self.assertEqual(label["result"], "failed", label)
 

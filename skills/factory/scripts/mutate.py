@@ -2224,7 +2224,7 @@ def _describe(entry):
 
 
 def badge(results, min_ratio=DEFAULT_MIN_RATIO, min_valid=DEFAULT_MIN_VALID, control=None):
-    """The "Tests catch breaks" badge: caught, too few valid breaks, or missed, with counts in plain words.
+    """The "Caught Factory's code changes" badge: caught, too few valid breaks, or missed, with counts in plain words.
 
     control: the outcome of the harmless control change, when it was run. A check that fails on it
     does not get the badge (it fails on everything); one Factory could not judge gives "too few".
@@ -2243,7 +2243,7 @@ def badge(results, min_ratio=DEFAULT_MIN_RATIO, min_valid=DEFAULT_MIN_VALID, con
         control_result = "couldnt_tell" if control.get("build_ok") is False else _result(control.get("result"))
     if control_result == "fail":
         status = MISSED
-        message = ("The check also failed on a harmless change (one extra comment line), so its failures on "
+        message = ("The check also failed on a harmless change (one line that does nothing), so its failures on "
                    "the breaks do not show that it tests the behaviour.")
     elif control_result == "couldnt_tell":
         status = TOO_FEW
@@ -2263,7 +2263,7 @@ def badge(results, min_ratio=DEFAULT_MIN_RATIO, min_valid=DEFAULT_MIN_VALID, con
         message = ("The check caught only %d of %d deliberate breaks (%d percent; at least %d percent needed), "
                    "so it does not test the behaviour well enough. It missed %d: %s."
                    % (caught, valid, pct, min_pct, survived, "; ".join(survivors)))
-    return {"status": status, "label": "Tests catch breaks" if status == CAUGHT else None,
+    return {"status": status, "label": "Caught Factory's code changes" if status == CAUGHT else None,
             "caught": caught, "survived": survived, "discarded": discarded, "valid": valid,
             "ratio": ratio, "min_ratio": min_ratio, "min_valid": min_valid,
             "survivors": survivors, "discarded_why": thrown, "message": message}
@@ -2333,7 +2333,7 @@ def run_mutants(mutants, root, run_check, seed=None, control=None, min_ratio=DEF
 
 def run_breaks(files, root, run_check, seed, limit=DEFAULT_LIMIT, exclude=(), keep_print=False,
                min_ratio=DEFAULT_MIN_RATIO, min_valid=DEFAULT_MIN_VALID, keep_copies=False):
-    """generate() then run_mutants(): the whole "Tests catch breaks" measurement for one check."""
+    """generate() then run_mutants(): the whole "Caught Factory's code changes" measurement for one check."""
     mutants = generate(files, root, seed, limit, exclude, keep_print)
     control = make_control(files, root, seed, exclude)
     return run_mutants(mutants, root, run_check, seed, control, min_ratio, min_valid, keep_copies)

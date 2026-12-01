@@ -397,7 +397,7 @@ class ControlChangesCode(Base):
         self.assertEqual(out["gate"]["goals"]["G1.1"], "failed",
                          "a check that never calls the code passed its contract: %s" % out["gate"])
         result = project.kind("goal_result", goal="G1.1")[-1]
-        self.assertNotIn("Tests catch breaks", result["badges"])
+        self.assertNotIn("Caught Factory's code changes", result["badges"])
         self.assertIn("harmless change", " ".join(result["reasons"]))
         control = [l for l in project.kind("contract_run", goal="G1.1") if l.get("what") == "control"]
         self.assertTrue(control and control[-1]["outcome"] == "fail", control)

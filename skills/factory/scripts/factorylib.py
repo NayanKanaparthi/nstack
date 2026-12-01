@@ -48,7 +48,7 @@ KINDS += RECORD_KINDS
 # Written only by the kit (contracts.py, runner.py). Kept out of KINDS on purpose, so
 # `factory log event --kind ...` can never write an approval or a run result by hand.
 CONTRACT_KINDS = ("contract_approval", "contract_run", "goal_result")
-# The "Caught Factory's code changes" rule (the engine's records call it "Tests catch breaks"), fixed in code (red team 3, item 9): the check must catch at least 80 percent
+# The "Caught Factory's code changes" rule (records written before the rename call it "Tests catch breaks"), fixed in code (red team 3, item 9): the check must catch at least 80 percent
 # of the breaks Factory could judge, and at least 3 must be judged. No setting lowers it; the engine seals it
 # on each goal result and the board uses the same values.
 BREAKS_MIN_RATIO = 0.8
@@ -3994,8 +3994,8 @@ GOAL_WORDS = [
                     "meaning. The contract says whether the check must fail."),
     ("Service down", "Factory makes the outside service unavailable on purpose. The contract says what must "
                      "happen then."),
-    ("Control run", "Factory makes a harmless change, one extra comment line. The check must still pass, "
-                    "so a check that fails on everything is not mistaken for a good one."),
+    ("Control run", "Factory adds one line that does nothing (or a comment where no statement fits). The check "
+                    "must still pass, so a check that fails on everything is not mistaken for a good one."),
     ("Evidence", "The files Factory saved from each run: what the check printed, the test report and a "
                  "sealed list of everything recorded. The board shows a file only while it matches the sealed "
                  "list. An agent running as your own user could still reach the key that seals it."),

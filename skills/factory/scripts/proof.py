@@ -9,7 +9,7 @@ by a seed from the gate's run id. Then it decides one result per goal and writes
 
     Passed its contract   every normal run passed, every fault run did what the contract asks, the
                           harmless change passed, and (when the contract asks for breaks) the check
-                          caught enough of them (the "Tests catch breaks" badge).
+                          caught enough of them (the "Caught Factory's code changes" badge).
     Failed                a normal run failed, or a fault run did the opposite of the contract (a
                           break survived often enough to miss the badge, the check still passed with a
                           wrong or missing service, or the harmless change failed).
@@ -53,7 +53,8 @@ RESULTS = ("passed", "failed", "couldnt_tell", "not_checked")
 RESULT_PLAIN = {"passed": "Passed its contract", "failed": "Failed", "couldnt_tell": "Couldn't tell",
                 "not_checked": "Not checked for real", "not_run": "Not run yet"}
 BADGE_SERVICE = "Used the real service"
-BADGE_BREAKS = "Tests catch breaks"
+BADGE_BREAKS = "Caught Factory's code changes"
+# Records written before this name say "Tests catch breaks"; the board still reads that old name.
 BADGE_SANDBOX = "Not sandboxed"
 RESULT_KIND = "goal_result"
 RUN_KIND = "contract_run"

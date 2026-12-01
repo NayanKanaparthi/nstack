@@ -260,6 +260,14 @@
       ]
     },
     {
+      "id": "check-files-complete",
+      "status": "on trust",
+      "text": "A contract's `action.check_files` and `evidence.confirm_files` list every project file its commands run. Factory cannot tell whether the list is complete; a file left off it is not locked.",
+      "claims": [
+        "Factory cannot tell whether the list is complete; a file left off it is not locked."
+      ]
+    },
+    {
       "id": "locked-tests",
       "status": "enforced",
       "text": "A locked test that changed or is gone stops the work before anything runs; it changes only through a planner ruling followed by a test writer edit.",
@@ -287,10 +295,13 @@
     {
       "id": "lock-change-needs-ruling",
       "status": "enforced",
-      "text": "A locked test changes only through `factory lock change`, with a reason, a finished planner call and then a finished test writer call; adding a file to an existing lock needs a reason.",
+      "text": "A locked test changes only through `factory lock change`, with a reason, a finished planner call and then a finished test writer call, both sealed lines on a record with no changed, removed or hand-typed line; adding a file to an existing lock needs a reason.",
       "tests": [
         "test_hand_lock_change_needs_a_reason_a_planner_ruling_and_a_test_writer_call_in_order",
-        "test_hand_lock_a_partial_lock_without_a_reason_is_refused"
+        "test_hand_lock_a_partial_lock_without_a_reason_is_refused",
+        "test_hand_typed_planner_and_test_writer_lines_cannot_authorize_a_lock_change",
+        "test_any_tampering_before_the_change_refuses_it_even_with_sealed_calls",
+        "test_control_sealed_calls_on_an_intact_record_change_the_lock"
       ],
       "claims": [
         "A locked test changes only through `factory lock change`, after a planning decision and a test writer call, with a summary of the change written by code.",
@@ -389,7 +400,9 @@
       "text": "A check that fails on a harmless change does not count as a good check.",
       "tests": [
         "test_a_check_that_fails_on_a_harmless_change_does_not_get_the_badge",
-        "test_3_a_pass_without_the_harmless_change_does_not_add_up"
+        "test_3_a_pass_without_the_harmless_change_does_not_add_up",
+        "test_a_check_that_compares_the_source_text_fails_the_control_and_gets_no_pass",
+        "test_the_control_line_holds_a_statement_that_does_nothing_in_each_language"
       ],
       "claims": [
         "A harmless change must still pass, so a check that fails on everything is not mistaken for a good one."
@@ -479,7 +492,7 @@
       ],
       "claims": [
         "Write each `check_cmd` so it saves a JUnit XML report to `$FACTORY_RESULTS` (pytest `--junitxml`, node:test `--test-reporter=junit`, Jest, Vitest, Playwright and Go recipes in REFERENCE.md, \"Test results in any language\") and put the goal id in every test name; Factory decides each goal from that report in any language, and falls back to Python unittest result lines when there is none.",
-        "When the check writes a JUnit XML report there, Factory reads it strictly (the same reader as the contract runner) and decides each goal from it"
+        "When the check writes a JUnit XML report to `FACTORY_RESULTS`, Factory reads it strictly (the same reader as the contract runner) and decides each goal from it"
       ]
     },
     {
@@ -489,10 +502,11 @@
       "tests": [
         "test_install_cmd_runs_in_each_copy_so_tests_that_import_a_package_pass",
         "test_a_failed_install_stops_the_piece_with_a_plain_reason_before_any_agent_runs",
-        "test_an_install_past_its_time_limit_is_stopped_and_stops_the_piece"
+        "test_an_install_past_its_time_limit_is_stopped_and_stops_the_piece",
+        "test_an_install_that_writes_an_owned_file_stops_the_piece_with_a_plain_reason"
       ],
       "claims": [
-        "When the project needs installed packages, set `install_cmd` in `factory.json` (for example `npm ci`): Factory runs it in every piece copy before the tests-first check, and in the trial copy before the fast tests; a failed install stops the piece and asks the owner.",
+        "When the project needs installed packages, set `install_cmd` in `factory.json` (for example `npm ci`): Factory runs it in every piece copy before the tests-first check, and in the trial copy before the fast tests; a failed install, or one that changes a tracked, owned, test or check file, stops the piece and asks the owner.",
         "Set `install_cmd` in `factory.json`, the same setting the contract runner uses, and Factory runs it"
       ]
     },
@@ -952,6 +966,63 @@
       ],
       "claims": [
         "`factory contracts check` warns about such a goal at plan time when its files already exist."
+      ]
+    },
+    {
+      "id": "project-commands-short-env",
+      "status": "enforced",
+      "text": "Piece checks, installs and fast tests get the contract runner's short environment with a fresh HOME, never the owner's whole environment, and a piece check's FACTORY_RESULTS is a fresh file in a temporary folder outside the copy and the build folder.",
+      "tests": [
+        "test_piece_checks_installs_and_fast_tests_never_get_the_owners_environment",
+        "test_factory_step_tests_fast_never_gets_the_owners_environment"
+      ],
+      "claims": [
+        "Each piece's own check (`check_cmd` in `GRAPH.yaml`) runs in the piece's copy with `FACTORY_RESULTS` set to a fresh file path in a temporary folder outside the copy and outside the build folder, and with the contract runner's short environment, never your whole environment."
+      ]
+    },
+    {
+      "id": "build-folder-links-stop",
+      "status": "enforced",
+      "text": "A project file that links into the build folder, or a command that names a path inside it, stops the piece check and the contract run.",
+      "tests": [
+        "test_a_project_link_into_the_build_folder_stops_the_piece_check",
+        "test_a_project_link_into_the_build_folder_stops_the_run"
+      ],
+      "claims": [
+        "A project file that links into the build folder, or a command that names a path inside it, stops the check."
+      ]
+    },
+    {
+      "id": "install-only-adds-untracked",
+      "status": "enforced",
+      "text": "An install that adds, changes or removes a tracked, owned, test or check file stops the piece; install output is neither tested nor merged, and the merge is compared with the tested tree over every changed path.",
+      "tests": [
+        "test_an_install_that_writes_an_owned_file_stops_the_piece_with_a_plain_reason",
+        "test_an_install_that_changes_a_tracked_file_stops_the_piece",
+        "test_an_install_that_changes_a_check_file_stops_the_piece",
+        "test_install_output_is_neither_tested_nor_merged_so_main_is_exactly_the_tested_tree",
+        "test_a_tested_file_left_out_of_the_merge_stops_the_merge",
+        "test_a_passing_result_that_names_no_tested_tree_blocks_the_merge"
+      ],
+      "claims": [
+        "An install that adds, changes or removes a tracked file, a file a piece owns, a test, or a file a check runs stops the piece.",
+        "An install may only add files git does not track (for example `node_modules/` or `.venv/`); those are left out of the files the contract runs test and out of the merge, and the merge is compared with the tested tree over every changed path.",
+        "An install that changes the project's own files stops the piece.",
+        "An install may only add files git does not track, such as installed packages, and those are never tested as the work or merged."
+      ]
+    },
+    {
+      "id": "check-files-named",
+      "status": "enforced",
+      "text": "A check or confirm command that does not run a project file directly must list every project file it runs in action.check_files or evidence.confirm_files; contracts check, approval and the gate refuse without them, and the files are locked and owned by no piece.",
+      "tests": [
+        "test_contracts_check_refuses_an_indirect_check_without_check_files",
+        "test_contracts_check_refuses_check_files_that_a_piece_owns",
+        "test_a_confirm_command_that_runs_a_module_needs_confirm_files",
+        "test_the_named_check_files_are_locked_and_a_builder_that_changes_one_stops_the_piece"
+      ],
+      "claims": [
+        "When a command does not run a project file directly (`python3 -m ...`, `npm test`, `make check`, `pytest`), `action.check_files` (and `evidence.confirm_files` for `confirm_cmd`) must list every project file it runs; `factory contracts check`, approval and the gate refuse without them."
       ]
     }
   ]

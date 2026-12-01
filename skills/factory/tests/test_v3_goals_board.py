@@ -105,7 +105,7 @@ class GoalBoard(unittest.TestCase):
         self.assertIsNone(wrong["break_detail"], "a wrong reply is not shown as a break of the code")
         down = [r for r in item["runs"] if r["mode"] == "unavailable"][0]
         self.assertEqual((down["mode_label"], down["short"]), ("Service down", "As the contract asks"))
-        # the record also claims the breaks badge (the engine's word: Tests catch breaks), but no break was run
+        # the record also claims the breaks badge (old records call it Tests catch breaks), but no break was run
         self.assertEqual(item["notes"], ["The record gives this goal the badge Caught Factory's code changes, but "
                                          "its runs show 0 of 0 breaks caught, so the badge is not shown."])
         self.assertIn("1 goal has a badge on the record that its runs do not back, so that badge is not shown. "
