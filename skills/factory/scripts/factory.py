@@ -56,13 +56,14 @@ COMMAND_HELP = (
     ("lock", "lock the test files"),
     ("conform", "check the build against the rules"),
     ("notice", "send a notice to the owner"),
-    ("rules", "list the rules the kit enforces"),
+    ("rules", "the kit's rules: list, audit (which are on trust, and when each was last broken)"),
     ("guard", "block edits outside a piece's files"),
     ("bootstrap", "check the pieces built by hand: run-check, audit"),
     ("contracts", "each goal's acceptance contract: check, show, approve, waive, run"),
     ("services", "check the outside services the gateway carries"),
     ("breaks", "preview the small deliberate breaks Factory makes to test a check"),
     ("research", "look up how others solve a problem: options with sources and one recommendation"),
+    ("report", "the facts for the owner, and a check of a draft message against them"),
 )
 # One fixed table from command to file. A part that is not built yet says so, and a file added
 # later is found without changing this file (G0.2).
@@ -75,6 +76,7 @@ SEAMS = {
 }
 SEAMS["services"] = "gateway"
 SEAMS["research"] = "research"
+SEAMS["report"] = "report"
 # Help for the engine commands, printed by factory itself: asking for help never runs a command.
 SEAM_HELP = {
     "graph": ("factory graph check [plan folder or GRAPH.yaml] [--json]",
@@ -98,8 +100,14 @@ SEAM_HELP = {
     "conform": ("factory conform [--json] [--build project/id]",
                 "Compare the plan with what really happened: what was skipped, what was added, "
                 "and every departure from the rules."),
-    "lock": ("factory lock [--build project/id]",
-             "List the locked test files and whether each one is still unchanged."),
+    "lock": ("factory lock [add <file>... --node <piece> | change <file> --node <piece> --reason \"why\" "
+             "--ruling <planner call> --writer-call <test writer call>] [--build project/id]",
+             "List the locked test files and whether each one is still unchanged. On a build run by hand, "
+             "add locks test files, and change is the only way to change one: after a planner call that rules "
+             "the test wrong and a test writer call that edits it."),
+    "rules": ("factory rules list [--status enforced|on-trust] [--json] | audit [--json]",
+              "The kit's rules: which ones code enforces (and the test that proves each) and which are on "
+              "trust. audit lists every rule on trust with the last time an incident broke it."),
     "roles": ("factory roles check",
               "Check which model each role uses and that the settings are valid."),
     "bootstrap": ("factory bootstrap run-check <piece> --round N | audit [--before <piece>] | tests-first",
@@ -118,6 +126,13 @@ SEAM_HELP["research"] = (
     "Ask the researcher role to look up, on the web, how others solve this. It returns 2 to 4 options with "
     "sources and one recommendation, saved as research/<id>.md in the build folder. Only plain words are "
     "sent: a question holding code, file contents, keys or personal details is not sent.")
+SEAM_HELP["report"] = (
+    "factory report --for owner [--json] [--build project/id] | --check-message <file> [--dry-run]",
+    "--for owner prints the facts computed from the record: counts, models by role, the company behind each "
+    "review, test results, goal results, departures and four flags. --check-message compares a draft message "
+    "to the owner with those facts: every number and model name must be in them, and the words independent, "
+    "all tests pass, proven, verified and done need their flag. A message that passes is saved in the build's "
+    "outbox folder; one that fails gets one plain line per problem and nothing is saved.")
 SEAM_HELP["services"] = (
     "factory services check [--connect] [--json]",
     "List each outside service in the settings: whether the gateway can carry it (anything it cannot carry "
@@ -621,6 +636,10 @@ def _log_start(args):
               "told is on record.", "agent call without call id or input")
     text = _read_text_input(args.input, "--input") if args.input is not None else None
     build = lib.select_build(args)
+    if args.kind == "agent_call" and args.actor == "checker" and (SCRIPT_DIR / "lock.py").is_file():
+        refused = importlib.import_module("lock").refusal(build.dir, "sent to the checker")
+        if refused:
+            _fail(lib.EXIT.NO, refused, "a locked test changed")
     fields.update({"kind": args.kind, "actor": args.actor, "status": "running", "start": lib.now()})
     span_id = lib.append(build.dir, fields, {"in": text} if text is not None else None)
     print(span_id)
@@ -651,8 +670,16 @@ def _log_end(args):
             _fail(lib.EXIT.MISSING, "No entry with that id in this build: %s" % args.span_id, "unknown span id")
         if span.get("status") != "running":
             _fail(lib.EXIT.NO, "That entry is already closed: %s" % args.span_id, "span already closed")
+        rule_fields = {}
+        if span.get("kind") == "incident":
+            rule_fields = _incident_rule(args.rule or span.get("rule"), args.rule_status, args.rule_test)
+            rule_fields["rule"] = rule_fields["rule_id"]
+        elif args.rule or args.rule_status or args.rule_test:
+            _fail(lib.EXIT.USAGE, "--rule, --rule-status and --rule-test are for closing an incident; %s is not "
+                  "one" % args.span_id, "rule flags on a span that is not an incident")
         end = lib.now()
         fields = _closing_fields(args)
+        fields.update(rule_fields)
         fields.update({"span_id": args.span_id, "status": status, "end": end})
         extra, notices = _plain_fields(args, status, span.get("kind"))
         fields.update(extra)
@@ -705,6 +732,26 @@ def _is_builder(name):
     return text.startswith(BUILDER_ACTORS)
 
 
+INCIDENT_HOW = ("an incident is closed only with a rule id and that rule's status: --rule <id> from "
+                "factory rules list (its status comes from the list), or a new id with --rule-status on-trust, "
+                "or --rule-status enforced --rule-test <the test that proves it>")
+
+
+def _incident_rule(rule_id, status, test):
+    """The rule fields an incident is closed with (issue 34), or a plain refusal that writes nothing."""
+    if not (SCRIPT_DIR / "rules.py").is_file():
+        _fail(lib.EXIT.USAGE, "the rule list (scripts/rules.py) is not installed, so an incident cannot be "
+              "closed. Nothing was written.", "rule list not installed")
+    rules = importlib.import_module("rules")
+    if rule_id is None or not str(rule_id).strip():
+        _fail(lib.EXIT.USAGE, "%s. The rule id is missing. Nothing was written." % INCIDENT_HOW,
+              "incident without rule")
+    try:
+        return rules.incident_rule(rule_id, status, test)
+    except ValueError as exc:
+        _fail(lib.EXIT.USAGE, "%s. Nothing was written." % exc, "incident rule not valid")
+
+
 def _call_actor(build_dir, call):
     actor = None
     for line in lib.raw_lines(build_dir):
@@ -719,6 +766,9 @@ VERDICT_FIELDS = (("node", "node"), ("round", "round"), ("verdict", "verdict"),
 def _record_fields(args):
     """Fields of the record kinds (G0.1, G0.3). Raises a plain refusal when a field is missing."""
     fields = {}
+    if args.kind == "incident" and (args.rule is None or not str(args.rule).strip()):
+        _fail(lib.EXIT.USAGE, "%s. The rule id is missing. Nothing was written." % INCIDENT_HOW,
+              "incident without rule")
     if args.kind in DEPARTURE_KINDS:
         for name, flag in DEPARTURE_FIELDS:
             value = getattr(args, name)
@@ -727,6 +777,8 @@ def _record_fields(args):
                       % (args.kind, flag, name), "%s without %s" % (args.kind, name))
         for name in ("rule", "expected", "actual", "decided_by", "reason", "owner_told", "approved_by"):
             fields[name] = getattr(args, name)
+        if args.kind == "incident":
+            fields.update(_incident_rule(args.rule, args.rule_status, args.rule_test))
     elif args.kind == "verdict":
         if _is_builder(args.actor):
             _fail(lib.EXIT.USAGE, "a builder (%s) cannot write a verdict. Nothing was written." % args.actor,
@@ -835,6 +887,9 @@ def cmd_log(argv):
     end.add_argument("--notes")
     end.add_argument("--tokens-in", dest="tokens_in", type=int)
     end.add_argument("--tokens-out", dest="tokens_out", type=int)
+    end.add_argument("--rule", help="closing an incident: the rule id it broke (factory rules list)")
+    end.add_argument("--rule-status", dest="rule_status")
+    end.add_argument("--rule-test", dest="rule_test")
     _plain_flags(end)
     end.add_argument("--build")
 
@@ -855,7 +910,7 @@ def cmd_log(argv):
     event.add_argument("--output")
     for flag in ("rule", "expected", "actual", "decided-by", "reason", "owner-told", "approved-by",
                  "judged-by", "started-by", "content-hash", "reviewed-tree", "loop-stop", "sent-back",
-                 "result", "before", "receipt", "via"):
+                 "result", "before", "receipt", "via", "rule-status", "rule-test"):
         event.add_argument("--" + flag, dest=flag.replace("-", "_"))
     event.add_argument("--round", type=int)
     event.add_argument("--pid", type=int)

@@ -628,12 +628,13 @@ class TonightModelAndDocsTests(FactoryTestCase):
         exact = {
             readme: (
                 "Keeps maker and checker apart, and asks a different vendor to review the plan and the final diff.",
-                "Makers cannot change them.",
+                "A test writer writes failing tests, and the orchestrator locks them with `factory lock add` "
+                "before the maker starts.",
                 "Nothing is pushed, published or merged before then.",
             ),
             skill: (
                 "A reviewer from a different vendor than the maker reads the plan.",
-                "Locked tests are read-only for makers.",
+                "Lock the tests before the maker starts.",
                 "Only after GATE B is answered yes.",
             ),
             process: (
@@ -686,7 +687,9 @@ class TonightModelAndDocsTests(FactoryTestCase):
         trust_rules = (
             "1. A model from a different company than the maker reviews the plan, writes the tests, diagnoses stuck pieces and reviews the final change. The settings check refuses a same-company fallback, but the kit does not pick or verify the model that really ran.",
             "2. Maker and checker are never the same session.",
-            "3. Makers cannot change locked tests. `TESTLOCK` is a record, not a lock.",
+            "3. On a build run by hand, the orchestrator locks the tests with `factory lock add` before the "
+            "maker starts. Nothing makes it do so; once a test is locked, a change without `factory lock change` "
+            "is refused by code.",
             "4. Nothing is pushed, published or merged before GATE B.",
             "5. Breakers fire when a piece is stuck. They are computed by the orchestrator, not by the kit.",
             "6. A maker gets a small packet and never the whole plan.",
@@ -711,8 +714,12 @@ class TonightModelAndDocsTests(FactoryTestCase):
         for row in rows:
             self.assertIn("def %s(" % row[1], source,
                           "enforced rule names no real unittest function: " + row[1])
+        # Each [enforced by code] sentence is now matched to a named test one by one in
+        # tests/test_doc_claims.py (issue 3); this older bound counts the rows of both test tables.
+        engine_rows = [line for line in known[known.find("### Rules the engine enforces"):].splitlines()
+                       if line.startswith("| ") and "`" in line]
         tags = sum(path.read_text().count("[enforced by code]") for path in ALL_DOCS)
-        self.assertLessEqual(tags, 4 * len(rows))
+        self.assertLessEqual(tags, 4 * (len(rows) + len(engine_rows)))
 
     @staticmethod
     def untagged_rule_lines(text):
@@ -811,8 +818,9 @@ class TonightSafeTextTests(TonightFixtureCase):
         module = importlib.util.module_from_spec(spec)
         sys.path.insert(0, str(SCRIPTS_DIR))
         self.addCleanup(lambda: sys.path.remove(str(SCRIPTS_DIR)))
-        with mock.patch.dict(os.environ, self.env, clear=False):
-            spec.loader.exec_module(module)
+        with mock.patch.dict(os.environ, self.env, clear=False), \
+                mock.patch.object(sys, "dont_write_bytecode", True):
+            spec.loader.exec_module(module)  # no cache left in the kit's dashboard folder
         return module
 
     def serve_in_thread(self):

@@ -1,0 +1,896 @@
+{
+  "about": "The kit's rule list. Each rule: id, status (enforced: the named tests in tests/ or tests_v2/ fail when it breaks; on trust: an instruction no code checks), its words, the tests that prove it, and the doc sentences that state it (each with a [enforced by code] or [on trust] label in README, SKILL, PROCESS or REFERENCE). Read by factory rules and by tests/test_doc_claims.py.",
+  "rules": [
+    {
+      "id": "outside-company",
+      "status": "on trust",
+      "text": "A model from a different company than the maker reviews the plan, writes the tests, diagnoses stuck pieces and reviews the final change. The settings check refuses a same-company fallback, but the kit does not pick or verify the model that really ran.",
+      "claims": [
+        "A reviewer from a different vendor than the maker reads the plan.",
+        "A fresh test writer session, on a different vendor than the maker, writes the tests from `TESTPLAN.md`.",
+        "Breakers: the same rubric item fails twice, so a second vendor diagnoses before the next try.",
+        "One review of the full diff comes from a different vendor than the maker, before GATE B.",
+        "One review before GATE B comes from a different vendor than the maker.",
+        "Never switch to the maker's company on your own.",
+        "A different vendor than the maker.",
+        "A test writer from a different vendor writes them as code.",
+        "The same rubric item fails twice: a second vendor diagnoses before the next try.",
+        "Keeps maker and checker apart, and asks a different vendor to review the plan and the final diff.",
+        "The orchestrator writes the plan from `templates/`, a reviewer from another vendor checks it, and you answer a short list of plain questions at GATE A."
+      ]
+    },
+    {
+      "id": "maker-checker-apart",
+      "status": "on trust",
+      "text": "Maker and checker are never the same session.",
+      "claims": [
+        "Maker and checker are never the same session.",
+        "Never the same session as the maker.",
+        "Keeps maker and checker apart, and asks a different vendor to review the plan and the final diff.",
+        "Each piece is built by a maker and judged by a checker, in a loop, with breakers (automatic stops that fire when a piece is stuck, for example the same check failing twice)."
+      ]
+    },
+    {
+      "id": "hand-tests-get-locked",
+      "status": "on trust",
+      "text": "On a build run by hand, the orchestrator locks the tests with `factory lock add` before the maker starts. Nothing makes it do so; once a test is locked, a change without `factory lock change` is refused by code.",
+      "claims": [
+        "Lock the tests before the maker starts.",
+        "Lock them before the maker starts.",
+        "A test writer writes failing tests, and the orchestrator locks them with `factory lock add` before the maker starts."
+      ]
+    },
+    {
+      "id": "no-push-before-gate-b",
+      "status": "on trust",
+      "text": "Nothing is pushed, published or merged before GATE B.",
+      "claims": [
+        "Nothing is pushed before then.",
+        "Only after GATE B is answered yes.",
+        "Nothing is pushed, published or merged before GATE B.",
+        "Safety comes from isolation: own branch, nothing pushed, published or merged without GATE B.",
+        "Nothing is pushed, published or merged before then."
+      ]
+    },
+    {
+      "id": "breakers-by-orchestrator",
+      "status": "on trust",
+      "text": "Breakers fire when a piece is stuck. They are computed by the orchestrator, not by the kit.",
+      "claims": [
+        "Breakers: the same rubric item fails twice, so a second vendor diagnoses before the next try.",
+        "The same rubric item fails twice: a second vendor diagnoses before the next try.",
+        "Each piece is built by a maker and judged by a checker, in a loop, with breakers (automatic stops that fire when a piece is stuck, for example the same check failing twice)."
+      ]
+    },
+    {
+      "id": "small-packet",
+      "status": "on trust",
+      "text": "A maker gets a small packet and never the whole plan.",
+      "claims": [
+        "Never sees the whole plan.",
+        "Context discipline: a maker gets a node packet, not the plan."
+      ]
+    },
+    {
+      "id": "wait-timer",
+      "status": "on trust",
+      "text": "A wait timer runs whenever an agent runs.",
+      "claims": [
+        "Never sit idle without a timer.",
+        "Whenever any agent is running, a `factory wait` timer is running."
+      ]
+    },
+    {
+      "id": "no-raw-log-in-prompts",
+      "status": "on trust",
+      "text": "Raw log lines never go into a model prompt.",
+      "claims": [
+        "Read the computed `factory trace-report` or `factory report-card` output instead.",
+        "Raw log lines never go into a model prompt."
+      ]
+    },
+    {
+      "id": "never-delete",
+      "status": "on trust",
+      "text": "Nothing that existed before the build is deleted or overwritten.",
+      "claims": [
+        "Outputs are new files."
+      ]
+    },
+    {
+      "id": "check-before-gates",
+      "status": "on trust",
+      "text": "`factory check` runs before each gate, and project commands run only through `factory step`.",
+      "claims": [
+        "Project commands run through `factory step tests.fast`, `factory step evals.<metric id>`, `factory eval run <set id>` and `factory step release.steps.<name>`, never typed from memory.",
+        "Fix each finding with a late `factory log event`, or explain it to the owner.",
+        "Project commands run through `factory step <name>`."
+      ]
+    },
+    {
+      "id": "role-models-from-settings",
+      "status": "on trust",
+      "text": "The model each role uses is the one in your settings. The command that starts an agent takes whatever model is typed.",
+      "claims": [
+        "The older `factory run --actor ... --model ...` path still takes whatever model is typed when your settings have no `models` list."
+      ]
+    },
+    {
+      "id": "finish-at-end",
+      "status": "on trust",
+      "text": "`factory finish` is run at the end. Until it is, the board says the build is not closed.",
+      "claims": [
+        "Last step: run `factory finish`."
+      ]
+    },
+    {
+      "id": "drivers-together",
+      "status": "on trust",
+      "text": "Several drivers on one machine together stay at three helpers. One driver and `factory run` hold that line by code; several drivers are not counted together.",
+      "claims": [
+        "several drivers together are",
+        "That several drivers on one machine together stay at three is"
+      ]
+    },
+    {
+      "id": "gate-question-count",
+      "status": "on trust",
+      "text": "A gate asks at most five questions, each with one sentence why. The length and id checks on each question are code.",
+      "claims": [
+        "At most 5 questions per gate (our pick, so one reply can answer them), one question and one sentence why each.",
+        "The one sentence why and the five question limit are asked of the agents."
+      ]
+    },
+    {
+      "id": "orchestrator-no-code",
+      "status": "on trust",
+      "text": "The orchestrator writes no product code.",
+      "claims": [
+        "Writes no product code."
+      ]
+    },
+    {
+      "id": "planner-model",
+      "status": "on trust",
+      "text": "The planner uses the strongest model available, at medium effort.",
+      "claims": [
+        "Strongest model available, medium effort."
+      ]
+    },
+    {
+      "id": "research-first",
+      "status": "on trust",
+      "text": "The researcher is asked before each non-trivial goal, and the plan reviewer checks each researched choice.",
+      "claims": [
+        "Give the reviewer the research notes the plan cites and ask it to check each choice: does the cited option fit this project now, is a better listed option ignored, and is any non-trivial goal missing research?",
+        "Asked before each non-trivial goal."
+      ]
+    },
+    {
+      "id": "eval-files",
+      "status": "on trust",
+      "text": "Makers never edit eval files or their targets; changing a target needs the owner.",
+      "claims": [
+        "Makers never edit them or their targets; changing a target needs the owner."
+      ]
+    },
+    {
+      "id": "call-ids-first",
+      "status": "on trust",
+      "text": "Every agent dispatch gets a call id before it is sent, and each finding of `factory check` is fixed with a late log line or explained to the owner.",
+      "claims": [
+        "Every agent dispatch gets a call id, added with `factory check --add` before it is sent, passed as `--call`, with its prompt in a file passed as `--input`.",
+        "Fix each finding with a late `factory log event`, or explain it to the owner."
+      ]
+    },
+    {
+      "id": "published-numbers",
+      "status": "on trust",
+      "text": "Any script whose output feeds a published number is committed, tested, and fails loudly on empty input.",
+      "claims": [
+        "Any script whose output feeds a published number is committed, tested, and fails loudly on empty input."
+      ]
+    },
+    {
+      "id": "older-path-unguarded",
+      "status": "on trust",
+      "text": "The older `factory run --actor ... --model ...` path, in settings with no `models` list, has no free-model guard and no role check, and nothing guards your own session against a risky command.",
+      "claims": [
+        "The older `factory run --actor ... --model ...` path (settings with no `models` list) and anything that needs a guard inside the owner's own session stay on trust.",
+        "Until then, rules that need a guard are on trust.",
+        "The older `factory run --actor` path, in settings with no `models` list, also stays on trust.",
+        "The older path, `factory run --actor ... --model ...`, in settings that have no `models` list, launches as it always did: no free-model guard, no role check.",
+        "The kit cannot stop your session or the orchestrator from running a risky command."
+      ]
+    },
+    {
+      "id": "old-record-lines",
+      "status": "on trust",
+      "text": "Lines written before the tamper-evident record existed are counted as not verified, and that count is taken as given.",
+      "claims": [
+        "Lines written before this release are counted as not verified, and that count is taken as given.",
+        "The count of lines written before this release, reported as not verified, is"
+      ]
+    },
+    {
+      "id": "contract-review-notes",
+      "status": "on trust",
+      "text": "Acting on the contract reviewer's notes is up to you and the planner.",
+      "claims": [
+        "Acting on the notes is up to you and the planner."
+      ]
+    },
+    {
+      "id": "lock-change-judged",
+      "status": "on trust",
+      "text": "A checker who did not make a lock change judges whether the test still proves its goal.",
+      "claims": [
+        "Have a checker who did not make the edit judge whether the test still proves its goal.",
+        "A checker who did not make the edit judges whether the changed test still proves its goal.",
+        "A checker who did not make the edit then judges whether the test still proves its goal."
+      ]
+    },
+    {
+      "id": "owner-messages-from-outbox",
+      "status": "on trust",
+      "text": "Messages to the owner are sent only from the outbox, after `factory report --check-message` passed them.",
+      "claims": [
+        "Send the owner only messages from the outbox.",
+        "Nothing else writes to the outbox, and the orchestrator sends the owner only messages from it."
+      ]
+    },
+    {
+      "id": "check-before-finish",
+      "status": "on trust",
+      "text": "`factory check` runs before `factory finish`, which does not refuse when the record check fails.",
+      "claims": [
+        "`factory finish` does not refuse when the record check fails, so running `factory check` first is on you.",
+        "It does not refuse when `factory check` fails; run `factory check` first.",
+        "The command does not check the record: it still finishes when `factory check` reports problems, so the orchestrator must run `factory check` first."
+      ]
+    },
+    {
+      "id": "incidents-logged",
+      "status": "on trust",
+      "text": "A broken rule is logged as an incident when it is noticed.",
+      "claims": [
+        "When a rule is broken, log an incident as soon as you notice: `factory log event --kind incident --rule <rule id> --expected \"...\" --actual \"...\" --decided-by orchestrator --reason \"...\" --owner-told yes --approved-by owner`.",
+        "When a rule is broken, the orchestrator logs an incident (`factory log event --kind incident`) as soon as it notices.",
+        "Logging the incident when a rule breaks is up to the orchestrator."
+      ]
+    },
+    {
+      "id": "locked-tests",
+      "status": "enforced",
+      "text": "A locked test that changed or is gone stops the work before anything runs; it changes only through a planner ruling followed by a test writer edit.",
+      "tests": [
+        "test_G1_14_test_writer_runs_first_locks_hashes_and_mutation_rejects",
+        "test_G4_1_changed_or_missing_locked_test_stops_before_any_agent",
+        "test_hand_lock_one_changed_byte_stops_tests_fast_before_anything_runs",
+        "test_hand_lock_checker_gate_check_and_conform_all_refuse_a_changed_lock",
+        "test_hand_lock_a_removed_locked_file_stops_tests_fast",
+        "test_hand_lock_lines_cannot_be_typed_by_hand"
+      ],
+      "claims": [
+        "If a builder changes or deletes one, that part stops.",
+        "Changing it stops the piece.",
+        "A test can only change through a planning decision followed by the test writer.",
+        "Once a test is locked, `factory step tests.*`, a checker launch, `factory gate open`, `factory check` and `factory conform` refuse to go on and name the file when it changed or is gone.",
+        "A changed locked test stops the piece before any agent runs.",
+        "A locked test changes only through `factory lock change`: it needs a reason, a finished planner call that ruled the test wrong (`test-wrong`) and, after it, a finished test writer call, and it writes a summary of the change made by code.",
+        "The kit records a fingerprint of each test file, and a changed locked test stops the piece before any agent runs.",
+        "If a locked test changes, the piece stops before any agent runs.",
+        "When one changed or is gone they refuse, name the file, run nothing, and write the change to the record once as a departure nobody approved.",
+        "From then on a locked test that changed stops the tests, the checker, the gates, `factory check` and `factory conform` until `factory lock change` records a planner ruling and a test writer edit."
+      ]
+    },
+    {
+      "id": "lock-change-needs-ruling",
+      "status": "enforced",
+      "text": "A locked test changes only through `factory lock change`, with a reason, a finished planner call and then a finished test writer call; adding a file to an existing lock needs a reason.",
+      "tests": [
+        "test_hand_lock_change_needs_a_reason_a_planner_ruling_and_a_test_writer_call_in_order",
+        "test_hand_lock_a_partial_lock_without_a_reason_is_refused"
+      ],
+      "claims": [
+        "A locked test changes only through `factory lock change`, after a planning decision and a test writer call, with a summary of the change written by code.",
+        "A test can only change through a planning decision followed by the test writer.",
+        "To change a locked test: a planner call rules the test wrong, then a test writer call edits it, then `factory lock change <file> --node <piece> --reason \"...\" --ruling <planner call> --writer-call <test writer call>`, which refuses without all three, in that order, and prints a summary of the change.",
+        "A locked test changes only through `factory lock change`: it needs a reason, a finished planner call that ruled the test wrong (`test-wrong`) and, after it, a finished test writer call, and it writes a summary of the change made by code.",
+        "It records the new fingerprint with the reason, both call ids and a summary of the change made by code (lines added and removed, with a few of each), and prints that summary."
+      ]
+    },
+    {
+      "id": "checks-written-elsewhere",
+      "status": "enforced",
+      "text": "The test writer and the other outside roles never use the builder's company on the engine path.",
+      "tests": [
+        "test_G3_6_outside_role_never_falls_back_to_the_builders_company",
+        "test_G3_5_each_role_gets_the_highest_level_candidate_that_answers"
+      ],
+      "claims": [
+        "The checks are written by a test writer from a different AI company than the builder, and Factory runs them itself.",
+        "It comes from a different company than the builder.",
+        "Misspelled or missing settings are refused, never guessed.",
+        "`factory.py run --role <role>` picks the most capable model that answers, keeps outside roles with another company than the builder, and refuses a typed model; `--override-model X --reason \"...\"` is the only way around, and it is counted."
+      ]
+    },
+    {
+      "id": "checker-own-session",
+      "status": "enforced",
+      "text": "A checker that shares the builder's session cannot approve, and a builder cannot write or judge a verdict.",
+      "tests": [
+        "test_G1_11_same_builder_and_checker_session_rejects_and_deviates",
+        "test_G0_3_builder_cannot_write_a_verdict"
+      ],
+      "claims": [
+        "A separate checker judges the work in its own session; a checker that shares the builder's session cannot approve, and the builder's own approval is refused.",
+        "The checker runs in its own session, and a shared session is refused."
+      ]
+    },
+    {
+      "id": "stuck-gets-outside-help",
+      "status": "enforced",
+      "text": "A criterion that fails twice gets a diagnosis from another company, and if that cannot start the piece stops.",
+      "tests": [
+        "test_G1_13_unavailable_outside_help_stops_without_silent_skip",
+        "test_G3_6_outside_role_never_falls_back_to_the_builders_company"
+      ],
+      "claims": [
+        "When work keeps failing, a model from another company is brought in for a fresh diagnosis.",
+        "When a piece fails twice, an AI from another company looks at why before the next try.",
+        "After a check fails twice, a model from another company diagnoses the problem before the next try."
+      ]
+    },
+    {
+      "id": "factory-runs-checks",
+      "status": "enforced",
+      "text": "Factory runs each goal's check itself in a fresh copy and decides from the test report, not from what an agent says.",
+      "tests": [
+        "test_d_an_honest_strong_check_passes_with_both_badges_and_merges",
+        "test_a_fake_test_trap_the_wrong_answer_run_exposes_a_check_that_ignores_the_reply",
+        "test_python_unittest_junit_report_decides_each_goal"
+      ],
+      "claims": [
+        "The checks are written by a test writer from a different AI company than the builder, and Factory runs them itself.",
+        "A builder saying \"everything passes\" counts for nothing.",
+        "After a round passes the piece's own check, Factory runs each goal's contract itself (normal runs, its own breaks, wrong and missing service replies, a harmless change) and approves and merges the piece only when every goal passed its contract or was waived."
+      ]
+    },
+    {
+      "id": "skips-are-couldnt-tell",
+      "status": "enforced",
+      "text": "A check that skips a test, runs no tests, stops with an error or runs past its time limit is couldn't tell, never a pass.",
+      "tests": [
+        "test_missing_report_is_couldnt_tell",
+        "test_infrastructure_trouble_and_time_limits_are_never_pass_or_fail",
+        "test_python_unittest_junit_report_decides_each_goal"
+      ],
+      "claims": [
+        "A check that skips a test, runs no tests, stops with an error, or runs past its time limit is \"Couldn't tell\", never a pass."
+      ]
+    },
+    {
+      "id": "breaks-must-be-caught",
+      "status": "enforced",
+      "text": "A check that does not notice Factory's small breaks does not get the badge Tests catch breaks, and the rule for it is fixed in code.",
+      "tests": [
+        "test_b_weak_test_trap_a_check_that_only_asserts_something_came_back_is_refused",
+        "test_a_lower_setting_does_not_lower_the_rule_and_the_rule_is_sealed"
+      ],
+      "claims": [
+        "A good check fails on those breaks; a check that still passes does not test the behaviour, and the goal does not get the badge Tests catch breaks."
+      ]
+    },
+    {
+      "id": "harmless-change-passes",
+      "status": "enforced",
+      "text": "A check that fails on a harmless change does not count as a good check.",
+      "tests": [
+        "test_a_check_that_fails_on_a_harmless_change_does_not_get_the_badge",
+        "test_3_a_pass_without_the_harmless_change_does_not_add_up"
+      ],
+      "claims": [
+        "A harmless change must still pass, so a check that fails on everything is not mistaken for a good one."
+      ]
+    },
+    {
+      "id": "release-needs-yes",
+      "status": "enforced",
+      "text": "Release steps run only for the owner's yes on this exact work and green tests on it.",
+      "tests": [
+        "test_G4_5_release_refuses_without_exact_yes_and_green_tests"
+      ],
+      "claims": [
+        "A release step never runs without your yes on the exact work.",
+        "A release step refuses unless the tests passed on that exact work and your yes was for that exact work.",
+        "Release steps wait for the release decision to be answered yes for this exact commit, and for green tests on that commit.",
+        "The release gate stays yours: no release step runs until you have said yes for the exact commit and the tests on it are green."
+      ]
+    },
+    {
+      "id": "contract-approval-current",
+      "status": "enforced",
+      "text": "A contract changed after the owner's yes stops its piece before any agent runs until it is approved again.",
+      "tests": [
+        "test_e_a_contract_edited_after_approval_blocks_the_piece_before_any_agent_runs",
+        "test_a_changed_contract_after_approval_is_no_longer_approved"
+      ],
+      "claims": [
+        "You approve it; a contract changed after your yes stops its piece until you approve it again.",
+        "A piece whose contracts are not approved as they are now does not start; the driver asks the owner and ends with exit 3.",
+        "Approving again answers it and the next `factory drive` starts the piece."
+      ]
+    },
+    {
+      "id": "free-model-text-only",
+      "status": "enforced",
+      "text": "A free or data-keeping model runs text only in a new empty folder, and a missing or misspelled privacy mark is refused.",
+      "tests": [
+        "test_G3_4_every_free_or_data_keeping_model_uses_text_only_in_a_new_empty_folder",
+        "test_G3_4_missing_or_misspelled_model_privacy_marks_fail_closed",
+        "test_G3_4_example_verification_marks_and_opencode_refusal"
+      ],
+      "claims": [
+        "Misspelled or missing settings are refused, never guessed.",
+        "A free or data-keeping model runs text only or is refused.",
+        "A call line records the model that really ran, or `not observable`.",
+        "The example settings keep OpenCode unverified, so the kit refuses to run a free model there until you verify a tool-free command yourself."
+      ]
+    },
+    {
+      "id": "role-picks-model",
+      "status": "enforced",
+      "text": "On the role path the kit picks the most capable model that answers, refuses a typed model, and needs a written reason for another one.",
+      "tests": [
+        "test_G3_1_refuses_typed_model_unknown_role_missing_effort_and_unlisted_model",
+        "test_G3_2_override_requires_reason_then_runs_and_records_deviation",
+        "test_G3_5_each_role_gets_the_highest_level_candidate_that_answers",
+        "test_G3_8_builder_is_promoted_exactly_one_level_after_two_failures"
+      ],
+      "claims": [
+        "Misspelled or missing settings are refused, never guessed.",
+        "`factory.py run --role <role>` picks the most capable model that answers, keeps outside roles with another company than the builder, and refuses a typed model; `--override-model X --reason \"...\"` is the only way around, and it is counted.",
+        "A call line records the model that really ran, or `not observable`.",
+        "A typed model is refused; a different one needs `--override-model` and a written reason."
+      ]
+    },
+    {
+      "id": "model-recorded",
+      "status": "enforced",
+      "text": "The record holds the model that really ran, or not observable.",
+      "tests": [
+        "test_G3_7_model_that_ran_is_in_the_closed_record_and_status"
+      ],
+      "claims": [
+        "A call line records the model that really ran, or `not observable`."
+      ]
+    },
+    {
+      "id": "junit-results",
+      "status": "enforced",
+      "text": "Factory reads each piece's JUnit report strictly and decides each goal from it, and falls back to Python unittest result lines.",
+      "tests": [
+        "test_python_unittest_junit_report_decides_each_goal",
+        "test_python_without_a_report_still_reads_the_old_result_lines",
+        "test_a_report_that_cannot_be_read_passes_nothing_and_says_why",
+        "test_a_report_whose_tests_name_no_goal_is_marked_unnamed"
+      ],
+      "claims": [
+        "Write each `check_cmd` so it saves a JUnit XML report to `$FACTORY_RESULTS` (pytest `--junitxml`, node:test `--test-reporter=junit`, Jest, Vitest, Playwright and Go recipes in REFERENCE.md, \"Test results in any language\") and put the goal id in every test name; Factory decides each goal from that report in any language, and falls back to Python unittest result lines when there is none.",
+        "When the check writes a JUnit XML report there, Factory reads it strictly (the same reader as the contract runner) and decides each goal from it"
+      ]
+    },
+    {
+      "id": "install-in-copies",
+      "status": "enforced",
+      "text": "The project's install command runs in every piece copy and the trial copy; a failed install stops the piece.",
+      "tests": [
+        "test_install_cmd_runs_in_each_copy_so_tests_that_import_a_package_pass",
+        "test_a_failed_install_stops_the_piece_with_a_plain_reason_before_any_agent_runs",
+        "test_an_install_past_its_time_limit_is_stopped_and_stops_the_piece"
+      ],
+      "claims": [
+        "When the project needs installed packages, set `install_cmd` in `factory.json` (for example `npm ci`): Factory runs it in every piece copy before the tests-first check, and in the trial copy before the fast tests; a failed install stops the piece and asks the owner.",
+        "Set `install_cmd` in `factory.json`, the same setting the contract runner uses, and Factory runs it"
+      ]
+    },
+    {
+      "id": "up-to-date-copies",
+      "status": "enforced",
+      "text": "Every piece copy starts from and is kept up to the latest integrated work; a file changed on both sides stops the piece.",
+      "tests": [
+        "test_B_starts_after_A_merged_and_sees_A_files_and_the_latest_project_work",
+        "test_a_retry_round_after_another_piece_merged_sees_that_work",
+        "test_a_copy_that_changed_a_file_another_piece_finished_stops_with_a_plain_question"
+      ],
+      "claims": [
+        "Every piece copy starts from the latest integrated commit and is brought up to it before each round; a file changed both by this piece and by finished work stops the piece with a question.",
+        "A piece never works on old code"
+      ]
+    },
+    {
+      "id": "contracts-required",
+      "status": "enforced",
+      "text": "A plan without CONTRACTS.json cannot start a build.",
+      "tests": [
+        "test_new_from_graph_refuses_a_plan_without_contracts"
+      ],
+      "claims": [
+        "After GATE A: `factory new <build-id> --title \"...\" --from-graph <plan folder>/GRAPH.yaml` (refused without `CONTRACTS.json`",
+        "It refuses a plan folder without `CONTRACTS.json`."
+      ]
+    },
+    {
+      "id": "merge-needs-contracts",
+      "status": "enforced",
+      "text": "A piece is approved and merged only when every goal it owns passed its contract or was waived, and the merge guard fails closed.",
+      "tests": [
+        "test_the_driver_never_merges_an_approval_without_passing_contract_results",
+        "test_a_fake_test_trap_the_wrong_answer_run_exposes_a_check_that_ignores_the_reply",
+        "test_f_an_owner_waived_goal_shows_not_checked_for_real_and_the_piece_can_merge",
+        "FailClosed"
+      ],
+      "claims": [
+        "After a round passes the piece's own check, Factory runs each goal's contract itself (normal runs, its own breaks, wrong and missing service replies, a harmless change) and approves and merges the piece only when every goal passed its contract or was waived.",
+        "A piece is approved and merged only when every goal it owns passed its contract, checked by Factory itself, or you waived that goal with a reason.",
+        "The driver refuses to merge a piece whose goals do not all have a current passed or waived result for the approved files, even if an approval is on the record."
+      ]
+    },
+    {
+      "id": "three-helpers",
+      "status": "enforced",
+      "text": "One driver never runs more than three helpers, and factory run refuses a fourth live helper.",
+      "tests": [
+        "test_G2_7_fourth_live_agent_across_builds_is_refused",
+        "test_G2_3_driver_caps_three_calls_and_fills_slot_within_two_polls"
+      ],
+      "claims": [
+        "The driver starts ready pieces side by side, three at most",
+        "Pieces with no dependency between them run side by side, at most three helpers across every build on the machine (one driver and `factory run` hold that line",
+        "A single driver never runs more than three at once, and `factory run` refuses a fourth live helper."
+      ]
+    },
+    {
+      "id": "research-on-failure",
+      "status": "enforced",
+      "text": "When a goal fails twice, research on the plain failure reason runs before the outside diagnosis, and its notes are passed on only as quoted data.",
+      "tests": [
+        "test_S5_7_a_goal_failing_twice_gets_research_before_the_diagnosis_and_the_next_builder",
+        "test_S5_7_the_setting_turns_research_in_the_build_off",
+        "test_S5_8_notes_are_quoted_under_a_fixed_header"
+      ],
+      "claims": [
+        "When a goal fails twice, the engine first runs the researcher on the plain failure reason (the goal text, the failure in plain words, the declared tech stack; never test output, code or paths), then hands the quoted notes, not the web pages, to the outside diagnosis and to the next builder round."
+      ]
+    },
+    {
+      "id": "research-plain-words",
+      "status": "enforced",
+      "text": "Research sends only plain public words through a web-only command, and a reply counts only with two sources.",
+      "tests": [
+        "test_S5_2_code_keys_paths_and_personal_data_are_not_sent",
+        "test_S5_5_a_claude_research_launch_gets_web_tools_only",
+        "test_S5_6_no_research_command_or_unverified_command_is_refused",
+        "test_S5_4_a_reply_without_two_sources_is_asked_again_once_then_recorded",
+        "test_S5_3_reply_is_saved_and_the_call_and_sources_are_recorded"
+      ],
+      "claims": [
+        "Links are kept as text; Factory never opens them."
+      ]
+    },
+    {
+      "id": "prompt-in-file",
+      "status": "enforced",
+      "text": "A prompt typed only on the command line is refused: an agent call needs --call and an --input file.",
+      "tests": [
+        "test_run_rejects_uncaptured_agent_but_supports_commands_and_missing_program"
+      ],
+      "claims": [
+        "A prompt typed only on the command line is refused: it must be in a file."
+      ]
+    },
+    {
+      "id": "gate-question-plain",
+      "status": "enforced",
+      "text": "A gate question that holds ids, is empty or is longer than 300 characters is refused.",
+      "tests": [
+        "test_gate_rejects_ids_empty_missing_long_and_id_recommendation"
+      ],
+      "claims": [
+        "The command refuses a question longer than 300 characters (also our pick) or one that contains ids like `AC3` or `T-KIT-01`.",
+        "The gate command refuses ids and questions over 300 characters."
+      ]
+    },
+    {
+      "id": "outside-roles-settings",
+      "status": "enforced",
+      "text": "An outside role cannot name a model from the maker's company, in its own settings or its fallback list.",
+      "tests": [
+        "test_T_TN_14_outside_roles_cannot_fall_back_to_maker_company"
+      ],
+      "claims": [
+        "The settings check refuses a same-company fallback for these roles.",
+        "Outside roles must name another company than the maker.",
+        "The check refuses an outside role that names the maker's company.",
+        "The settings check refuses a same-company fallback."
+      ]
+    },
+    {
+      "id": "data-retention",
+      "status": "enforced",
+      "text": "A model that may keep what it is sent gets a call only when it is marked --non-private and the input passes the scan.",
+      "tests": [
+        "test_run_data_retention_rule"
+      ],
+      "claims": [
+        "A model that may keep what it is sent gets only non-private material, and `factory run` refuses anything else.",
+        "So the kit refuses to send them private material unless the call is marked `--non-private` and the input passes the kit's scan."
+      ]
+    },
+    {
+      "id": "merge-after-fast-tests",
+      "status": "enforced",
+      "text": "Approved work is merged only after the fast tests pass again.",
+      "tests": [
+        "test_G2_9_approval_merges_owned_files_runs_fast_tests_and_blocks_on_failure"
+      ],
+      "claims": [
+        "Approved work is merged by the kit, and the fast tests run again before anything that waits on it starts.",
+        "Approved work is merged by the kit, the fast tests run again, and a failure sends the piece back and holds the pieces that wait on it."
+      ]
+    },
+    {
+      "id": "check-finds-gaps",
+      "status": "enforced",
+      "text": "factory check reports calls that were planned and never logged, duplicates and unplanned calls.",
+      "tests": [
+        "test_check_missing_duplicate_unplanned_and_late_fixes"
+      ],
+      "claims": [
+        "Catches gaps: a check compares the calls that were planned with the calls that were logged."
+      ]
+    },
+    {
+      "id": "kit-judges-first",
+      "status": "enforced",
+      "text": "A failed kit check sends the round back with no checker call, and an approval with a failed or missing criterion is rejected.",
+      "tests": [
+        "test_G1_3_failed_kit_check_rejects_without_checker",
+        "test_G1_5_approval_with_failed_or_missing_criterion_is_rejected"
+      ],
+      "claims": [
+        "A checker's approval counts only when every criterion is marked passed.",
+        "A checker's \"approved\" counts only when every criterion is marked passed."
+      ]
+    },
+    {
+      "id": "record-tamper",
+      "status": "enforced",
+      "text": "A changed or hand typed record line is found.",
+      "tests": [
+        "test_G4_15_changed_or_hand_typed_record_line_is_found"
+      ],
+      "claims": [
+        "`factory check` names the first changed or hand typed line.",
+        "Edited and hand typed lines are found."
+      ]
+    },
+    {
+      "id": "board-sealed-lines",
+      "status": "enforced",
+      "text": "The board reads only goal lines whose seal holds.",
+      "tests": [
+        "test_a_changed_run_line_is_not_shown",
+        "test_the_board_never_makes_a_record_key"
+      ],
+      "claims": [
+        "They read only three kinds of record lines, and only lines whose seal holds"
+      ]
+    },
+    {
+      "id": "board-checks-badges",
+      "status": "enforced",
+      "text": "A badge or a pass on the record is shown only when the runs back it.",
+      "tests": [
+        "test_used_the_real_service_is_shown_only_with_the_calls_and_the_caught_wrong_reply_behind_it",
+        "test_a_pass_with_no_passing_normal_run_is_shown_as_couldnt_tell"
+      ],
+      "claims": [
+        "The board checks what it is told against the runs, and says so in plain words when they do not agree"
+      ]
+    },
+    {
+      "id": "board-recomputes",
+      "status": "enforced",
+      "text": "The board recomputes a claimed pass from the sealed runs.",
+      "tests": [
+        "BoardRecomputes"
+      ],
+      "claims": [
+        "When they do not add up, the goal is shown as \"Couldn't tell\" with the reason \"the record does not add up\" and a warning."
+      ]
+    },
+    {
+      "id": "evidence-served-safely",
+      "status": "enforced",
+      "text": "The dashboard serves evidence only for files a sealed run names, unchanged since the run.",
+      "tests": [
+        "test_evidence_is_served_only_for_files_a_sealed_run_names",
+        "test_evidence_refuses_unlisted_files_links_and_files_changed_after_the_run"
+      ],
+      "claims": [
+        "A changed file is refused with a plain sentence."
+      ]
+    },
+    {
+      "id": "dashboard-read-only",
+      "status": "enforced",
+      "text": "The dashboard answers only GET and HEAD and only for this computer's own address.",
+      "tests": [
+        "test_T_DB_13_all_write_methods_are_read_only",
+        "test_T_DB_14_host_header_is_exact"
+      ],
+      "claims": [
+        "The dashboard is read-only and local."
+      ]
+    },
+    {
+      "id": "owner-only-approval",
+      "status": "enforced",
+      "text": "Only the owner approves or waives a contract; approve and waive are refused while agents run or from an agent.",
+      "tests": [
+        "OwnerOnly",
+        "test_approve_only_by_the_owner_and_never_from_an_agent"
+      ],
+      "claims": [
+        "Only the owner can approve or waive, never an agent the driver started.",
+        "Approve and waive are refused while a driver of the build runs, while any agent call of the build is open, from a process with an agent program (such as claude or codex) above it, and from an environment an agent marked."
+      ]
+    },
+    {
+      "id": "call-limit",
+      "status": "enforced",
+      "text": "Approval needs a call limit for each outside service, the gateway stops there, and reaching it stops the piece.",
+      "tests": [
+        "test_approval_needs_a_call_limit_for_services_and_the_gateway_stops_there",
+        "CallLimitsPerService"
+      ],
+      "claims": [
+        "`--call-limit N` is the most real calls per outside service for the whole build; approval refuses without it when a contract it approves uses a service, and the gateway stops at it.",
+        "The limit is stored per service with the fingerprints of the contracts it was approved with, and it counts only while that approval is the current one for a contract that uses that service: approving another goal never sets or replaces it, and editing the contract ends it.",
+        "Reaching the call limit stops the piece and asks you."
+      ]
+    },
+    {
+      "id": "breaks-per-goal",
+      "status": "enforced",
+      "text": "Breaks count only for the goal whose subject files they are in.",
+      "tests": [
+        "test_without_subject_files_a_two_goal_piece_gets_no_break_credit",
+        "test_with_subject_files_each_goal_is_broken_only_in_its_own_files",
+        "test_contracts_check_refuses_subject_files_the_piece_does_not_own"
+      ],
+      "claims": [
+        "`factory contracts check` prints a note for each such goal."
+      ]
+    },
+    {
+      "id": "check-files-locked",
+      "status": "enforced",
+      "text": "The files a contract check runs are locked with the tests and owned by no piece.",
+      "tests": [
+        "test_a_builder_that_changes_the_check_runner_stops_the_piece",
+        "test_contracts_check_refuses_a_check_file_that_a_piece_owns"
+      ],
+      "claims": [
+        "They must not be in any piece's owned files; `factory contracts check` refuses that."
+      ]
+    },
+    {
+      "id": "fresh-input",
+      "status": "enforced",
+      "text": "A check that never shows the fresh input is couldn't tell.",
+      "tests": [
+        "test_a_check_that_never_shows_the_fresh_input_is_couldnt_tell"
+      ],
+      "claims": [
+        "When `action.fresh_input` is true, a run counts only when the `FACTORY_FRESH` value of that run appears in what the check printed or in its JUnit report; a check that never shows it is \"Couldn't tell\", so a check that ignores the fresh input cannot pass."
+      ]
+    },
+    {
+      "id": "break-rule-fixed",
+      "status": "enforced",
+      "text": "The break rule (8 of 10, at least 3) is fixed in code and sealed on each result.",
+      "tests": [
+        "test_a_lower_setting_does_not_lower_the_rule_and_the_rule_is_sealed"
+      ],
+      "claims": [
+        "These two numbers are fixed in the code; no setting lowers them, and each goal result records them."
+      ]
+    },
+    {
+      "id": "fault-runs-need-gateway",
+      "status": "enforced",
+      "text": "A fault run counts only with the gateway's record of the fault.",
+      "tests": [
+        "test_a_failed_check_with_no_wrong_reply_delivered_is_couldnt_tell",
+        "test_the_real_service_badge_needs_a_delivered_wrong_reply"
+      ],
+      "claims": [
+        "Without that record the run is \"Couldn't tell\", whatever the check did."
+      ]
+    },
+    {
+      "id": "merge-exact-tree",
+      "status": "enforced",
+      "text": "The merge holds exactly the tested files.",
+      "tests": [
+        "test_an_edit_after_the_contract_runs_is_never_merged",
+        "test_the_tested_files_merge_and_main_holds_exactly_the_tested_tree",
+        "test_a_tested_deletion_and_a_link_are_merged_as_tested"
+      ],
+      "claims": [
+        "It then applies the exact git change of that tree to the project (deletions, file modes and links as they are, never followed), checks every git step, and compares the result with the tested files before the merge is recorded."
+      ]
+    },
+    {
+      "id": "conform-counts",
+      "status": "enforced",
+      "text": "factory conform compares the plan with the record, counts each fact and names locked tests that changed and merges without proof.",
+      "tests": [
+        "test_G4_3_conform_compares_planned_calls_with_the_record_and_rules",
+        "test_G4_4_conform_returns_exact_integer_counts_for_each_comparison_fact",
+        "test_conform_and_check_count_contract_runs_and_flag_a_merge_without_proof",
+        "test_a_merge_with_one_goal_proved_and_one_without_a_result_is_reported",
+        "test_hand_lock_checker_gate_check_and_conform_all_refuse_a_changed_lock"
+      ],
+      "claims": [
+        "`factory.py conform` counts what happened against the plan: helpers open at once, pieces started before their dependency was approved, calls not started by the driver, files outside ownership, locked tests changed, unexplained departures.",
+        "`factory.py conform` compares the plan with what happened and counts the facts: helpers open at once, pieces started before their dependency was approved, calls not started by the driver, files outside a piece's ownership, locked tests changed, and rule departures nobody explained.",
+        "`factory.py conform` and `factory check` count the contract runs and goal results and name any merge where a goal of the piece, from the plan, had no passed or waived result for the merged files."
+      ]
+    },
+    {
+      "id": "incident-needs-rule",
+      "status": "enforced",
+      "text": "An incident cannot be closed without a rule id and that rule's status.",
+      "tests": [
+        "test_closing_an_incident_with_no_rule_id_is_refused_with_a_plain_message",
+        "test_an_incident_takes_its_status_from_the_rule_list_or_must_say_it",
+        "test_G0_1_incident_and_deviation_require_rule"
+      ],
+      "claims": [
+        "The rule ids are in the kit's rule list (`factory rules list`); an incident is refused without a rule id and that rule's status, and a rule that is not on the list needs `--rule-status on-trust`, or `--rule-status enforced --rule-test <test name>`.",
+        "An incident is closed only with a rule id and that rule's status: a rule on the kit's list brings its own status (enforced by a named test, or on trust), and a new rule needs `--rule-status on-trust` or `--rule-status enforced --rule-test <test name>`.",
+        "Anything else is refused with a plain message and nothing is written."
+      ]
+    },
+    {
+      "id": "owner-message-check",
+      "status": "enforced",
+      "text": "A message to the owner is refused when a number or model name is not in the facts, or a guarded word lacks its flag; only a message that passed reaches the outbox.",
+      "tests": [
+        "test_a_draft_that_says_9_runs_when_the_facts_say_4_fails_and_names_the_number",
+        "test_independent_fails_when_reviewer_and_maker_share_a_company",
+        "test_a_message_that_matches_the_facts_goes_to_the_outbox"
+      ],
+      "claims": [
+        "It refuses a message with a number or a model name that is not in the facts, or with the words \"independent\", \"all tests pass\", \"proven\", \"verified\" or \"done\" when the record does not support them, and names each problem; a message that passes is saved in the build's outbox folder.",
+        "`factory report --check-message draft.md` compares a draft message to the owner with those facts and refuses it, one plain line per problem, when"
+      ]
+    },
+    {
+      "id": "doc-claims-backed",
+      "status": "enforced",
+      "text": "Every labelled doc sentence is backed by the rule list, and every on-trust rule is listed under Known limits.",
+      "tests": [
+        "test_doc_check_names_a_sentence_that_claims_an_on_trust_rule_as_enforced",
+        "test_the_docs_pass_the_doc_check"
+      ],
+      "claims": [
+        "A test in the kit (`tests/test_doc_claims.py`) fails when a sentence in README, SKILL, PROCESS or REFERENCE carries a label the list does not back, claims an on-trust rule as enforced, states a rule with no label, or when an on-trust rule is missing from Known limits."
+      ]
+    }
+  ]
+}
