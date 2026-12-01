@@ -26,7 +26,7 @@ name (no hard link, no file twice by device and inode), the sealed setup output 
 and the check cannot read the piece's files that are not the goal's subject.files (red team 8, C1 and H1). The fresh copy is compared with git's own bytes, and setup output
 may hold code only in the dependency folders, sealed by manifest and named by a pass (red team 7, C3). Only
 the contract's setup command may write the data folder (the install and build profiles deny it); when it ends
-the data folder is snapshotted (path, sha256, mode, link target), must hold plain data only (no code, executable,
+the data folder is snapshotted (path, sha256, mode and link target of files and links; folders by path), must hold plain data only (no code, executable,
 special file or link pointing outside it), and is sealed in the same manifest and named by a pass (red team 10,
 H1). The app may change its own copy of that data while it runs.
 Known limits: the run is on this computer, as your own user unless run_as is set (the labels say so). A setup

@@ -1504,9 +1504,9 @@
     {
       "id": "contract-run-data-sealed",
       "status": "enforced",
-      "text": "In a contract run only the setup command may write the data folder, and only plain data: it is snapshotted when setup ends (path, sha256, mode, link target), code, executables, special files and links named like code or pointing outside it are refused, and the snapshot is sealed in setup-output.json, copied into the run folder with the sealed copier and named by a pass.",
+      "text": "In a contract run, of the install, build and setup steps only the setup command may write the data folder, and only plain data: it is snapshotted when setup ends (path, sha256, mode and link target of files and links; folders by path), code, executables, special files and links named like code or pointing outside it are refused, and the snapshot is sealed in setup-output.json, copied into the run folder with the sealed copier and named by a pass.",
       "claims": [
-        "The install and build steps' sandbox denies the data folder (`FACTORY_DATA`), and with the sandbox off anything they leave there stops the run; when the contract's setup command ends, Factory snapshots the data folder (path, sha256, mode and link target of every entry), stops the run on code, an executable file, a special file, or a link named like code or pointing outside the data folder, seals the snapshot in `setup-output.json`, copies only that snapshot into the new folder, and a pass names it."
+        "The install and build steps' sandbox denies the data folder (`FACTORY_DATA`), and with the sandbox off anything they leave there stops the run; when the contract's setup command ends, Factory snapshots the data folder (path, sha256, mode and link target of every file and link; folders are recorded by path and made again with Factory's usual folder mode), stops the run on code, an executable file, a special file, or a link named like code or pointing outside the data folder, seals the snapshot in `setup-output.json`, copies only that snapshot into the new folder, and a pass names it."
       ],
       "tests": [
         "test_a_build_step_that_writes_a_helper_into_the_data_folder_is_refused",
