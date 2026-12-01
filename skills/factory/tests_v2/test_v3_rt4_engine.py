@@ -16,6 +16,7 @@ import unittest
 from pathlib import Path
 
 from tests_v2 import v3b_support as sup
+from tests_v2 import v3_support as v3
 from tests_v2.test_v3_hand_lock import HandLockCase
 from tests_v2.test_v3_rt3_merge import probe
 
@@ -322,6 +323,8 @@ class ProjectCommandsGetTheShortEnvironment(Base):
         self.settings(project, install_cmd="python3 checks/envdump.py %s" % self.install_env,
                       tests={"fast": {"cmd": [sup.PYTHON, "checks/envdump.py", str(self.fast_env)], "timeout_s": 60}})
         self.commit(project, {"checks/envdump.py": ENV_DUMP})
+        # the install and the fast tests write what they got to the test's folder: the owner allows that
+        v3.let_stand_ins_write(project.state, project.tmp)
         project.new_build()
         self.assertEqual(project.approve().returncode, 0)
         return project
@@ -333,8 +336,8 @@ class ProjectCommandsGetTheShortEnvironment(Base):
         self.assertNotEqual(env.get("HOME"), project.env["HOME"], "%s got the owner's HOME" % what)
         build = os.path.realpath(str(project.build_dir))
         for name, value in env.items():
-            # PWD is the piece's copy, which lives in the build folder's work/ folder (a known limit)
-            if name not in ("PWD", "OLDPWD") and isinstance(value, str) and value.startswith("/"):
+            # the piece's copy (PWD) lives outside the build folder too, so no value may point into it
+            if isinstance(value, str) and value.startswith("/"):
                 self.assertFalse(os.path.realpath(value).startswith(build + os.sep),
                                  "%s got a path into the build folder: %s=%s" % (what, name, value))
 

@@ -14,7 +14,10 @@ Three things the driver needs in every piece copy, kept here so workspace.py sta
   owns, its tests, or a file its checks run, stops the piece (red team 4, item 1).
 - every project command here (piece checks, installs, the fast tests) gets the contract runner's short
   environment (runner.project_env) with a fresh HOME and TMPDIR, never the owner's full environment,
-  and is refused when a project file links into the build folder or the command names it (item 4).
+  and is refused when a project file links into the build folder or the command names it (item 4). It
+  starts inside Factory's macOS sandbox when that is on (boxed, sandbox.py).
+- piece copies live in <factory home>-copies/<project>/<build>/<piece> (copy_folder), outside the build
+  folder and the Factory home, which the sandbox closes to agents and project commands.
 - the latest finished work: before the tests-first step and before every round, a copy that does not
   hold the project's latest integrated commit is brought up to it (a fast-forward, or a merge when the
   copy has saved commits of its own). Files changed on both sides stop the piece with a question.
@@ -90,6 +93,36 @@ def project_env(folders, extra=None):
     """The contract runner's environment for a project command (runner.project_env)."""
     runner = importlib.import_module("runner")
     return runner.project_env(folders["home"], folders["tmp"], extra)
+
+
+def boxed(cmd, cwd, folders, build_dir, cfg, extra=None, what="the project's command"):
+    """How to start one project command: (args, shell, env, box). Inside Factory's sandbox when it is on
+    (sandbox.for_project: it may write only `cwd` and its own temporary folders, never read the Factory home,
+    the build folder, key files or private folders, and reach only this computer and approved hosts), with
+    the short environment. Raises sandbox.SandboxError, in plain words, when the sandbox is on and cannot be
+    used. The caller closes the box (box.close()) when the command has ended."""
+    sandbox = importlib.import_module("sandbox")
+    box = sandbox.for_project(cfg, build_dir, [cwd, folders["root"]], (), what)
+    env = project_env(folders, dict(extra or {}, **(box.env() if box else {})))
+    if box is None:
+        return cmd, isinstance(cmd, str), env, None
+    return box.wrap_command(cmd), False, env, box
+
+
+def copies_root(build_dir):
+    """Where a build's piece copies live: outside the build folder and outside the Factory home, which the
+    sandbox closes to agents and project commands. <factory home>-copies/<project>/<build> for a build in
+    a Factory home, else <build folder>.copies next to it."""
+    path = Path(os.path.abspath(str(build_dir)))
+    if path.parent.parent.name == "runs":
+        home = path.parent.parent.parent
+        return Path(str(home) + "-copies") / path.parent.name / path.name
+    return Path(str(path) + ".copies")
+
+
+def copy_folder(build_dir, piece):
+    """The working copy of one piece (never inside the build folder)."""
+    return copies_root(build_dir) / str(piece)
 
 
 def build_folder_problem(folder, build_dir, cmds=()):
@@ -304,7 +337,7 @@ def _stop_group(proc):
             continue
 
 
-def run_install(worktree, cmd, timeout, protected=None, build_dir=None):
+def run_install(worktree, cmd, timeout, protected=None, build_dir=None, cfg=None):
     """Run the install command in the copy, with the contract runner's short environment and a fresh HOME
     and TMPDIR outside the build folder (red team 4, item 4). Returns {"exit_code", "timed_out", "output",
     "seconds", "made", "refused"}: "made" lists what the install added that git does not track; "refused"
@@ -324,11 +357,16 @@ def run_install(worktree, cmd, timeout, protected=None, build_dir=None):
                 "seconds": 0.0, "made": {}, "refused": [], "outside": str(exc)}
     began = time.time()
     timed_out = False
+    box = None
     try:
         try:
-            proc = subprocess.Popen(cmd, shell=isinstance(cmd, str), cwd=str(worktree), stdin=subprocess.DEVNULL,
+            args, shell, env, box = boxed(cmd, worktree, folders, build_dir, cfg, what="the install step")
+            proc = subprocess.Popen(args, shell=shell, cwd=str(worktree), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                    start_new_session=True, env=project_env(folders))
+                                    start_new_session=True, env=env)
+        except importlib.import_module("sandbox").SandboxError as exc:
+            return {"exit_code": 126, "timed_out": False, "output": str(exc), "seconds": 0.0, "made": {},
+                    "refused": []}
         except OSError as exc:
             return {"exit_code": 127, "timed_out": False, "output": str(exc), "seconds": 0.0, "made": {},
                     "refused": []}
@@ -344,6 +382,8 @@ def run_install(worktree, cmd, timeout, protected=None, build_dir=None):
         else:
             _stop_group(proc)  # anything the install left running in its group
     finally:
+        if box is not None:
+            box.close()
         drop_folder(folders)
     after = _status_codes(worktree)
     changed = sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
@@ -408,7 +448,7 @@ def install_for_tests(cfg, folder, build_dir=None):
     cmd, timeout = install_setting(cfg)
     if not cmd:
         return None
-    result = run_install(folder, cmd, timeout, build_dir=build_dir)
+    result = run_install(folder, cmd, timeout, build_dir=build_dir, cfg=cfg)
     if result.get("outside"):
         return "Factory refused the install in the merge copy: %s, so the fast tests did not run." % result["outside"]
     if result["refused"]:

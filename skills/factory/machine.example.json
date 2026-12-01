@@ -12,5 +12,6 @@
     "cursor": {"bin": null, "bin_glob": null}
   },
   "notify": {"channels": ["desktop"], "command": null, "connector": null},
-  "private_patterns_file": null
+  "private_patterns_file": null,
+  "sandbox": {"mode": "on", "hosts": ["registry.npmjs.org", "pypi.org", "files.pythonhosted.org"]}
 }

@@ -575,6 +575,17 @@
     var ph = h('div', 'fx2-plan-h');
     add(ph, h('div', 'fx2-h2', 'Goals'), legendBlock());
     add(box, ph, plain(fx(h('div', 'fx2-sub', str(goals.pass_means, '')), 'pass-means')));
+    var sb = obj(goals.sandbox);
+    if (str(sb.label, '') === 'Sandboxed (macOS)') {
+      // what Factory's macOS sandbox blocks, and what it does not, in plain words (sandbox.py)
+      var sbox = fx(h('div', 'fx2-sub fx2-sandbox'), 'sandbox-note');
+      sbox.appendChild(label(h('b', '', 'Sandboxed (macOS)')));
+      sbox.appendChild(label(h('div', '', 'It blocks:')));
+      arr(sb.blocks).forEach(function (t) { sbox.appendChild(plain(fx(h('div', '', str(t, '')), 'sandbox-blocks'))); });
+      sbox.appendChild(label(h('div', '', 'It does not block:')));
+      arr(sb.does_not_block).forEach(function (t) { sbox.appendChild(plain(fx(h('div', '', str(t, '')), 'sandbox-open'))); });
+      box.appendChild(sbox);
+    }
     var list = h('div', 'fx2-glist');
     goalItems().forEach(function (g) { list.appendChild(goalCard(g)); });
     box.appendChild(list);

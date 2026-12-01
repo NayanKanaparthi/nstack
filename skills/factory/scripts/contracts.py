@@ -286,6 +286,11 @@ def lock_problems(contract):
     return out
 
 
+def _host_ok(host):
+    import sandbox
+    return sandbox.host_ok(host)
+
+
 def check_one(contract):
     """Plain problems with one contract (an empty list when it is whole)."""
     goal = contract.get("goal") if isinstance(contract, dict) else None
@@ -326,6 +331,10 @@ def check_one(contract):
         services = subject.get("services", [])
         if not isinstance(services, list) or not all(_text(s) for s in services):
             bad('"subject.services" must be a list of service names')
+        hosts = subject.get("hosts", [])
+        if not isinstance(hosts, list) or not all(_host_ok(h) for h in hosts):
+            bad('"subject.hosts" must be a list of host names the checks may reach over https through '
+                'Factory\'s sandbox, for example ["registry.npmjs.org"]')
         files = subject.get("files")
         if files is not None and (not isinstance(files, list) or not files or not all(
                 _text(f) and not os.path.isabs(f) and ".." not in Path(f).parts for f in files)):

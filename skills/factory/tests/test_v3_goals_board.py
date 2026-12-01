@@ -65,7 +65,7 @@ class GoalBoard(unittest.TestCase):
         self.assertEqual(item["result_label"], "Passed its contract")
         self.assertEqual(item["claim"], boards.CLAIMS["G1.1"])
         self.assertEqual(item["claim_from"], "run", "the claim is the one in the sealed run, not a file that may change")
-        self.assertEqual([b["label"] for b in item["badges"]], ["Caught Factory's code changes", "Not sandboxed", "Same user"])
+        self.assertEqual([b["label"] for b in item["badges"]], ["Caught Factory's code changes", "Sandboxed (macOS)"])
         caught = [b for b in item["badges"] if b["key"] == "catches_breaks"][0]
         self.assertEqual(caught["behind"], "The check caught 4 of 5 breaks. 1 more was thrown out because the "
                                            "code did not build or start.")
@@ -93,7 +93,7 @@ class GoalBoard(unittest.TestCase):
 
     def test_used_the_real_service_is_shown_only_with_the_calls_and_the_caught_wrong_reply_behind_it(self):
         item = self.by_id["G1.2"]
-        self.assertEqual([b["label"] for b in item["badges"]], ["Used the real service", "Not sandboxed", "Same user"])
+        self.assertEqual([b["label"] for b in item["badges"]], ["Used the real service", "Sandboxed (macOS)"])
         real = item["badges"][0]
         self.assertEqual(real["tip"], "A real call to the service was recorded, and a wrong reply from it made the "
                                       "check fail.")
@@ -117,7 +117,7 @@ class GoalBoard(unittest.TestCase):
         self.assertEqual(item["reasons"], ["the model service was down"])
         self.assertEqual(item["result_text"], "Factory could not reach a verdict, so this counts as neither a pass "
                                               "nor a fail.")
-        self.assertEqual([b["label"] for b in item["badges"]], ["Not sandboxed", "Same user"])
+        self.assertEqual([b["label"] for b in item["badges"]], ["Sandboxed (macOS)"])
 
     def test_a_waived_goal_is_not_checked_for_real_with_the_owners_reason(self):
         item = self.by_id["G2.2"]
@@ -143,7 +143,7 @@ class GoalBoard(unittest.TestCase):
 
     # -- the build line ---------------------------------------------------------------------------
 
-    def test_the_honest_summary_counts_each_result_and_says_not_sandboxed(self):
+    def test_the_honest_summary_counts_each_result_and_says_sandboxed(self):
         summary = self.goals["summary"]
         self.assertEqual(summary["headline"], "2 of 6 goals passed their contracts.")
         self.assertEqual([p["text"] for p in summary["parts"]], [
@@ -152,15 +152,15 @@ class GoalBoard(unittest.TestCase):
             "1 of 6 not checked for real, by your choice:",
             "1 of 6 not checked yet.",
             "1 of 6 still needs a security review: a pass does not cover that.",
-            "Not sandboxed: the checks ran on this computer, as your own user.",
+            "Sandboxed (macOS): the checks ran on this computer inside Factory's sandbox, as your own user.",
         ])
         self.assertEqual(summary["parts"][2]["owner_words"], "No test account for payments yet.")
         self.assertEqual(summary["text"],
                          "2 of 6 goals passed their contracts. 1 of 6 failed: the check did not see what the "
                          "contract asks for. 1 of 6 couldn't tell: the model service was down. 1 of 6 not checked "
                          "for real, by your choice: No test account for payments yet. 1 of 6 not checked yet. "
-                         "1 of 6 still needs a security review: a pass does not cover that. Not sandboxed: the "
-                         "checks ran on this computer, as your own user.")
+                         "1 of 6 still needs a security review: a pass does not cover that. Sandboxed (macOS): the "
+                         "checks ran on this computer inside Factory's sandbox, as your own user.")
 
     def test_every_string_a_person_sees_passes_the_plain_words_check_and_never_says_proven(self):
         strings = boards.board_strings(self.goals)
@@ -172,7 +172,8 @@ class GoalBoard(unittest.TestCase):
             self.assertNotRegex(text.lower(), r"\bproven\b|\bproves?\b|\bproof\b", text)
         words = [w["word"] for w in self.goals["words"]]
         for needed in ("Passed its contract", "Failed", "Couldn't tell", "Not checked for real", "Used the real service",
-                       "Caught Factory's code changes", "Not sandboxed", "Same user", "Needs review", "Normal run",
+                       "Caught Factory's code changes", "Sandboxed (macOS)", "Not sandboxed", "Same user", "Needs review",
+                       "Normal run",
                        "Break by Factory", "Thrown out", "Wrong reply", "Service down", "Control run", "Evidence",
                        "Contract"):
             self.assertIn(needed, words)
@@ -296,7 +297,7 @@ class GoalBoard(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         lines = done.stdout.splitlines()
         self.assertTrue(lines[1].startswith("GOALS  2 of 6 goals passed their contracts. 1 of 6 failed"), lines[:3])
-        self.assertIn("  G1.1  Passed its contract   Caught Factory's code changes, Not sandboxed, Same user", done.stdout)
+        self.assertIn("  G1.1  Passed its contract   Caught Factory's code changes, Sandboxed (macOS)", done.stdout)
         self.assertIn("  G2.1  Couldn't tell: the model service was down", done.stdout)
         self.assertIn("  G2.2  Not checked for real: No test account for payments yet.", done.stdout)
         self.assertIn(lib.WHAT_A_PASS_MEANS, done.stdout)

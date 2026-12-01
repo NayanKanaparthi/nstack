@@ -25,8 +25,11 @@ Interface for the engine:
 
 Command: factory services check [--connect] [--json]
 
-Known limits (written down, not hidden): code that does not use the given base URL can reach a
-service directly, because nothing on this computer blocks other outbound traffic; services with a
+The keys reach the gateway on its standard input, never in its environment (other programs of the same
+user can read a process's environment on macOS).
+
+Known limits (written down, not hidden): with Factory's sandbox off, code that does not use the given base
+URL can reach a service directly (with it on, project commands reach only this computer and approved hosts); services with a
 pinned certificate or a protocol other than http(s) cannot be carried and are listed as not routed;
 the changed sentence comes from a short list in this file, so code that reads the kit could
 recognise it; a streamed reply is never changed.
@@ -873,7 +876,11 @@ def _serve():
             problem = route_problem(entry)
             if problem:
                 raise GatewayError('The service "%s" cannot go through the gateway. %s' % (name, problem))
-            key = None if mode == "unavailable" else read_key(name, entry, os.environ)
+            # the key comes on standard input (a pipe only this process reads), never from the environment,
+            # which other programs of the same user can read (see gateway_env)
+            key = None if mode == "unavailable" else (cfg.get("keys") or {}).get(name)
+            if mode != "unavailable" and _key_source(entry)[0] is not None and not key:
+                raise GatewayError('The key for the service "%s" did not reach the gateway.' % name)
             calls, tokens = _limit_of(name, entry, cfg.get("limits"))
             if mode != "unavailable" and calls is None:
                 raise GatewayError('No call limit is set for the service "%s". Set "limit": {"calls": N} in its '
@@ -916,15 +923,27 @@ GATEWAY_ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ"
 
 def gateway_env(settings, env=None):
     """The gateway's own environment: only what it needs to run and reach the services (red team 3,
-    item 10), plus the key variable each service names. Never the owner's whole environment."""
+    item 10). Never a key and never the owner's whole environment: any program of the same user can read
+    another's environment on macOS (checked on this Mac, also from inside the sandbox), so the keys reach the
+    gateway on its standard input instead (start)."""
     env = os.environ if env is None else env
     out = {name: env[name] for name in GATEWAY_ENV_KEEP if name in env}
     out.setdefault("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-    for entry in services_of(settings).values():
-        kind, where = _key_source(entry)
-        if kind == "env" and where in env:
-            out[where] = env[where]
     return out
+
+
+def keys_for(settings, modes, env=None):
+    """{service: key} read by Factory (the parent) for every service that calls out in this run. Raises
+    GatewayError in plain words when a key is missing or unreadable."""
+    env = os.environ if env is None else env
+    keys = {}
+    for name, entry in sorted(services_of(settings).items()):
+        if modes.get(name) == "unavailable":
+            continue
+        value = read_key(name, entry, env)
+        if value is not None:
+            keys[name] = value
+    return keys
 
 
 def start(settings, mode, run_id, record_path, build_dir=None, limits=None, env=None, timeout_s=20,
@@ -949,9 +968,14 @@ def start(settings, mode, run_id, record_path, build_dir=None, limits=None, env=
     count_dir = Path(build_dir) if build_dir else record_path.parent
     count_dir.mkdir(parents=True, exist_ok=True)
     record_path.parent.mkdir(parents=True, exist_ok=True)
+    for name, entry in sorted(services.items()):
+        problem = route_problem(entry)
+        if problem:
+            raise GatewayError('The service "%s" cannot go through the gateway. %s' % (name, problem))
+    keys = keys_for(settings, modes, env)
     cfg = {"services": services, "modes": modes, "run_id": run_id, "record_path": str(record_path),
            "count_path": str(count_dir / COUNT_FILE), "limits": limits or {}, "parent_pid": os.getpid(),
-           "max_life_s": max_life_s}
+           "max_life_s": max_life_s, "keys": keys}
     proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--serve"],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             env=gateway_env(settings, env), close_fds=True, start_new_session=True)

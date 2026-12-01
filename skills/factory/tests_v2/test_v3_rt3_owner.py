@@ -28,7 +28,7 @@ import gateway  # noqa: E402
 import runner  # noqa: E402
 
 SAME_USER_WARNING = ("Same user: a harmful builder could forge approvals or read keys until project code runs "
-                     "as a separate user.")
+                     "as a separate user or inside Factory's sandbox.")
 
 
 def wait_for(predicate, seconds=60):
@@ -152,7 +152,8 @@ class KeysAndCounts(unittest.TestCase):
         self.assertEqual(self.upstream.count, 1, "the gateway did not carry the call")
         seen = dump.read_text() if dump.exists() else ""
         self.assertNotIn("other-secret-value", seen, "the gateway got the owner's whole environment")
-        self.assertEqual(gateway.gateway_env(self.settings, owner).get("FX_RT3_UPPER_KEY"), "upper-key-value-123456")
+        # the key reaches the gateway on its standard input, never in its environment (sandbox work, item 4)
+        self.assertNotIn("FX_RT3_UPPER_KEY", gateway.gateway_env(self.settings, owner))
         self.assertNotIn("FX_RT3_OTHER_SECRET", gateway.gateway_env(self.settings, owner))
         self.assertNotIn("PYTHONPATH", gateway.gateway_env(self.settings, owner))
 
@@ -199,8 +200,10 @@ class BoardRecomputes(unittest.TestCase):
         (root / "work").mkdir()
 
         def run(mode, mutation=None):
+            # the same user warning is about runs outside Factory's sandbox, so these runs have it off
+            off = {"sandbox": {"mode": "off", "reason": "this test shows the board's same user warning"}}
             return runner.run_contract(cls.goal, cls.commit, mode, {}, mutation, repo=cls.repo, build_dir=cls.build,
-                                       settings={}, work_root=root / "work")["run_id"]
+                                       settings=off, work_root=root / "work")["run_id"]
 
         text = (cls.repo / "app.py").read_text()
         broken = {"description": "count one more", "file": "app.py", "line": 1, "operator": "custom",

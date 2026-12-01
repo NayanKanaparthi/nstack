@@ -383,8 +383,11 @@ class Project(object):
         self.state = self.tmp / "state"
         self.fixture = self.tmp / "fixture"
         self.home = self.tmp / "home"
-        for folder in (self.repo / "checks", self.repo / "plan", self.fixture, self.home):
+        for folder in (self.repo / "checks", self.repo / "plan", self.fixture, self.home, self.state):
             folder.mkdir(parents=True)
+        # Factory's sandbox stays on; the scripted agent keeps its notes (events.jsonl) in the fixture folder,
+        # so the owner's machine settings let sandboxed commands write there, and nowhere else outside their copy
+        (self.state / "config.json").write_text(json.dumps({"sandbox": {"mode": "on", "write": [str(self.fixture)]}}))
         self.env = dict(os.environ)
         self.env.update({"FACTORY_HOME": str(self.state), "HOME": str(self.home),
                          "FACTORY_OSASCRIPT_BIN": "/usr/bin/true", "PYTHONDONTWRITEBYTECODE": "1"})

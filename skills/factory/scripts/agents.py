@@ -27,6 +27,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -548,6 +549,9 @@ def _execute(build, spec, finalize=None):
     if kind == "agent_call":
         start_fields["pid"] = os.getpid()
         start_fields["session"] = uuid.uuid4().hex
+    sandbox = importlib.import_module("sandbox")
+    if kind == "agent_call" or spec.get("project_env"):
+        start_fields["sandbox"] = "on" if sandbox.is_on(cfg) else "off"
     if kind == "agent_call" and os.environ.get("FACTORY_STARTED_BY"):
         start_fields["started_by"] = os.environ["FACTORY_STARTED_BY"]
     if kind == "agent_call" and str(os.environ.get("FACTORY_ROUND") or "").isdigit():
@@ -606,22 +610,53 @@ def _execute(build, spec, finalize=None):
     launch_error = None
     code = None
     folders = None
+    box = None
+    agent_tmp = None
     try:
         try:
             feed = input_text is not None and not spec.get("input_as_arg")
             command = spec["shell"] if spec.get("shell") is not None else (
                 argv + [input_text] if spec.get("input_as_arg") and input_text is not None else argv)
+            shell = spec.get("shell") is not None
             env = None
             if spec.get("project_env"):
                 # the project's tests get the contract runner's short environment with a fresh HOME and
-                # TMPDIR outside the build folder, never the owner's whole environment (red team 4, item 4)
+                # TMPDIR outside the build folder, never the owner's whole environment (red team 4, item 4),
+                # inside Factory's sandbox when it is on
                 copies = importlib.import_module("copies")
                 folders = copies.command_folder(build.dir, prefix="factory-step-")
-                env = copies.project_env(folders)
+                command, shell, env, box = copies.boxed(command, spec.get("cwd") or os.getcwd(), folders,
+                                                        build.dir, cfg, what="the project's tests")
+            elif kind == "agent_call" and sandbox.is_on(cfg):
+                # every agent runs inside Factory's sandbox: it cannot read or change the Factory home or the
+                # build folder (the record, its key, the outbox), key files or private folders, and writes only
+                # in the folder it works in and its own temporary folder (sandbox.for_agent)
+                if not shell:
+                    # sandbox-exec would start a missing program and fail with its own exit 71: say "not found"
+                    first = str(command[0]) if command else ""
+                    where = os.path.join(spec.get("cwd") or os.getcwd(), first)
+                    found = (os.path.isfile(where) and os.access(where, os.X_OK)) if os.sep in first else bool(
+                        shutil.which(first))
+                    if not found:
+                        raise FileNotFoundError(first)
+                agent_tmp = tempfile.mkdtemp(prefix="factory-agent-")
+                program = sandbox.program_name(argv, spec.get("runner"))
+                box = sandbox.for_agent(cfg, build.dir, os.path.realpath(spec.get("cwd") or os.getcwd()),
+                                        agent_tmp, program, "the agent %s" % (spec.get("call") or spec["actor"]))
+                if not shell:
+                    command, had = sandbox.codex_own_sandbox(command)
+                    if had:
+                        _stderr("factory: codex's own sandbox (%s) cannot start inside Factory's sandbox on macOS, so "
+                                "this codex call runs with danger-full-access inside Factory's sandbox" % had)
+                command = box.wrap_command(command) if shell else box.wrap(command)
+                shell = False
+                env = dict(os.environ, TMPDIR=agent_tmp)
             process = subprocess.Popen(
-                command, shell=spec.get("shell") is not None, cwd=spec.get("cwd"), env=env,
+                command, shell=shell, cwd=spec.get("cwd"), env=env,
                 stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        except sandbox.SandboxError as exc:
+            launch_error = (str(exc), 126)
         except FileNotFoundError:
             launch_error = ("program not found: %s" % argv[0], 127)
         except OSError as exc:
@@ -654,8 +689,12 @@ def _execute(build, spec, finalize=None):
                 capture.finish(process)
     finally:
         state["armed"] = False
+        if box is not None:
+            box.close()
         if folders is not None:
             importlib.import_module("copies").drop_folder(folders)
+        if agent_tmp is not None:
+            shutil.rmtree(agent_tmp, ignore_errors=True)
         for signum, handler in saved.items():
             try:
                 signal.signal(signum, handler)

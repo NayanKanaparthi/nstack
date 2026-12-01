@@ -51,6 +51,7 @@ class MergeSafeCase(unittest.TestCase):
         })
         (self.build / "trace.jsonl").write_text("")
         self.write_json(self.fixture / "control.json", {})
+        v3_support.let_stand_ins_write(self.state, self.tmp)
 
     def tearDown(self):
         self._temporary.cleanup()

@@ -91,6 +91,7 @@ class PlainWordsContractTests(FactoryTestCase):
 class PlainCommandContractTests(FactoryTestCase):
     def setUp(self):
         super().setUp()
+        self.let_stand_ins_write()
         self.config = json.loads(json.dumps(DEFAULT_PROJECT_CONFIG))
         self.write_project_config(self.config)
         self.build = self.factory_home / "runs" / "toy" / "page"

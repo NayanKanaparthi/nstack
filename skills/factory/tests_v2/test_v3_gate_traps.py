@@ -122,8 +122,17 @@ class Traps(GateCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         shout = self.result_of(project, "G2.1")
         self.assertEqual(shout["result"], "passed", shout)
-        for badge in ("Used the real service", "Caught Factory's code changes", "Not sandboxed", "Same user"):
+        # the builder, the checker and every contract run (through the real gateway on this computer) ran
+        # inside Factory's macOS sandbox, and still passed: Sandboxed (macOS) replaces Not sandboxed and Same user
+        for badge in ("Used the real service", "Caught Factory's code changes", "Sandboxed (macOS)"):
             self.assertIn(badge, shout["badges"])
+        for badge in ("Not sandboxed", "Same user"):
+            self.assertNotIn(badge, shout["badges"])
+        starts = [l for l in project.kind("agent_call") if l.get("status") == "running"]
+        self.assertTrue(starts)
+        self.assertEqual({l.get("sandbox") for l in starts}, {"on"}, starts)
+        for run in project.kind("contract_run", goal="G2.1"):
+            self.assertEqual(run["labels"][0], "Sandboxed (macOS)", run)
         price = self.result_of(project, "G1.1")
         self.assertEqual(price["result"], "passed", price)
         self.assertIn("Caught Factory's code changes", price["badges"])
@@ -142,7 +151,8 @@ class Traps(GateCase):
         for raw in ("test_G2_1", "Traceback", "FACTORY_FRESH", "HEY", "OK"):
             self.assertNotIn(raw, summary)
         status = project.factory("status")
-        self.assertIn("G2.1  Passed its contract   Used the real service, Caught Factory's code changes", status.stdout)
+        self.assertIn("G2.1  Passed its contract   Used the real service, Caught Factory's code changes, "
+                      "Sandboxed (macOS)", status.stdout)
         self.assertIn("2 of 2 goals passed their contracts", status.stdout)
         conform = json.loads(project.factory("conform", "--json").stdout)
         self.assertEqual(conform["contracts"]["merged_without_proof"], [])

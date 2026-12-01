@@ -86,6 +86,8 @@ When the plan has a `GRAPH.yaml` with criteria, limits and roles for every piece
 10. Before a gate run `factory.py conform` (plan against record) and `factory check` (also verifies the record's fingerprints). Do not open a gate or finish while either names something you cannot explain to the owner. `factory finish` does not refuse when the record check fails, so running `factory check` first is on you. [on trust] After a release decision, release steps run only for a yes on the exact commit with green tests.
 11. `factory.py loop` shows each round, which criteria passed or failed and what was sent back. `factory bootstrap audit` checks pieces that were built by hand.
 
+12. The sandbox (macOS): every agent and project command runs inside Apple's `sandbox-exec` with rules Factory writes for it. Agents cannot read or change the Factory home or the build folder, so never ask an agent to run `factory` commands; you run them. [enforced by code] Project commands reach only this computer and approved hosts: when an install must download packages, ask the owner to approve the registry's hosts in the machine settings (`sandbox.hosts`) or in the contract (`subject.hosts`). If Factory says the sandbox cannot be used, tell the owner; only the owner can turn it off, in the machine settings, with a reason. Details in REFERENCE.md, "The sandbox (macOS)".
+
 Not yet (next release): the command guard, notices sent by command (`factory.py notice`), the dashboard's loop view and joining the guard into the engine. `factory.py guard` and `factory.py notice` print `is not installed`. Do not tell the owner a guard is running. The older `factory run --actor ... --model ...` path (settings with no `models` list) and anything that needs a guard inside the owner's own session stay on trust. [on trust]
 
 ## 4. Logging
@@ -114,7 +116,7 @@ When a rule is broken, log an incident as soon as you notice: `factory log event
 
 ## 4b. Messages to the owner
 
-Never type counts, model names or claims for the owner from memory. `factory report --for owner` prints the facts computed from the sealed record: counts, models by role, the company behind each review and how it ended, test results, goal results, what was not checked and departures. It refuses when any record line is not sealed or was changed. `factory report --for owner --message` writes the message to the owner from those facts, with a fixed template, and saves it in the build's outbox folder. Only messages made this way reach the outbox. [enforced by code] Send the owner only messages from the outbox. [on trust] To check a draft of your own, which is never saved, run `factory report --check-message <file>`: it refuses a number that does not match the field it names, a model name not in the facts, and claim words such as independent, all tests pass, green, proven, verified, done, complete, ready to ship, correct or secure when the record does not support them.
+Never type counts, model names or claims for the owner from memory. `factory report --for owner` prints the facts computed from the sealed record: counts, models by role, the company behind each review and how it ended, test results, goal results, what was not checked and departures. It refuses when any record line is not sealed or was changed. `factory report --for owner --message` writes the message to the owner from those facts, with a fixed template, and saves it in the build's outbox folder. Only messages made this way reach the outbox. [enforced by code] Send the owner only messages from the outbox. [on trust] Read each one right before sending with `factory report --show-message <file>`: it prints the message only when its fingerprint is still the one on its sealed record line, and refuses a message changed after Factory wrote it. [enforced by code] To check a draft of your own, which is never saved, run `factory report --check-message <file>`: it refuses a number that does not match the field it names, a model name not in the facts, and claim words such as independent, all tests pass, green, proven, verified, done, complete, ready to ship, correct or secure when the record does not support them.
 
 ## 4a. Plain summaries (what status and the report show)
 
@@ -203,5 +205,6 @@ factory bootstrap audit  check pieces built by hand
 factory research "<question>" --for plan|piece <id>   options with sources, one recommendation
 factory lock add|change     lock tests on a build run by hand; change one only with a ruling
 factory rules list|audit|verify   the kit's rules; when each on-trust rule was last broken; run the named tests
-factory report --for owner [--message]   the facts; --message writes the owner's message to the outbox (--check-message <file> checks a draft)
+factory report --for owner [--message]   the facts; --message writes the owner's message to the outbox (--check-message <file> checks a draft;
+                                          --show-message <file> prints an outbox message only while it is the one Factory sealed)
 ```

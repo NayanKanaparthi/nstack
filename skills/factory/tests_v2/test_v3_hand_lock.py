@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from tests_v2 import v3_support  # noqa: E402
 
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -59,6 +60,7 @@ class HandLockCase(unittest.TestCase):
                                                       "repo": str(self.project)}) + "\n")
         (build / "trace.jsonl").write_text("")
         self.build = build
+        v3_support.let_stand_ins_write(self.state, self.tmp)
 
     def tearDown(self):
         self._tmp.cleanup()

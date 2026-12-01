@@ -15,6 +15,7 @@ import fcntl
 import functools
 import hashlib
 import hmac
+import importlib
 import glob
 import json
 import os
@@ -209,6 +210,14 @@ def build_dir_of(project, build, factory_home=None):
 
 def kit_dir():
     return Path(__file__).resolve().parent.parent
+
+
+def sandbox_module():
+    """scripts/sandbox.py (Factory's macOS sandbox), loaded from beside this file."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    return importlib.import_module("sandbox")
 
 
 # ---------------------------------------------------------------------------
@@ -1324,6 +1333,7 @@ class Tx(object):
         self._next = highest + 1
         self._seal = _last_seal(self.text)
         self._key = _record_key(self.build_dir)
+        self._sealed_count = None
 
     def _close(self):
         if self.fd is not None:
@@ -1436,7 +1446,10 @@ class Tx(object):
         data = "".join(parts).encode("utf-8")
         if self.torn:
             data = b"\n" + data
+        before = _sealed_count_before(self) if self._key else None
         _write_all(self.fd, data)
+        if self._key and before is not None:
+            _write_anchor(self.build_dir, before + len(parts), self._seal)
         self._lines = []
         if redactions:
             sys.stderr.write("factory: redacted %d secret-looking value%s\n"
@@ -1500,6 +1513,75 @@ def _sealed_marker(build_dir):
     return Path(build_dir) / "record.sealed"
 
 
+# The record's anchor (red team 5, S-H2): the number of sealed lines and the last seal, kept outside the build
+# folder (in <factory home>/anchors/, which the sandbox closes to agents and project commands) and updated on
+# every append under the record's lock. Reading checks it, so removing lines from the end of the record (which
+# leaves a chain that still holds) is found.
+
+def anchor_path(build_dir):
+    path = Path(os.path.abspath(str(build_dir)))
+    if path.parent.parent.name == "runs":
+        return path.parent.parent.parent / "anchors" / path.parent.name / (path.name + ".json")
+    return Path(str(path) + ".anchor.json")
+
+
+def _anchored_marker(build_dir):
+    return Path(build_dir) / "record.anchored"
+
+
+def read_anchor(build_dir):
+    """{"lines": n, "seal": last seal} or None when there is no readable anchor."""
+    try:
+        value = json.loads(anchor_path(build_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(value, dict) and isinstance(value.get("lines"), int) and isinstance(value.get("seal"), str):
+        return value
+    return None
+
+
+def _write_anchor(build_dir, lines, seal):
+    target = anchor_path(build_dir)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp = target.with_name(target.name + ".%d.tmp" % os.getpid())
+        fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            _write_all(fd, json.dumps({"lines": lines, "seal": seal}).encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(str(temp), str(target))
+        marker = _anchored_marker(build_dir)
+        if not marker.exists():
+            marker.write_text("anchored\n")
+    except OSError:
+        pass
+
+
+def _sealed_lines_in(text):
+    count = 0
+    for raw in text.splitlines():
+        if '"seal"' not in raw:
+            continue
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and isinstance(value.get("seal"), str):
+            count += 1
+    return count
+
+
+def _sealed_count_before(tx):
+    """The number of sealed lines in the record before this transaction's lines: from the anchor when it
+    names the record's last seal (no reading of the whole record), else counted."""
+    anchor = read_anchor(tx.build_dir)
+    previous = _last_seal(tx.text)
+    if anchor is not None and previous and anchor["seal"] == previous:
+        return anchor["lines"]
+    return _sealed_lines_in(tx.text)
+
+
 def _walk_record(build_dir):
     """List of (number, line, seal_holds, finding). None when it cannot be judged."""
     try:
@@ -1513,6 +1595,7 @@ def _walk_record(build_dir):
     any_sealed = False
     previous = ""
     out = []
+    seals = []
     for number, text in enumerate(raw.splitlines(), 1):
         if not text.strip():
             continue
@@ -1531,12 +1614,34 @@ def _walk_record(build_dir):
                         "or added outside the factory" % number))
             continue
         any_sealed = True
+        seals.append(seal)
         ok = hmac.compare_digest(seal, _seal_of(key, previous, line))
         out.append((number, line, ok, None if ok else
                     "Record integrity: line %d was changed, or a line before it was "
                     "removed or typed by hand" % number))
         previous = seal
+    why = _anchor_finding(build_dir, seals)
+    if why:
+        out.append((len(raw.splitlines()) + 1, {"kind": "record_anchor"}, False, why))
     return out
+
+
+def _anchor_finding(build_dir, seals):
+    """A plain finding when the record does not reach its anchor (lines removed from its end), else None."""
+    anchor = read_anchor(build_dir)
+    if anchor is None:
+        if _anchored_marker(build_dir).exists():
+            return ("Record integrity: the record's anchor, kept outside the build folder, is missing, so lines "
+                    "removed from the end of the record could not be found")
+        return None
+    count = anchor["lines"]
+    if len(seals) < count:
+        return ("Record integrity: the record ends after %d sealed lines, but its anchor, kept outside the build "
+                "folder, says it had %d, so lines were removed from its end" % (len(seals), count))
+    if count and not hmac.compare_digest(seals[count - 1], anchor["seal"]):
+        return ("Record integrity: sealed line %d is not the line the record's anchor names, so lines were "
+                "removed or replaced" % count)
+    return None
 
 
 def record_findings(build_dir):
@@ -1679,6 +1784,8 @@ KNOWN_KEYS += ("limits",)
 KNOWN_KEYS += ("install_cmd", "run_as")  # the clean runner (runner.py)
 KNOWN_KEYS += ("services",)
 KNOWN_KEYS += ("research",)  # the researcher (research.py): in_build, stack, timeout_s
+KNOWN_KEYS += ("sandbox",)  # Factory's sandbox (sandbox.py): machine settings file only
+MACHINE_ONLY_KEYS = ("sandbox",)
 
 DEFAULT_TIMERS = {
     "wake_s": 480, "quiet_s": 600, "stale_s": 1800, "node_timebox_s": 2400,
@@ -2221,6 +2328,10 @@ def load_config_full(cwd=None):
         if key in machine:
             warnings.append("%s: \"%s\" is read from the project file only and was ignored" % (machine_path, key))
             machine = {k: v for k, v in machine.items() if k != key}
+    if "sandbox" in machine:
+        problems = sandbox_module().settings_problems(machine["sandbox"], str(machine_path))
+        if problems:
+            raise ConfigError("factory: " + problems[0])
 
     project = {}
     if project_path.is_file():
@@ -2250,6 +2361,13 @@ def load_config_full(cwd=None):
             if key not in KNOWN_KEYS:
                 warnings.append('%s: unknown key "%s" is ignored' % (name, key))
 
+    for key in MACHINE_ONLY_KEYS:
+        if key in project:
+            # only the owner's machine file may set the sandbox: a project file an agent could change never
+            # turns it off or widens it
+            warnings.append('factory.json: "%s" is read from the machine settings file (%s) only and was ignored'
+                            % (key, machine_path))
+            project = {k: v for k, v in project.items() if k != key}
     cfg = deep_merge(deep_merge(DEFAULT_SETTINGS, machine), project)
     vendors = cfg.get("vendors")
     if isinstance(vendors, dict):
@@ -3920,7 +4038,7 @@ def _deviation_counts(build_dir):
 # The board reads three kinds of sealed record lines and never writes anything:
 #   contract_run   one real run of a goal's check (runner.py): goal, mode, outcome, reason,
 #                  manifest (evidence/<run id>/manifest.json), manifest_hmac, run_id, contract_sha256,
-#                  labels ("Not sandboxed", "Same user" or "Separate user: <name>").
+#                  labels ("Sandboxed (macOS)" or "Not sandboxed", "Same user" or "Separate user: <name>").
 #   contract_approval  the owner's yes (or waiver) per goal, with the hash of the contract approved.
 #   goal_result    Factory's verdict for one goal (Phase B): goal, result (passed | failed |
 #                  couldnt_tell | not_checked), badges (labels, or {"label"} objects), counts, and
@@ -3960,9 +4078,15 @@ BADGES = {
                       "The checks ran on this computer, not sealed off from it, so code made to fool them "
                       "still could."),
     "same_user": ("Same user", "The project's code ran as your own user, so it could reach your files."),
+    "sandboxed": ("Sandboxed (macOS)",
+                  "The checks ran inside Factory's macOS sandbox. They could not read the build folder, key files "
+                  "or your private folders, could write only in their own copy, and could reach only this computer "
+                  "and the hosts you approved. They still ran as your own user."),
     "separate_user": ("Separate user", "The project's code ran as a separate user with fewer rights than yours."),
 }
-BADGE_ORDER = ("real_service", "catches_breaks", "needs_review", "not_sandboxed", "same_user", "separate_user")
+BADGE_ORDER = ("real_service", "catches_breaks", "needs_review", "sandboxed", "not_sandboxed", "same_user",
+               "separate_user")
+SANDBOX_LABEL = "Sandboxed (macOS)"
 MODE_LABELS = {"normal": "Normal run", "code_break": "Break by Factory", "wrong_reply": "Wrong reply",
                "unavailable": "Service down", "unrelated": "Control run"}
 GOAL_MODES = ("normal", "code_break", "wrong_reply", "unavailable", "unrelated")
@@ -3981,6 +4105,7 @@ GOAL_WORDS = [
     ("Not checked yet", "Factory has not run this goal's check yet."),
     ("Used the real service", BADGES["real_service"][1]),
     ("Caught Factory's code changes", BADGES["catches_breaks"][1]),
+    ("Sandboxed (macOS)", BADGES["sandboxed"][1]),
     ("Not sandboxed", BADGES["not_sandboxed"][1]),
     ("Same user", BADGES["same_user"][1]),
     ("Needs review", "A pass does not cover this goal on its own. A person, or a security, accessibility "
@@ -4402,7 +4527,7 @@ def _review_kind(contract, result_line):
 
 ADDS_UP_REASON = "the record does not add up"
 SAME_USER_WARNING = ("Same user: a harmful builder could forge approvals or read keys until project code runs as a "
-                     "separate user.")
+                     "separate user or inside Factory's sandbox.")
 
 
 def _breaks_enough(caught, valid):
@@ -4618,10 +4743,12 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
             if isinstance(label, str):
                 labels.add(label)
     if runs:
-        badges.append(_badge("not_sandboxed"))
+        # Sandboxed (macOS) replaces Not sandboxed and Same user only when every run counted here was sandboxed
+        boxed = all(SANDBOX_LABEL in (line.get("labels") or []) for line in (round_runs or runs))
+        badges.append(_badge("sandboxed" if boxed else "not_sandboxed"))
         if any(label.startswith("Separate user") for label in labels):
             badges.append(_badge("separate_user"))
-        elif runs or "same_user" in [b for b, _k in claimed]:
+        elif not boxed:
             badges.append(_badge("same_user"))
     badges.sort(key=lambda b: BADGE_ORDER.index(b["key"]))
 
@@ -4800,11 +4927,16 @@ def goals_board(build_dir, plan_pieces=None, now_e=None):
         if note_counts.get(kind):
             warnings.append(_count_phrase(len(note_counts[kind]), one, many))
     every_run = [line for found in runs.values() for line in found]
-    if every_run and not all(any(isinstance(label, str) and label.startswith("Separate user")
-                                 for label in line.get("labels") or []) for line in every_run):
+    boxed = bool(every_run) and all(SANDBOX_LABEL in (line.get("labels") or []) for line in every_run)
+    if every_run and not boxed and not all(any(isinstance(label, str) and label.startswith("Separate user")
+                                               for label in line.get("labels") or []) for line in every_run):
         warnings.append(SAME_USER_WARNING)  # a known limit (REFERENCE.md), said plainly until it is fixed
+    sandbox = sandbox_module()
     return {"items": items, "summary": goals_summary(items) if items else None, "warnings": warnings,
-            "words": [{"word": w, "meaning": m} for w, m in GOAL_WORDS], "pass_means": WHAT_A_PASS_MEANS}
+            "words": [{"word": w, "meaning": m} for w, m in GOAL_WORDS], "pass_means": WHAT_A_PASS_MEANS,
+            "sandbox": ({"label": SANDBOX_LABEL, "blocks": list(sandbox.BLOCKS),
+                         "does_not_block": list(sandbox.DOES_NOT_BLOCK)} if boxed else
+                        {"label": "Not sandboxed", "blocks": [], "does_not_block": []} if every_run else None)}
 
 
 _NOTE_WARNINGS = (
@@ -4881,7 +5013,11 @@ def goals_summary(items):
             len(reviews), total, "needs" if len(reviews) == 1 else "need", " or ".join(kinds)), "owner_words": None})
     any_runs = any(i["runs"] or i["earlier_runs"] for i in items)
     separate = any(b["key"] == "separate_user" for i in items for b in i["badges"])
-    if any_runs and not separate:
+    ran = [i for i in items if i["runs"] or i["earlier_runs"]]
+    boxed = bool(ran) and all(any(b["key"] == "sandboxed" for b in i["badges"]) for i in ran)
+    if boxed:
+        tail = "Sandboxed (macOS): the checks ran on this computer inside Factory's sandbox, as your own user."
+    elif any_runs and not separate:
         tail = "Not sandboxed: the checks ran on this computer, as your own user."
     elif any_runs:
         tail = "Not sandboxed: the checks ran on this computer."

@@ -87,6 +87,11 @@ def board_strings(value, key=""):
         yield value
 
 
+def SANDBOX_TEST_SETTINGS(folder):
+    """Machine settings for a test: the sandbox stays on, and sandboxed commands may also write `folder`."""
+    return {"sandbox": {"mode": "on", "write": [str(folder)]}}
+
+
 class FactoryTestCase(unittest.TestCase):
     """Give every test an isolated HOME and FACTORY_HOME."""
 
@@ -114,6 +119,12 @@ class FactoryTestCase(unittest.TestCase):
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    def let_stand_ins_write(self):
+        """Factory's sandbox is on (macOS): the stand-in programs a test runs keep their notes in the test's own
+        folder, so the owner's machine settings let sandboxed commands write there. The Factory home and the
+        build folders inside it stay closed to them (tests_v2/test_v3_sandbox.py checks that)."""
+        (self.factory_home / "config.json").write_text(json.dumps(SANDBOX_TEST_SETTINGS(self.tmp)) + "\n")
 
     def require_module(self, name):
         """Import a planned module, failing clearly while implementation is absent."""

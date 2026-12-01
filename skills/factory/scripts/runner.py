@@ -13,9 +13,11 @@ Functions Phase B calls:
     seal_manifest(build_dir, manifest), verify_manifest(build_dir, manifest_path)
     check_run_as(user)
 
-Known limits, said plainly in every result: the run is on this computer and not sealed off against
-harmful code; a process that leaves its process group (setsid, a daemon) is not stopped; without
-run_as the project runs as the same user as Factory.
+Every command of a run starts inside Factory's macOS sandbox when it is on (sandbox.py): it cannot read the
+Factory home, the build folder, key files or private folders, writes only in the run's own folder, and
+reaches only this computer and approved hosts. With the sandbox on and unusable, no command runs.
+Known limits, said plainly in every result: the run is on this computer, as your own user unless run_as is
+set; a process that leaves its process group (setsid, a daemon) is not stopped.
 Python 3.9, standard library only.
 """
 
@@ -48,6 +50,9 @@ OUTCOMES = ("pass", "fail", "couldnt_tell")
 OUTCOME_PLAIN = {"pass": "Passed its contract", "fail": "Failed", "couldnt_tell": "Couldn't tell"}
 MODES = ("normal", "code_break", "wrong_reply", "unavailable", "unrelated")
 ISOLATION_NOTE = "Local run on this computer. Not sealed off against harmful code."
+SANDBOX_NOTE = ("Local run on this computer, inside Factory's macOS sandbox: no reading of the Factory home, the build "
+                "folder, key files or private folders, writing only in the run's own folder, network only to this "
+                "computer and approved hosts.")
 JUNIT_MAX_BYTES = 10 * 1024 * 1024
 LOG_KEEP_BYTES = 2 * 1024 * 1024
 DEFAULT_TIMEOUTS = {"install": 900, "build": 600, "setup": 300, "ready": 60, "check": 600, "confirm": 120}
@@ -471,6 +476,7 @@ class _Run(object):
         self.outcome = None
         self.reason = None
         self.background = []
+        self.box = None
 
     # -- folders and environment -------------------------------------------
 
@@ -485,6 +491,21 @@ class _Run(object):
         results.mkdir()
         self.results = results / "junit.xml"
         self.copy = self.root / "copy"
+        self.make_box()
+
+    def make_box(self):
+        """Factory's sandbox for every command of this run (sandbox.py): it may write only this run's own
+        folder (its copy, HOME, TMPDIR, data and results), never read the Factory home, the build folder, a
+        key file or the owner's private folders, and reach only this computer and the hosts the contract
+        (subject.hosts) or the machine settings approve. On but not usable: no command runs."""
+        import sandbox
+        subject = (self.contract.get("subject") or {}) if isinstance(self.contract, dict) else {}
+        hosts = subject.get("hosts") if isinstance(subject.get("hosts"), list) else []
+        try:
+            self.box = sandbox.for_project(self.settings, self.build_dir, [self.root], hosts,
+                                           "the contract's commands")
+        except sandbox.SandboxError as exc:
+            raise RunProblem(str(exc))
 
     def open_up_for_run_as(self):
         os.chmod(str(self.root), 0o711)
@@ -503,11 +524,15 @@ class _Run(object):
                     "FACTORY_PORT": str(self.port), "FACTORY_DATA": str(self.root / "data")})
         if results:
             env["FACTORY_RESULTS"] = str(self.results)
+        if getattr(self, "box", None) is not None:
+            env.update(self.box.env())
         return env
 
     def argv(self, cmd, env):
         """(argv, environment for Popen). With run_as: sudo -n -u <user> env -i K=V ... /bin/sh -c cmd."""
         inner = ["/bin/sh", "-c", cmd] if isinstance(cmd, str) else list(cmd)
+        if getattr(self, "box", None) is not None:
+            inner = self.box.wrap(inner)
         if not self.run_as:
             return inner, env
         pairs = ["%s=%s" % (k, v) for k, v in sorted(env.items())]
@@ -882,7 +907,10 @@ class _Run(object):
             "ready": self.ready, "steps": self.steps, "processes": self.processes, "junit": self.junit,
             "confirm": self.confirm, "gateway_lines": json.loads(lib.redact(json.dumps(lines, default=str))),
             "outcome": self.outcome, "reason": self.reason, "labels": self.labels(),
-            "isolation": ISOLATION_NOTE, "user": self.run_as or "same user",
+            "isolation": SANDBOX_NOTE if getattr(self, "box", None) is not None else ISOLATION_NOTE,
+            "sandbox": ({"on": True, "profile_sha256": hashlib.sha256(self.box.profile.encode("utf-8")).hexdigest()}
+                        if getattr(self, "box", None) is not None else {"on": False}),
+            "user": self.run_as or "same user",
             "started": self.started_ts, "ended": lib.now(), "duration_s": round(time.time() - self.started, 3),
         }
         value["hmac"] = seal_manifest(self.build_dir, value)
@@ -892,11 +920,13 @@ class _Run(object):
         return value
 
     def labels(self):
-        out = ["Not sandboxed"]
+        out = ["Sandboxed (macOS)" if getattr(self, "box", None) is not None else "Not sandboxed"]
         out.append("Separate user: %s" % self.run_as if self.run_as else "Same user")
         return out
 
     def cleanup(self, keep):
+        if getattr(self, "box", None) is not None:
+            self.box.close()
         if self.copy is not None and self.copy.exists():
             _git(self.repo, "worktree", "remove", "--force", str(self.copy))
         _git(self.repo, "worktree", "prune")
