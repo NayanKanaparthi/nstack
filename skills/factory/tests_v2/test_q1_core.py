@@ -237,6 +237,12 @@ class ReleaseOrderTests(Q1Case):
         for label, arrange in cases:
             with self.subTest(label=label):
                 (self.build / "trace.jsonl").write_text("")
+                # a fresh record for each case: its anchor goes too, or Factory refuses to add to a record cut
+                # short of its anchor (red team 6, M1)
+                lib = self.load_factorylib()
+                for leftover in (lib.anchor_path(self.build), self.build / "record.anchored"):
+                    if leftover.exists():
+                        leftover.unlink()
                 if arrange:
                     arrange()
                 result = self.release()

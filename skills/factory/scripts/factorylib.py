@@ -1325,6 +1325,7 @@ class Tx(object):
             raise BuildNotFound("factory: no log found at %s" % path)
         fcntl.flock(self.fd, fcntl.LOCK_EX)
         raw = _read_all(self.fd)
+        self._size = len(raw)
         self.torn = bool(raw) and not raw.endswith(b"\n")
         self.text = raw.decode("utf-8", "replace")
         highest = 0
@@ -1437,6 +1438,9 @@ class Tx(object):
                 self._seal = _seal_of(self._key, self._seal, clean)
                 clean["seal"] = self._seal
             parts.append(json.dumps(clean, ensure_ascii=True) + "\n")
+        # red team 6, M1: the record must match its anchor before anything is added (an append never takes
+        # lines nobody anchored under a new anchor), and an anchor that cannot be written undoes the append
+        before = _sealed_count_before(self) if self._key else None
         if self._files:
             folder = self.build_dir / "messages"
             folder.mkdir(parents=True, exist_ok=True)
@@ -1446,10 +1450,20 @@ class Tx(object):
         data = "".join(parts).encode("utf-8")
         if self.torn:
             data = b"\n" + data
-        before = _sealed_count_before(self) if self._key else None
         _write_all(self.fd, data)
         if self._key and before is not None:
-            _write_anchor(self.build_dir, before + len(parts), self._seal)
+            try:
+                _write_anchor(self.build_dir, before + len(parts), self._seal)
+            except OSError as exc:
+                try:
+                    os.ftruncate(self.fd, self._size)  # only the bytes this append just wrote
+                except OSError:
+                    pass
+                self._lines = []
+                raise RecordAnchorError(
+                    "factory: the record's anchor, kept outside the build folder at %s, could not be updated (%s), "
+                    "so the line was not added to the record. Make that folder writable for Factory, then try "
+                    "again." % (anchor_path(self.build_dir), exc.strerror or exc))
         self._lines = []
         if redactions:
             sys.stderr.write("factory: redacted %d secret-looking value%s\n"
@@ -1540,22 +1554,27 @@ def read_anchor(build_dir):
     return None
 
 
+class RecordAnchorError(FactoryError):
+    """The record cannot be appended to with a matching anchor (red team 6, M1): nothing was added."""
+
+    def __init__(self, message):
+        FactoryError.__init__(self, EXIT.NO, message, "record anchor problem")
+
+
 def _write_anchor(build_dir, lines, seal):
+    """Write the anchor. Raises OSError when it cannot be written (the caller undoes the append)."""
     target = anchor_path(build_dir)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(target.name + ".%d.tmp" % os.getpid())
+    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        temp = target.with_name(target.name + ".%d.tmp" % os.getpid())
-        fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            _write_all(fd, json.dumps({"lines": lines, "seal": seal}).encode("utf-8"))
-        finally:
-            os.close(fd)
-        os.replace(str(temp), str(target))
-        marker = _anchored_marker(build_dir)
-        if not marker.exists():
-            marker.write_text("anchored\n")
-    except OSError:
-        pass
+        _write_all(fd, json.dumps({"lines": lines, "seal": seal}).encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(str(temp), str(target))
+    marker = _anchored_marker(build_dir)
+    if not marker.exists():
+        marker.write_text("anchored\n")
 
 
 def _sealed_lines_in(text):
@@ -1573,24 +1592,63 @@ def _sealed_lines_in(text):
 
 
 def _sealed_count_before(tx):
-    """The number of sealed lines in the record before this transaction's lines: from the anchor when it
-    names the record's last seal (no reading of the whole record), else counted."""
+    """The number of sealed lines in the record before this transaction's lines: from the anchor, which must
+    name the record's last seal. Counted only for a record that was never anchored (made before anchors).
+    Raises RecordAnchorError when the record was anchored and no longer ends at its anchor (lines added after
+    it, removed or replaced, or the anchor itself missing): taking those lines under a new anchor would hide
+    them (red team 6, M1)."""
     anchor = read_anchor(tx.build_dir)
     previous = _last_seal(tx.text)
-    if anchor is not None and previous and anchor["seal"] == previous:
+    if anchor is not None and previous and hmac.compare_digest(anchor["seal"], previous):
         return anchor["lines"]
-    return _sealed_lines_in(tx.text)
+    if anchor is None and not _anchored_marker(tx.build_dir).exists():
+        return _sealed_lines_in(tx.text)
+    why = _anchor_finding(tx.build_dir, _record_seals(tx.text))[0] or (
+        "Record integrity: the record does not end at the line its anchor names")
+    raise RecordAnchorError("factory: %s. Factory adds nothing to a record that does not match its anchor; "
+                            "see factory verify." % why.rstrip("."))
+
+
+def _record_seals(text):
+    seals = []
+    for raw in text.splitlines():
+        if '"seal"' not in raw:
+            continue
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and isinstance(value.get("seal"), str):
+            seals.append(value["seal"])
+    return seals
 
 
 def _walk_record(build_dir):
-    """List of (number, line, seal_holds, finding). None when it cannot be judged."""
+    """List of (number, line, seal_holds, finding). None when it cannot be judged.
+
+    An append writes its lines, then the anchor, under the record's lock; a reader without the lock can land
+    between the two and see sealed lines the anchor does not name yet. That one finding is read again a few
+    times before it stands (a line someone added by hand stays)."""
+    for _attempt in range(ANCHOR_RETRIES):
+        walked, extra = _walk_record_once(build_dir)
+        if not extra:
+            return walked
+        time.sleep(0.05)
+    return walked
+
+
+ANCHOR_RETRIES = 20
+
+
+def _walk_record_once(build_dir):
+    """(walked, True when the only doubt is sealed lines after the anchor) for _walk_record."""
     try:
         raw = (Path(build_dir) / "trace.jsonl").read_bytes().decode("utf-8", "replace")
     except OSError:
-        return None
+        return None, False
     key = _record_key(build_dir)
     if not key:
-        return None
+        return None, False
     marked = _sealed_marker(build_dir).exists()
     any_sealed = False
     previous = ""
@@ -1620,28 +1678,35 @@ def _walk_record(build_dir):
                     "Record integrity: line %d was changed, or a line before it was "
                     "removed or typed by hand" % number))
         previous = seal
-    why = _anchor_finding(build_dir, seals)
+    why, extra = _anchor_finding(build_dir, seals)
     if why:
         out.append((len(raw.splitlines()) + 1, {"kind": "record_anchor"}, False, why))
-    return out
+    return out, extra
 
 
 def _anchor_finding(build_dir, seals):
-    """A plain finding when the record does not reach its anchor (lines removed from its end), else None."""
+    """(plain finding or None, True when the finding is only sealed lines after the anchor). The record must
+    hold exactly the number of sealed lines its anchor names and end with the seal it names (red team 6, M1):
+    fewer lines were removed from its end; more were added without Factory's anchor."""
     anchor = read_anchor(build_dir)
     if anchor is None:
         if _anchored_marker(build_dir).exists():
             return ("Record integrity: the record's anchor, kept outside the build folder, is missing, so lines "
-                    "removed from the end of the record could not be found")
-        return None
+                    "removed from the end of the record could not be found"), False
+        return None, False
     count = anchor["lines"]
     if len(seals) < count:
         return ("Record integrity: the record ends after %d sealed lines, but its anchor, kept outside the build "
-                "folder, says it had %d, so lines were removed from its end" % (len(seals), count))
+                "folder, says it had %d, so lines were removed from its end" % (len(seals), count)), False
     if count and not hmac.compare_digest(seals[count - 1], anchor["seal"]):
         return ("Record integrity: sealed line %d is not the line the record's anchor names, so lines were "
-                "removed or replaced" % count)
-    return None
+                "removed or replaced" % count), False
+    if len(seals) > count:
+        extra = len(seals) - count
+        return ("Record integrity: the record has %d sealed line%s after the %d its anchor, kept outside the build "
+                "folder, names, so %s added without Factory's anchor" % (
+                    extra, "" if extra == 1 else "s", count, "it was" if extra == 1 else "they were")), True
+    return None, False
 
 
 def record_findings(build_dir):

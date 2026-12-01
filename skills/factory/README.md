@@ -44,13 +44,13 @@ How Factory keeps the checks honest:
 - A check that skips a test, runs no tests, stops with an error, or runs past its time limit is **"Couldn't tell"**, never a pass. [enforced by code]
 - **Factory changes the code on purpose** in small ways and runs the check again. A check that still passes on too many of those changes does not get the badge **Caught Factory's code changes**. [enforced by code] The badge shows the check notices changes to the code, not that it tests what the code does: a check that compares the code's text with a saved copy could earn it too.
 - **A harmless change must still pass**, so a check that fails on everything is not mistaken for a good one. [enforced by code]
-- **An install that changes the project's own files stops the piece.** [enforced by code] An install may only add files git does not track, such as installed packages, and those are never tested as the work or merged. [enforced by code] In each contract run, Factory takes git's state right before the install; an install, build or setup step that changes, removes or re-modes a file git tracks, or touches an owned, test, check or confirm file, stops the run, and the tested files are recorded after the last of those steps. [enforced by code]
+- **An install that changes the project's own files stops the piece.** [enforced by code] In a piece's own copy an install may only add files git does not track, such as installed packages, and those are never taken as the piece's work or merged. [enforced by code] In each contract run, Factory reads the commit's file list from the project's own git (never the copy's `.git`) and hashes every file before the install; an install, build or setup step that changes, removes or re-modes a tracked file, changes the copy's link to git, touches an owned, test, check or confirm file, adds a file outside the dependency and build output folders (node_modules, .venv, venv, dist, build, __pycache__, target, and the contract's `subject.output_dirs`), or leaves a Python or Node start-up file in the run's own HOME stops the run. [enforced by code] Dependency and build output in those folders is part of what was tested but is not merged: Factory records it by manifest, the path and sha256 of every file, in the run's sealed evidence. [enforced by code]
 
 ## What a pass means, and what it does not
 
 Each goal ends with one of four results: **Its check passed**, **Failed**, **Couldn't tell** (a service was down or a time limit ran out; it counts as neither), or **Not checked for real** (you chose this, with a reason; it is never counted as passed). Badges say what stands behind a pass: **Used the real service**, **Caught Factory's code changes**, **Sandboxed (macOS)** (or **Not sandboxed** and **Same user** when the sandbox was off), and **Needs review** when a person or a security, accessibility or speed review still has to look.
 
-A pass means: Factory itself, not an agent, ran the locked check named in the contract you approved, on a fresh copy of the work at the commit it records (its install, build and setup steps may add only files git does not track), and the check reported the expected results in every run. Factory does not judge the contract's words (what it says must and must not be seen, and how it is judged); the check does. The board shows the pass only while that contract is still the one in the plan and the one you approved. The dashboard shows each run in plain words with the files Factory saved from it.
+A pass means: Factory itself, not an agent, ran the locked check named in the contract you approved, on a fresh copy of the work at the commit it records (its install, build and setup steps may add files only in the dependency and build output folders; those files are tested with the work, are not merged, and are listed by manifest in the evidence), and the check reported the expected results in every run. Factory does not judge the contract's words (what it says must and must not be seen, and how it is judged); the check does. The board shows the pass only while that contract is still the one in the plan and the one you approved. The dashboard shows each run in plain words with the files Factory saved from it.
 
 A pass does not mean:
 
@@ -65,15 +65,15 @@ An outside red team reviewed this design and gave the exact honest label for a p
 
 ## The sandbox (macOS)
 
-On macOS, Factory starts every agent (test writer, builder, checker, reviewers, researcher, summaries) and every project command (installs, builds, piece checks, fast tests, contract runs, setup, start, ready and confirm commands) inside Apple's built-in sandbox, `sandbox-exec`, the same mechanism Claude Code's and Codex's own sandboxes use on macOS. Each command gets rules written for it alone, and everything it starts keeps them.
+On macOS, Factory starts its agents (test writer, builder, checker, reviewers, researcher, summaries) and the project commands it runs for pieces and contract runs (installs, builds, piece checks, fast tests, and the setup, start, ready, check and confirm commands of a contract run) inside Apple's built-in sandbox, `sandbox-exec`, the same mechanism Claude Code's and Codex's own sandboxes use on macOS. Some commands still run outside it today; they are listed under "What it does not block". Each command gets rules written for it alone, and everything it starts keeps them.
 
 What it blocks:
 
 - Agents and project commands cannot read or change the Factory home: the build folders, the record and its key, the seals, the outbox and your machine settings. [enforced by code]
 - Agents and project commands cannot read the gateway's key files or your private folders (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.claude`, `~/.codex`, your keychains, browser profiles and the rest of the `sandbox.private` list). [enforced by code]
-- An agent's own program may read only the files it needs to sign in, and never write the files that hold its settings or standing instructions. [enforced by code]
+- An agent's own program may read the files it needs to sign in, and never write the files that hold its settings or standing instructions. [enforced by code] For Claude Code that is two keychain files; Codex may read and write the whole `~/.codex` folder apart from those settings files, its sign-in file included.
 - Agents and project commands can write only in the folder they work in (a piece's own copy, or the folder a contract run made) and their own temporary folders. [enforced by code]
-- Project commands cannot reach the internet: only this computer, never Factory's own ports, and the hosts you approve, over https through Factory's proxy. [enforced by code]
+- Project commands cannot reach the internet: only this computer, never ports 4242 and 7878, and the hosts you approve, over https through Factory's proxy. [enforced by code] Other ports on this computer stay reachable, including the gateways and proxies Factory starts for other runs.
 - Nothing inside the sandbox can stop or signal Factory or your other programs. [enforced by code]
 - So an agent cannot read the record key, add a sealed line to the record, approve a contract with `factory contracts approve`, or edit a message in the outbox, and a project check cannot read the build folder or the gateway's key. [enforced by code]
 
@@ -83,7 +83,7 @@ What it does not block:
 - Agents and project commands still run as your own user and can read your other files that are not on the private list.
 - Any program you run can read the environment of your other programs, so a key you export in your shell is not hidden; give the gateway its key in a key file.
 - A codex agent can read and replace codex's own sign-in file (`~/.codex/auth.json`), and a claude agent can ask your keychain for items; macOS asks you first for any item that is not claude's own.
-- Release steps, eval measures and `factory run --kind command` run outside the sandbox: you start those.
+- Release steps (you run those yourself, as the owner), eval runs and eval measures, bootstrap audit commands, preflight's model probes and `factory run --kind command` run outside the sandbox, as your own user with your full environment.
 - Apple marks `sandbox-exec` as deprecated, though Claude Code and Codex use it on macOS today.
 
 When the sandbox is on and cannot be used (`sandbox-exec` is missing, or a rule set does not apply), Factory refuses to run the agent or the command and says why, with no quiet fallback. [enforced by code] Only your machine settings file can turn it off, and only with a reason; the board then says Not sandboxed. [enforced by code] On Linux the equivalent is bubblewrap, which is not built yet, so there the board says Not sandboxed.

@@ -523,7 +523,8 @@ class OutboxShownOnlyWhenSealed(Root):
         self.message.write_text(text)
         lib.append(self.build, {"kind": "owner_message", "actor": "kit", "status": "done", "start": lib.now(),
                                 "file": "outbox/001.md", "generated": True,
-                                "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()})
+                                "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                                "facts_sha256": report.facts_fingerprint(report.facts(self.build))})
 
     def show(self, name):
         return subprocess.run([sys.executable, str(v3.FACTORY), "report", "--show-message", name],

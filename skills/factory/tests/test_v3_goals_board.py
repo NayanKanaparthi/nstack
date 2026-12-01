@@ -47,6 +47,12 @@ class GoalBoard(unittest.TestCase):
         target = Path(tempfile.mkdtemp(prefix="fx-c-copy-", dir="/tmp")) / "runs" / "toy" / "b1"
         self.addCleanup(shutil.rmtree, str(target.parents[2]), True)
         shutil.copytree(str(self.build), str(target))
+        # the record's anchor lives outside the build folder; a copy without it is a record whose anchor is
+        # missing, which Factory refuses to add to (red team 6, M1)
+        anchor = lib.anchor_path(self.build)
+        if anchor.exists():
+            lib.anchor_path(target).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(anchor), str(lib.anchor_path(target)))
         return target
 
     # -- one goal --------------------------------------------------------------------------------

@@ -45,10 +45,11 @@ for name in sys.argv[1:]:
         out.write("# written by the install\n")
 '''
 
-INSTALL_DEPS = r'''"""A project install script that adds dependency output git does not track (deps/ is not ignored)."""
+INSTALL_DEPS = r'''"""A project install script that adds dependency output git does not track (node_modules/ is not
+ignored; it is a default dependency output folder, red team 6, C2)."""
 import os
-os.makedirs("deps", exist_ok=True)
-with open(os.path.join("deps", "lib.txt"), "w") as out:
+os.makedirs("node_modules", exist_ok=True)
+with open(os.path.join("node_modules", "lib.txt"), "w") as out:
     out.write("an installed package\n")
 '''
 
@@ -163,7 +164,7 @@ class InstallOnlyMakesDependencyOutput(Base):
         self.assertEqual(len(out["merged"]), 1, out)
         result = project.kind("goal_result", goal="G1.1")[-1]
         tested = tree_entries(project.repo, result["tested_tree"])
-        self.assertNotIn("deps/lib.txt", tested, "the install output was tested as the piece's work")
+        self.assertNotIn("node_modules/lib.txt", tested, "the install output was taken as the piece's work")
         self.assertEqual(tree_entries(project.repo, "HEAD"), tested,
                          "main after the merge is not exactly the tree the contract runs tested")
 
@@ -251,11 +252,13 @@ class LockChangeUsesSealedLinesOnly(HandLockCase):
 # New finding 3: a check that does not run a project file directly names the files it runs
 # ---------------------------------------------------------------------------
 
-def module_check_contract(check_files=None):
+def module_check_contract(check_files=None, check_dir=None):
     contract = sup.price_contract()
     contract["action"]["check_cmd"] = "python3 -m checks.run test_price"
     if check_files is not None:
         contract["action"]["check_files"] = check_files
+    if check_dir is not None:  # red team 6, H2: an indirect check needs its whole folder
+        contract["action"]["check_dir"] = check_dir
     return {"version": 1, "contracts": [contract]}
 
 
@@ -284,7 +287,7 @@ class IndirectChecksNameTheirFiles(Base):
 
     def test_the_named_check_files_are_locked_and_a_builder_that_changes_one_stops_the_piece(self):
         project = self.project(pieces=("price",),
-                               contracts=module_check_contract(["checks/run.py", "checks/test_price.py"]))
+                               contracts=module_check_contract(["checks/run.py", "checks/test_price.py"], "checks"))
         cheat = project.fixture / "maker" / "Price" / "checks"
         cheat.mkdir()
         (cheat / "run.py").write_text("import sys\nprint('all good')\nsys.exit(0)\n")

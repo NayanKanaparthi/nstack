@@ -157,11 +157,11 @@ class ContractRunInstallCannotChangeTheTestedWork(Base):
         self.assertIn("checks/test_extra.py", result["reason"])
 
     def test_control_install_output_git_does_not_track_is_allowed_and_tested_tree_is_the_commit(self):
-        project = self.install_project("deps vendor_deps")
+        project = self.install_project("deps node_modules/left")  # a default output folder (red team 6, C2)
         result = self.run_once(project)
         self.assertEqual(result["outcome"], "pass", result["reason"])
         self.assertEqual(result["tested_tree"], sup.git(project.repo, "rev-parse", "HEAD^{tree}").stdout.strip())
-        self.assertNotIn("vendor_deps/lib.txt", tree_entries(project.repo, result["tested_tree"]))
+        self.assertNotIn("node_modules/left/lib.txt", tree_entries(project.repo, result["tested_tree"]))
 
 
 
@@ -253,9 +253,10 @@ class CheckFolderIsLockedWhole(Base):
 
     def test_a_python_check_importing_an_unlocked_project_module_gets_a_warning(self):
         test = "import helper_math  # a helper outside the locked files\n" + sup.TEST_PRICE_STRONG
-        project = self.project(pieces=("price",), price_test=test,
-                               contracts=dir_check_contract(check_dir=None,
-                                                            check_files=["checks/run.py", "checks/test_price.py"]))
+        # red team 6, H2: check_files alone is kept only for a command that runs one project file directly
+        data = dir_check_contract(check_dir=None, check_files=["checks/test_price.py"])
+        data["contracts"][0]["action"]["check_cmd"] = "python3 checks/run.py test_price"
+        project = self.project(pieces=("price",), price_test=test, contracts=data)
         self.commit(project, {"helper_math.py": "def off():\n    return 10\n"})
         done = project.factory("contracts", "check")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)

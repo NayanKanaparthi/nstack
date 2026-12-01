@@ -222,6 +222,25 @@ def _folder(value):
     return bool(rel.parts) and ".." not in rel.parts and rel.as_posix() not in (".", "")
 
 
+# Where an install, build or setup step may leave new files in a contract run (red team 6, C2): dependency and
+# build output. A name of one part matches a folder of that name at any depth (a/node_modules/...); a longer
+# path matches that folder only. subject.output_dirs adds to these.
+DEFAULT_OUTPUT_DIRS = ("node_modules", ".venv", "venv", "dist", "build", "__pycache__", "target")
+
+
+def output_dirs_of(contract):
+    """The folders where a contract run's setup steps may leave new files: the defaults and subject.output_dirs."""
+    subject = contract.get("subject") if isinstance(contract, dict) and isinstance(contract.get("subject"), dict) else {}
+    out = list(DEFAULT_OUTPUT_DIRS)
+    for value in subject.get("output_dirs") or [] if isinstance(subject.get("output_dirs"), list) else []:
+        if _folder(value) and ".git" not in Path(value.strip()).parts:
+            name = Path(value.strip().rstrip("/")).as_posix()
+            name = name[2:] if name.startswith("./") else name
+            if name not in out:
+                out.append(name)
+    return out
+
+
 def check_dir_of(contract):
     """The contract's action.check_dir as a clean relative folder ("checks"), or None."""
     action = contract.get("action") if isinstance(contract, dict) and isinstance(contract.get("action"), dict) else {}
@@ -236,6 +255,37 @@ def check_dir_of(contract):
 # locked with the check (red team 5, O-H2). requirements*.txt covers requirements-dev.txt and the like.
 MANIFESTS = ("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "requirements*.txt",
              "pyproject.toml", "poetry.lock", "Pipfile.lock", "go.mod", "go.sum", "Gemfile.lock")
+
+
+# The test runner's own settings files: they decide which tests run, which are skipped and what loads first,
+# so they are locked with the check (red team 6, H2). conftest.py is found in every folder of the project;
+# the others at its top. package.json (its "scripts") is among the MANIFESTS above.
+RUNNER_CONFIGS = ("pytest.ini", "setup.cfg", "tox.ini", "conftest.py", "jest.config.*", "vitest.config.*",
+                  "vitest.workspace.*", "playwright.config.*", ".mocharc*", "package.json")
+_SKIP_FOLDERS = (".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target")
+
+
+def is_runner_config(name):
+    """True when the project path `name` is one of the test runner's settings files (RUNNER_CONFIGS)."""
+    rel = Path(name)
+    if rel.name == "conftest.py":
+        return True
+    return len(rel.parts) == 1 and any(fnmatch.fnmatchcase(rel.name, pattern) for pattern in RUNNER_CONFIGS)
+
+
+def runner_config_files(repo):
+    """The test runner's settings files in the project (RUNNER_CONFIGS), as relative paths, sorted."""
+    root = Path(repo)
+    found = set()
+    for pattern in RUNNER_CONFIGS:
+        for path in root.glob(pattern):
+            if path.is_file() and not path.is_symlink():
+                found.add(path.name)
+    for here, dirs, files in os.walk(str(root)):
+        dirs[:] = [d for d in dirs if d not in _SKIP_FOLDERS]
+        if "conftest.py" in files:
+            found.add((Path(here) / "conftest.py").relative_to(root).as_posix())
+    return sorted(found)
 
 
 def manifest_files(repo):
@@ -319,8 +369,10 @@ def direct_script(cmd):
 
 def lock_problems(contract):
     """Plain problems when a contract's check or confirmation runs files Factory cannot lock (red team 4,
-    item 3): a check_cmd that is not a direct project file needs action.check_files, and a confirm_cmd that
-    is not one needs evidence.confirm_files, naming every project file the command runs."""
+    item 3): a check_cmd that is not a direct project file needs action.check_dir (red team 6, H2: a
+    check_files list alone may leave out a helper, so it is kept only for a command that runs one project file
+    directly), and a confirm_cmd that is not one needs evidence.confirm_files, naming every project file the
+    command runs."""
     if not isinstance(contract, dict):
         return []
     goal = contract.get("goal") if isinstance(contract.get("goal"), str) else "a contract"
@@ -329,7 +381,7 @@ def lock_problems(contract):
     out = []
     for cmd, files, field in ((action.get("check_cmd"), action.get("check_files"), "action.check_files"),
                               (evidence.get("confirm_cmd"), evidence.get("confirm_files"), "evidence.confirm_files")):
-        if not cmd or direct_script(cmd) or _file_list(files):
+        if not cmd or direct_script(cmd):
             continue
         if field == "action.check_files" and check_dir_of(contract):
             continue  # red team 5, O-H2: the whole check folder is locked
@@ -337,9 +389,12 @@ def lock_problems(contract):
         if field == "action.check_files":
             out.append('%s: the command %s does not name the project file it runs, so Factory cannot lock what '
                        'judges the goal. Name the folder that holds the whole check (its runner, its tests and '
-                       'their helpers) in "action.check_dir" (recommended), or list every project file it runs '
-                       '(the test runner script, the test files, the Makefile for make) in "action.check_files"; '
-                       'they are locked with the tests.' % (goal, json.dumps(shown[:120])))
+                       'their helpers) in "action.check_dir"; every file in it is locked with the tests. A list '
+                       'in "action.check_files" is not enough for such a command, because a helper left off it '
+                       'is not locked; check_files is kept only for a command that runs one project file '
+                       'directly.' % (goal, json.dumps(shown[:120])))
+            continue
+        if _file_list(files):
             continue
         out.append('%s: the command %s does not name the project file it runs, so Factory cannot lock what '
                    'judges the goal. List every project file it runs (the test runner script, the test files, '
@@ -402,6 +457,13 @@ def check_one(contract):
                 _text(f) and not os.path.isabs(f) and ".." not in Path(f).parts for f in files)):
             bad('"subject.files" must list the files (inside the project) that make this goal work, for example '
                 '["price.py"]')
+        dirs = subject.get("output_dirs")
+        if dirs is not None and (not isinstance(dirs, list) or not dirs or not all(
+                _folder(d) and ".git" not in Path(d.strip()).parts for d in dirs)):
+            bad('"subject.output_dirs" must list project folders (paths inside the project, no "..", not the '
+                'project itself, not .git) where the install, build or setup step leaves dependency or build '
+                'output, for example ["vendor", "web/dist"]; %s are always allowed'
+                % ", ".join(DEFAULT_OUTPUT_DIRS))
         ready = subject.get("ready")
         if subject.get("start_cmd"):
             if not isinstance(ready, dict) or not (ready.get("url") or ready.get("cmd")):
@@ -601,9 +663,10 @@ def contract_files(contract, repo):
             name = Path(name[2:] if name.startswith("./") else name).as_posix()
             if name not in out:
                 out.append(name)
-    # red team 5, O-H2: every file of the check folder, and the project's dependency manifests and lockfiles
+    # red team 5, O-H2: every file of the check folder, and the project's dependency manifests and lockfiles;
+    # red team 6, H2: and the test runner's settings files (pytest.ini, conftest.py, jest.config.js, ...)
     folder = check_dir_of(contract)
-    extra = (folder_files(repo, folder) if folder else []) + manifest_files(repo)
+    extra = (folder_files(repo, folder) if folder else []) + manifest_files(repo) + runner_config_files(repo)
     for name in extra:
         if name not in out:
             out.append(name)

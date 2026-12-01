@@ -313,6 +313,9 @@ def _manifest_files(manifest):
     junit = manifest.get("junit") or {}
     if junit.get("file"):
         files.append((junit["file"], junit.get("sha256"), "junit report"))
+    output = manifest.get("setup_output") or {}
+    if output.get("file"):
+        files.append((output["file"], output.get("sha256"), "setup output"))
     return files
 
 
@@ -410,6 +413,68 @@ def inside_folder(path, folder):
     return real == top or real.startswith(top.rstrip(os.sep) + os.sep)
 
 
+def _disk_entry(path):
+    """(kind, executable, sha256 or link target) of one path, never following a link."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            return ("link", False, os.readlink(path))
+        except OSError:
+            return ("link", False, None)
+    if not stat.S_ISREG(info.st_mode):
+        return ("other", False, stat.S_IFMT(info.st_mode))
+    try:
+        digest = _sha_file(path)
+    except OSError:
+        digest = None
+    return ("file", bool(info.st_mode & stat.S_IXUSR), digest)
+
+
+def disk_state(top, skip_git=False):
+    """{relative path: _disk_entry} for every file and link under `top` (links are not followed). With
+    skip_git, the top-level .git (the copy's link to its history) is left out; it is compared on its own."""
+    top = str(top)
+    out = {}
+    for here, dirs, files in os.walk(top):
+        names = list(files)
+        keep = []
+        for name in dirs:
+            if os.path.islink(os.path.join(here, name)):
+                names.append(name)
+            elif not (skip_git and here == top and name == ".git"):
+                keep.append(name)
+        dirs[:] = keep
+        for name in names:
+            if skip_git and here == top and name == ".git":
+                continue
+            path = os.path.join(here, name)
+            out[os.path.relpath(path, top).replace(os.sep, "/")] = _disk_entry(path)
+    return out
+
+
+def in_output_dirs(name, dirs):
+    """True when the project path `name` is inside one of the output folders (contracts.output_dirs_of)."""
+    parts = name.split("/")
+    for folder in dirs:
+        if "/" not in folder:
+            if folder in parts[:-1]:
+                return True
+        elif name.startswith(folder + "/"):
+            return True
+    return False
+
+
+def startup_hook(name):
+    """True for a file in a run's HOME that Python or Node loads by itself at start-up: a .pth file,
+    sitecustomize.py or usercustomize.py anywhere, or anything in ~/.node_modules or ~/.node_libraries."""
+    parts = name.split("/")
+    return (parts[-1].endswith(".pth") or parts[-1] in ("sitecustomize.py", "usercustomize.py")
+            or parts[0] in (".node_modules", ".node_libraries"))
+
+
 def _cmd_and_timeout(value, default):
     if isinstance(value, dict):
         timeout = value.get("timeout_s")
@@ -478,6 +543,9 @@ class _Run(object):
         self.background = []
         self.protected = []
         self.setup_refused = None
+        self.setup_output = None
+        self.setup_output_file = None
+        self.trusted = {}
         self.box = None
 
     # -- folders and environment -------------------------------------------
@@ -806,15 +874,15 @@ class _Run(object):
     def refuse_changed_check_dir(self):
         """Red team 5, O-H2: the check folder (action.check_dir) in the commit under test must be the project's
         own, file for file, apart from the piece's own test files (locked when written). A file the work added
-        to it or changed in it could be imported by the check, so Factory does not run the check."""
-        from contracts import check_dir_of
-        folder = check_dir_of(self.contract)
-        if not folder:
-            return
+        to it, changed in it or removed from it changes what the check runs, so Factory does not run the check.
+        Red team 6, H2: both sides are compared (a removal is caught), and the test runner's settings files
+        anywhere in the project (pytest.ini, conftest.py, jest.config.js, package.json, ...) are held the same way."""
+        from contracts import check_dir_of, is_runner_config
 
-        def listing(repo, rev):
-            done = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "-z", "--full-tree", rev, "--",
-                                   folder], capture_output=True, text=True, timeout=120)
+        def listing(repo, rev, folder=None):
+            args = ["git", "-C", str(repo), "ls-tree", "-r", "-z", "--full-tree", rev]
+            done = subprocess.run(args + (["--", folder] if folder else []), capture_output=True, text=True,
+                                  timeout=120)
             out = {}
             for entry in done.stdout.split("\0"):
                 if "\t" in entry:
@@ -822,29 +890,103 @@ class _Run(object):
                     out[name] = meta
             return out
 
-        ours = listing(self.repo, self.commit)
-        project = listing(self.repo, "HEAD")
         allowed = set(self.protected)
-        changed = sorted(name for name, meta in ours.items() if project.get(name) != meta and name not in allowed)
-        if changed:
-            shown = ", ".join(changed[:5]) + (" and %d more" % (len(changed) - 5) if len(changed) > 5 else "")
-            raise RunProblem("the work added or changed files in the check folder %s (%s), which holds the whole "
-                             "check and is locked; the check could run them, so Factory did not run it"
-                             % (folder, shown))
+
+        def changed(ours, project):
+            return sorted(name for name in set(ours) | set(project)
+                          if ours.get(name) != project.get(name) and name not in allowed)
+
+        def shown(names):
+            return ", ".join(names[:5]) + (" and %d more" % (len(names) - 5) if len(names) > 5 else "")
+
+        folder = check_dir_of(self.contract)
+        if folder:
+            moved = changed(listing(self.repo, self.commit, folder), listing(self.repo, "HEAD", folder))
+            if moved:
+                raise RunProblem("the work added, changed or removed files in the check folder %s (%s), which holds "
+                                 "the whole check and is locked; the check would not be the owner's, so Factory did "
+                                 "not run it" % (folder, shown(moved)))
+        ours = {k: v for k, v in listing(self.repo, self.commit).items() if is_runner_config(k)}
+        project = {k: v for k, v in listing(self.repo, "HEAD").items() if is_runner_config(k)}
+        moved = changed(ours, project)
+        if moved:
+            raise RunProblem("the work added, changed or removed the test runner's settings files (%s), which decide "
+                             "which tests run and are locked with the tests, so Factory did not run the check"
+                             % shown(moved))
+
+    # red team 6, C2: after the install, build and setup steps the copy is compared file by file with what
+    # Factory itself read before them: the list of tracked files from the project's own git (never the copy's
+    # .git, which a step could point elsewhere) and every file's sha256, mode and link target. A tracked file
+    # changed, re-moded or removed, a changed link to git, a new file outside the dependency and build output
+    # folders, or a Python start-up file in the run's HOME stops the run. What the steps left inside the output
+    # folders and in HOME is part of what is tested, is never merged, and is sealed by manifest in the evidence.
+
+    def trusted_files(self):
+        """{path: git mode} of the tested tree, read from the project's own repository."""
+        done = subprocess.run(["git", "-C", str(self.repo), "ls-tree", "-r", "-z", "--full-tree", self.tested_tree],
+                              capture_output=True, text=True, timeout=300)
+        if done.returncode != 0:
+            raise RunProblem("Factory could not list the files of the commit under test (%s)"
+                             % (done.stderr or "").strip()[:200])
+        out = {}
+        for entry in done.stdout.split("\0"):
+            if "\t" in entry:
+                meta, name = entry.split("\t", 1)
+                out[name] = meta.split()[0]
+        return out
+
+    def git_link(self):
+        """What the copy's .git is (a small file naming the git folder, for a worktree): kind and content."""
+        return _disk_entry(str(self.copy / ".git"))
 
     def setup_snapshot(self):
-        import copies
-        return copies.install_snapshot(self.copy, self.protected_files())
+        self.trusted = self.trusted_files()
+        state = disk_state(self.copy, skip_git=True)
+        missing = sorted(n for n, mode in self.trusted.items() if mode != "160000" and n not in state)
+        if missing:
+            raise RunProblem("the fresh copy does not hold every file of the commit (%s)" % ", ".join(missing[:5]))
+        return {"copy": state, "git": self.git_link(), "home": disk_state(self.root / "home")}
+
+    def setup_changes(self, snapshot):
+        """(refused [(path, why)], output {path: sha256}, home {path: sha256}) since `snapshot`."""
+        from contracts import output_dirs_of
+        dirs = output_dirs_of(self.contract)
+        protected = []
+        for entry in self.protected_files():
+            entry = str(entry).replace("\\", "/").rstrip("/")
+            protected.append(entry[2:] if entry.startswith("./") else entry)
+        now = disk_state(self.copy, skip_git=True)
+        before = snapshot["copy"]
+        refused = []
+        if self.git_link() != snapshot["git"]:
+            refused.append((".git", "the copy's link to its git history"))
+        output = {}
+        for name in sorted(set(before) | set(now)):
+            if before.get(name) == now.get(name):
+                continue
+            if name in before:
+                refused.append((name, "a file git tracks" if name in self.trusted else "a file there before setup"))
+            elif any(name == p or name.startswith(p + "/") for p in protected if p):
+                refused.append((name, "a file the piece owns, a test or a file its checks run"))
+            elif in_output_dirs(name, dirs):
+                output[name] = now[name][-1]
+            else:
+                refused.append((name, "a new file outside the dependency and build output folders"))
+        home_before = snapshot["home"]
+        home = {}
+        for name, entry in sorted(disk_state(self.root / "home").items()):
+            if home_before.get(name) == entry:
+                continue
+            if startup_hook(name):
+                refused.append(("~/" + name, "a Python or Node start-up file in the run's own HOME"))
+            else:
+                home[name] = entry[-1]
+        self.setup_output = {"dirs": dirs, "files": output, "home_files": home}
+        return refused
 
     def refuse_setup_changes(self, snapshot, what):
-        """Stop the run when a setup step changed project files, by the same rule as a piece's install."""
-        import copies
-        refused, _made = copies.install_changes(self.copy, snapshot)
-        if not refused:
-            now = self.tracked_tree()
-            if now != self.tested_tree:
-                refused = [(name, "a file git tracks") for name in self.tree_changes(self.tested_tree, now)] or [
-                    ("the tracked files", "a file git tracks")]
+        """Stop the run when a setup step changed project files or left code outside the output folders."""
+        refused = self.setup_changes(snapshot)
         if refused:
             shown = ", ".join("%s (%s)" % (name, why) for name, why in refused[:5])
             more = " and %d more" % (len(refused) - 5) if len(refused) > 5 else ""
@@ -852,29 +994,6 @@ class _Run(object):
             raise RunProblem("the %s changed project files, not only installed packages or build output: %s%s. "
                              "Factory would then test code that is not the recorded commit and not what merges, "
                              "so it did not run the check" % (what, shown, more))
-
-    def tracked_tree(self):
-        """The git tree of the copy's tracked files as they are on disk now (content, mode, removals), made
-        with a separate index so the copy's own index is left alone."""
-        index = self.root / ("index-" + secrets.token_hex(6))
-        env = dict(os.environ, GIT_INDEX_FILE=str(index))
-        try:
-            for args in (("read-tree", self.tested_tree), ("add", "-u", "--", "."), ("write-tree",)):
-                done = subprocess.run(["git", "-C", str(self.copy)] + list(args), capture_output=True, text=True,
-                                      timeout=300, env=env)
-                if done.returncode != 0:
-                    raise RunProblem("Factory could not read the copy's files after setup (%s)" % (
-                        (done.stderr or "").strip()[:200]))
-            return done.stdout.strip() or None
-        finally:
-            try:
-                index.unlink()
-            except OSError:
-                pass
-
-    def tree_changes(self, old, new):
-        done = _git(self.copy, "diff-tree", "-r", "--name-only", "-z", old, new)
-        return [x for x in done.stdout.split("\0") if x]
 
     def execute(self, candidate, mutation, infra_check):
         from contracts import check_one
@@ -916,7 +1035,9 @@ class _Run(object):
             self.must_pass("setup", state["setup_cmd"], state.get("timeout_s") or DEFAULT_TIMEOUTS["setup"],
                            "setup step")
             self.refuse_setup_changes(snapshot, "setup step")
-        self.tested_tree = self.tracked_tree()
+        if self.setup_output is None:
+            self.setup_changes(snapshot)  # no setup step: the (empty) output is still written down
+        # tested_tree stays the tree Factory read before setup: every tracked file was found unchanged
         if subject.get("start_cmd"):
             began = time.time()
             proc = self.launch("start", subject["start_cmd"], self.env())
@@ -973,6 +1094,17 @@ class _Run(object):
                     handle.write(lib.redact(text))
                 item[stream + "_file"] = "%s/%s" % (self.evidence_rel, name)
                 item[stream + "_sha256"] = _sha_file(target)
+        if self.setup_output is not None:
+            listing = {"dirs": self.setup_output["dirs"],
+                       "files": [{"path": k, "sha256": v} for k, v in sorted(self.setup_output["files"].items())],
+                       "home_files": [{"path": k, "sha256": v}
+                                      for k, v in sorted(self.setup_output["home_files"].items())]}
+            target = self.evidence / "setup-output.json"
+            with open(str(target), "x", encoding="utf-8") as handle:
+                handle.write(json.dumps(listing, indent=1, sort_keys=True) + "\n")
+            self.setup_output_file = {"file": "%s/setup-output.json" % self.evidence_rel, "sha256": _sha_file(target),
+                                      "dirs": listing["dirs"], "files": len(listing["files"]),
+                                      "home_files": len(listing["home_files"])}
         data = getattr(self, "report_bytes", None)
         if data is not None and len(data) <= JUNIT_MAX_BYTES:
             target = self.evidence / "junit.xml"
@@ -997,6 +1129,7 @@ class _Run(object):
             "contract_sha256": contract_hash(self.contract) if isinstance(self.contract, dict) else None,
             "contract": self.contract, "check_cmd": (action or {}).get("check_cmd"),
             "commit": self.commit, "source_tree": self.tree, "tested_tree": self.tested_tree,
+            "setup_output": self.setup_output_file,
             "lockfiles": self.lockfiles, "settings": getattr(self, "settings_print", {
                 "install_cmd": self.settings.get("install_cmd"), "run_as": self.run_as}),
             "mutation": self.mutation, "port": self.port, "fresh": self.fresh,

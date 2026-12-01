@@ -39,6 +39,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -149,7 +150,21 @@ def _family(span):
 
 def sealed_record(build_dir):
     """The text of a build's record when every line is sealed and the chain holds; raises RecordNotTrusted
-    with a plain message otherwise. Read only: it never makes a record key."""
+    with a plain message otherwise. Read only: it never makes a record key. Sealed lines after the anchor are
+    read again a few times first (an append writes its lines, then the anchor), as lib._walk_record does."""
+    for _attempt in range(lib.ANCHOR_RETRIES - 1):
+        try:
+            return _sealed_record_once(build_dir)
+        except _OnlyAfterAnchor:
+            time.sleep(0.05)
+    return _sealed_record_once(build_dir, last=True)
+
+
+class _OnlyAfterAnchor(Exception):
+    pass
+
+
+def _sealed_record_once(build_dir, last=False):
     build_dir = Path(build_dir)
     name = "%s/%s" % (build_dir.parent.name, build_dir.name)
     try:
@@ -186,8 +201,10 @@ def sealed_record(build_dir):
         kept.append(text)
     if key:
         # the anchor kept outside the build folder: lines removed from the end are found too (red team 5, S-H2)
-        why = lib._anchor_finding(build_dir, seals)
+        why, extra = lib._anchor_finding(build_dir, seals)
         if why:
+            if extra and not problems and not last:
+                raise _OnlyAfterAnchor()
             problems.append(why.split(": ", 1)[-1])
     if problems:
         more = " (and %d more)" % (len(problems) - 1) if len(problems) > 1 else ""
@@ -630,7 +647,23 @@ def verified_message(build_dir, name):
         raise MessageNotTrusted("factory: report: the outbox message %s was changed after Factory wrote it (its "
                                 "fingerprint is not the one on the record). Nothing was shown; do not send it. "
                                 "Write it again with factory report --for owner --message." % rel)
+    # red team 6, H6: the facts the message was written from must still be the facts now. A later failed check,
+    # a reopened call or a changed result makes its words false, so it is not shown.
+    sealed = line.get("facts_sha256")
+    if not isinstance(sealed, str) or not sealed:
+        raise MessageNotTrusted("factory: report: the record line for %s holds no fingerprint of the facts the "
+                                "message was written from, so Factory cannot tell they still hold. Nothing was "
+                                "shown. Write it again with factory report --for owner --message." % rel)
+    if not hmac.compare_digest(facts_fingerprint(facts(build_dir)), sealed):
+        raise MessageNotTrusted("factory: report: the facts changed since this message was written (%s), so what "
+                                "it says may no longer be true. Nothing was shown; do not send it. Write a new one "
+                                "with factory report --for owner --message." % rel)
     return data.decode("utf-8", "replace")
+
+
+def facts_fingerprint(data):
+    """The sha256 of the canonical facts (sorted keys): sealed on each owner_message line."""
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _outbox_name(build_dir):
@@ -707,7 +740,7 @@ def main(argv=None):
         target = _outbox_name(build.dir)
         with open(str(target), "x", encoding="utf-8") as stream:
             stream.write(message)
-        facts_hash = hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
+        facts_hash = facts_fingerprint(data)
         stamp = lib.now()
         lib.append(build.dir, {"kind": "owner_message", "actor": "kit", "status": "done", "start": stamp,
                                "end": stamp, "file": "outbox/" + target.name, "generated": True,

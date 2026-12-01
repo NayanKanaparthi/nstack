@@ -233,10 +233,10 @@
     {
       "id": "owner-messages-from-outbox",
       "status": "on trust",
-      "text": "Messages to the owner are sent only from the outbox, which holds only messages Factory wrote with `factory report --for owner --message`.",
+      "text": "Messages to the owner are sent only from the outbox, after `factory report --show-message` checked each one.",
       "claims": [
         "Send the owner only messages from the outbox.",
-        "Nothing else writes to the outbox, and the orchestrator sends the owner only messages from it."
+        "Code that runs outside the sandbox could still put a file there, and the orchestrator sends the owner only messages from it, read with `--show-message`."
       ]
     },
     {
@@ -262,7 +262,7 @@
     {
       "id": "check-files-complete",
       "status": "on trust",
-      "text": "A contract's `action.check_files` and `evidence.confirm_files` list every project file its commands run. Factory cannot tell whether the list is complete; a file left off it is not locked.",
+      "text": "A contract's `action.check_files` (for a command that runs one project file directly) and `evidence.confirm_files` list every project file its commands run. Factory cannot tell whether the list is complete; a file left off it is not locked.",
       "claims": [
         "Factory cannot tell whether a `check_files` list is complete; a file left off it is not locked."
       ]
@@ -910,10 +910,10 @@
         "test_a_message_that_matches_the_facts_goes_to_the_outbox"
       ],
       "claims": [
-        "Only messages made this way reach the outbox.",
         "It refuses the draft, one plain line per problem, when",
         "The facts come only from sealed lines: when any line of the record is not sealed, was changed, or the chain of seals is broken, the report computes nothing and refuses with one plain message naming the first bad line.",
-        "Each flag is computed by code from the sealed record."
+        "Each flag is computed by code from the sealed record.",
+        "Factory itself writes only messages made this way to the outbox."
       ]
     },
     {
@@ -1008,7 +1008,8 @@
         "An install that adds, changes or removes a tracked file, a file a piece owns, a test, or a file a check runs stops the piece.",
         "An install may only add files git does not track (for example `node_modules/` or `.venv/`); those are left out of the files the contract runs test and out of the merge, and the merge is compared with the tested tree over every changed path.",
         "An install that changes the project's own files stops the piece.",
-        "An install may only add files git does not track, such as installed packages, and those are never tested as the work or merged."
+        "In a piece's own copy an install may only add files git does not track (for example `node_modules/` or `.venv/`); those are left out of the merge, and the merge is compared with the tested tree over every changed path.",
+        "In a piece's own copy an install may only add files git does not track, such as installed packages, and those are never taken as the piece's work or merged."
       ]
     },
     {
@@ -1020,10 +1021,18 @@
         "test_contracts_check_refuses_check_files_that_a_piece_owns",
         "test_a_confirm_command_that_runs_a_module_needs_confirm_files",
         "test_the_named_check_files_are_locked_and_a_builder_that_changes_one_stops_the_piece",
-        "test_an_indirect_check_with_check_dir_is_whole_and_without_either_list_is_refused"
+        "test_an_indirect_check_with_check_dir_is_whole_and_without_either_list_is_refused",
+        "test_an_indirect_check_with_only_check_files_is_refused",
+        "test_control_check_files_stay_allowed_for_a_direct_file_command",
+        "test_the_runners_settings_files_are_locked_with_the_tests",
+        "test_a_file_the_work_removes_from_the_check_folder_stops_the_contract_run",
+        "test_a_runner_settings_file_the_work_adds_stops_the_contract_run",
+        "test_control_work_that_changes_only_the_code_passes"
       ],
       "claims": [
-        "When a command does not run a project file directly (`python3 -m ...`, `npm test`, `make check`, `pytest`), the contract must name `action.check_dir` or `action.check_files` (and `evidence.confirm_files` for `confirm_cmd`); `factory contracts check`, approval and the gate refuse without them."
+        "Every file in the check folder is locked, no piece may own anything in it, and a contract run compares the folder in the work with the project's on both sides, so work that added, changed or removed a file in it, other than the piece's own test files, is refused.",
+        "The test runner's settings files (pytest.ini, setup.cfg, tox.ini, every conftest.py, jest, vitest and playwright config files, .mocharc files and package.json with its scripts) are locked with the tests the same way, and a contract run refuses work that added, changed or removed one.",
+        "`factory contracts check`, approval and the gate refuse without them, and `action.check_files` alone is accepted only for a command that runs one project file directly."
       ]
     },
     {
@@ -1037,13 +1046,21 @@
         "test_an_install_that_changes_a_tracked_files_mode_stops_the_run",
         "test_a_mode_change_on_a_file_the_break_already_changed_stops_the_run",
         "test_an_install_that_adds_a_file_to_the_tests_folder_stops_the_run",
-        "test_control_install_output_git_does_not_track_is_allowed_and_tested_tree_is_the_commit"
+        "test_control_install_output_git_does_not_track_is_allowed_and_tested_tree_is_the_commit",
+        "test_a_setup_that_points_the_copys_git_link_at_a_clean_shadow_cannot_hide_a_fixed_file",
+        "test_a_module_shadow_the_install_adds_next_to_the_check_is_refused",
+        "test_a_root_sitecustomize_the_install_adds_is_refused",
+        "test_a_python_start_up_file_the_install_puts_in_the_runs_home_is_refused",
+        "test_control_output_in_default_and_declared_folders_passes_and_is_sealed_by_manifest",
+        "test_output_dirs_must_be_folders_inside_the_project"
       ],
       "claims": [
-        "In each contract run, Factory takes git's state right before the install; an install, build or setup step that changes, removes or re-modes a file git tracks, or touches an owned, test, check or confirm file, stops the run, and the tested files are recorded after the last of those steps.",
         "Each contract run checks its own install, build and setup steps by the same rule: a change, removal or mode change of a tracked file, or a change to an owned, test, check or confirm file, stops that run with a plain reason.",
         "Factory takes git's state right before the install; an install, build or setup step that changes, removes or re-modes a file git tracks, or touches an owned, test, check or confirm file, stops the run as \"Couldn't tell\" with a plain reason that names the files, and the tested tree is recorded after the last setup step.",
-        "In each contract run the install, build and setup steps follow the same rule, so the tested tree is the recorded commit's tree."
+        "In each contract run Factory reads the commit's file list from the project's own git, never from the copy's `.git`, and hashes every file before the install; after each install, build and setup step every tracked file must be unchanged (content, mode, link), the copy's link to git unchanged, every new file inside a dependency or build output folder (node_modules, .venv, venv, dist, build, __pycache__ and target at any depth, plus the contract's `subject.output_dirs`), and no Python or Node start-up file (a .pth file, sitecustomize.py, usercustomize.py, ~/.node_modules) left in the run's own HOME, or the run stops, so the tracked files tested are the recorded commit's.",
+        "In each contract run, Factory reads the commit's file list from the project's own git (never the copy's `.git`) and hashes every file before the install; an install, build or setup step that changes, removes or re-modes a tracked file, changes the copy's link to git, touches an owned, test, check or confirm file, adds a file outside the dependency and build output folders (node_modules, .venv, venv, dist, build, __pycache__, target, and the contract's `subject.output_dirs`), or leaves a Python or Node start-up file in the run's own HOME stops the run.",
+        "Dependency and build output in those folders is part of what was tested but is not merged: Factory records it by manifest, the path and sha256 of every file, in the run's sealed evidence.",
+        "The dependency and build output in those folders, and what the steps left in the run's HOME, are part of what was tested but are not merged: Factory records them by manifest, the path and sha256 of every file, in `setup-output.json` in the run's evidence, sealed through the run's manifest."
       ]
     },
     {
@@ -1058,7 +1075,6 @@
         "test_no_piece_may_own_anything_in_the_check_folder"
       ],
       "claims": [
-        "Every file in it is locked, no piece may own anything in it, and a contract run refuses work that added or changed a file in it, other than the piece's own test files.",
         "The project's dependency manifests and lockfiles (package.json, package-lock.json, pnpm-lock.yaml, yarn.lock, requirements*.txt, pyproject.toml, poetry.lock, Pipfile.lock, go.mod, go.sum, Gemfile.lock) are locked with the check."
       ]
     },
@@ -1098,16 +1114,16 @@
       "claims": [
         "Agents and project commands cannot read or change the Factory home: the build folders, the record and its key, the seals, the outbox and your machine settings.",
         "Agents and project commands cannot read the gateway's key files or your private folders (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.claude`, `~/.codex`, your keychains, browser profiles and the rest of the `sandbox.private` list).",
-        "An agent's own program may read only the files it needs to sign in, and never write the files that hold its settings or standing instructions.",
         "Agents and project commands can write only in the folder they work in (a piece's own copy, or the folder a contract run made) and their own temporary folders.",
-        "Project commands cannot reach the internet: only this computer, never Factory's own ports, and the hosts you approve, over https through Factory's proxy.",
         "Nothing inside the sandbox can stop or signal Factory or your other programs.",
         "So an agent cannot read the record key, add a sealed line to the record, approve a contract with `factory contracts approve`, or edit a message in the outbox, and a project check cannot read the build folder or the gateway's key.",
         "Agents cannot read or change the Factory home or the build folder, so never ask an agent to run `factory` commands; you run them.",
-        "With the sandbox on (the default on macOS), every agent and project command runs inside it and cannot read or write the Factory home, so it cannot reach the record key, the record, the outbox or `factory contracts approve`.",
-        "On macOS every agent run (`factory run`, the driver's builders, test writers and checkers, reviewers, the researcher, summaries) and every project command (installs, builds, piece checks, `factory step tests.*`, the fast tests, and every command of a contract run: install, build, setup, start, ready, check and confirm) starts inside `/usr/bin/sandbox-exec` with rules Factory writes for that one command (`scripts/sandbox.py`).",
-        "Project commands: no reading or writing of the Factory home, the build folder, the gateway's key files or the private folders; writing only in the run's own folder (its copy, HOME, TMPDIR, data and results); outbound network only to this computer, never ports 4242 and 7878, plus the approved hosts over https through Factory's proxy (`HTTPS_PROXY`); no signals to programs outside the sandbox.",
-        "Agents: the same denials, except the exact files their own program needs to sign in; writing only in the folder they work in and their own temporary folder; network open except ports 4242 and 7878; no signals outside."
+        "Agents: the same denials, except the exact files their own program needs to sign in; writing only in the folder they work in and their own temporary folder; network open except ports 4242 and 7878; no signals outside.",
+        "An agent's own program may read the files it needs to sign in, and never write the files that hold its settings or standing instructions.",
+        "Project commands cannot reach the internet: only this computer, never ports 4242 and 7878, and the hosts you approve, over https through Factory's proxy.",
+        "On macOS every agent run (`factory run`, the driver's builders, test writers and checkers, reviewers, the researcher, summaries) and the project commands Factory runs for pieces and contract runs (installs, builds, piece checks, `factory step tests.*`, the fast tests, and every command of a contract run: install, build, setup, start, ready, check and confirm) start inside `/usr/bin/sandbox-exec` with rules Factory writes for that one command (`scripts/sandbox.py`).",
+        "Project commands: no reading or writing of the Factory home, the build folder, the gateway's key files or the private folders; writing only in the run's own folder (its copy, HOME, TMPDIR, data and results); outbound network only to this computer, never ports 4242 and 7878 (other ports here, including the gateways and proxies of other runs, stay reachable), plus the approved hosts over https through Factory's proxy (`HTTPS_PROXY`); no signals to programs outside the sandbox.",
+        "With the sandbox on (the default on macOS), every agent and every project command Factory runs for pieces and contract runs runs inside it and cannot read or write the Factory home, so it cannot reach the record key, the record, the outbox or `factory contracts approve`."
       ]
     },
     {
@@ -1147,11 +1163,14 @@
       "tests": [
         "test_the_message_factory_wrote_is_shown",
         "test_a_changed_message_is_refused_right_before_use",
-        "test_a_message_with_no_sealed_line_is_refused"
+        "test_a_message_with_no_sealed_line_is_refused",
+        "test_a_message_whose_facts_changed_after_it_was_written_is_refused",
+        "test_control_the_message_is_shown_while_its_facts_hold",
+        "test_a_message_line_without_a_facts_fingerprint_is_refused"
       ],
       "claims": [
-        "Read each one right before sending with `factory report --show-message <file>`: it prints the message only when its fingerprint is still the one on its sealed record line, and refuses a message changed after Factory wrote it.",
-        "It prints the message only when every line of the record is sealed, the chain and its anchor are whole, and the file's fingerprint is the one on its sealed `owner_message` line; a message changed after Factory wrote it, or one no sealed line names, is refused and nothing is printed."
+        "Read each one right before sending with `factory report --show-message <file>`: it prints the message only when its fingerprint is still the one on its sealed record line and the facts it was written from still hold, and refuses a message changed after Factory wrote it or one whose facts changed since (a later failed check, a reopened call, a changed result).",
+        "It prints the message only when every line of the record is sealed, the chain and its anchor are whole, the file's fingerprint is the one on its sealed `owner_message` line, and the facts recomputed now have the fingerprint that line sealed (`facts_sha256`); a message changed after Factory wrote it, one no sealed line names, or one whose facts changed since it was written (\"the facts changed since this message was written\") is refused and nothing is printed."
       ]
     },
     {
@@ -1161,10 +1180,13 @@
       "tests": [
         "test_the_anchor_lives_outside_the_build_folder_and_follows_every_append",
         "test_removing_the_last_lines_of_the_record_is_found",
-        "test_a_missing_anchor_is_found"
+        "test_a_missing_anchor_is_found",
+        "test_a_sealed_line_added_after_the_anchor_is_a_finding",
+        "test_an_append_whose_anchor_cannot_be_written_fails_and_leaves_no_unanchored_line"
       ],
       "claims": [
-        "Reading the record checks it, so lines removed from the end of the record are found, and the owner report refuses such a record."
+        "The record's anchor: every append updates, under the record's lock, the number of sealed lines and the last seal in `<Factory home>/anchors/<project>/<build>.json`, outside the build folder; when the anchor cannot be written the append fails loudly and its line is taken back out, so no line is left unanchored.",
+        "Reading the record requires exactly that many sealed lines ending in that seal: lines removed from the end, and sealed lines added after the anchor (by someone holding the record key but not the anchor), are findings, the owner report refuses such a record, and Factory adds nothing more to it."
       ]
     },
     {
