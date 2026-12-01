@@ -16,7 +16,7 @@ The interface Phase B calls
 ---------------------------
     survey(files, root, exclude=(), keep_print=False) -> {"candidates", "skipped", "files"}
     generate(files, root, seed, limit=8, exclude=(), keep_print=False) -> [mutant, ...]
-    make_control(files, root, seed, exclude=()) -> mutant (a harmless comment line) or None
+    make_control(files, root, seed, exclude=()) -> mutant (a harmless no-op line) or None
     custom_mutant(root, file, line, after, description, operator="custom") -> mutant
     make_copy(root) -> Path      mark_copy(path)      remove_copy(path)
     apply(mutant, copy_root) -> {"file", "sha256_before", "sha256_after", "needs_rebuild": True}
@@ -2009,8 +2009,52 @@ def custom_mutant(root, file, line, after, description, operator="custom"):
             "language": LANGUAGES.get(Path(rel).suffix.lower()), "sha256": _sha256(data)}
 
 
+# Red team 4, item 8: the control changes an executable statement area, not only a comment, so a check that
+# compares the source text (with comments and blank lines taken out) fails the control. Each is a statement
+# that does nothing: a module-level name nobody uses, an expression with no effect, or a stray semicolon.
+_NO_OP = {
+    "python": "_factory_control_%s = None",
+    "javascript": "void 0;",
+    "typescript": "void 0;",
+    "go": "var _ = 0",
+    "ruby": "nil",
+    "java": ";",
+}
+
+
+def _ends_cleanly(text, language):
+    """True when a new statement can follow the end of the file: every bracket closed outside strings and
+    comments, the last line not continued, and (Ruby) no __END__ data section."""
+    mask = code_mask(text, language)
+    depth = 0
+    for ch, kind in zip(text, mask):
+        if kind != CODE:
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth < 0:
+                return False
+    if depth:
+        return False
+    if mask and mask[-1] == STRING:
+        return False  # the file ends inside a string
+    code_lines = [ln for ln in text.split("\n") if ln.strip()]
+    if code_lines and code_lines[-1].rstrip().endswith("\\"):
+        return False
+    if language == "ruby" and re.search(r"^__END__\s*$", text, re.M):
+        return False
+    return True
+
+
 def make_control(files, root, seed, exclude=()):
-    """The unrelated control: one comment line added at the end of an owned file. It must still pass."""
+    """The unrelated control: one line added at the end of an owned file, which the check must still pass.
+
+    The line is a statement that does nothing (_NO_OP) with a comment after it, so the code itself changes
+    and a check that only compares the source text fails the control (red team 4, item 8). When the end of
+    the file is not a safe place for a statement (an open bracket, a continued line, a Ruby __END__), the
+    control is a comment line only, and says so ("comment_only")."""
     usable = [(rel, path) for rel, path, status, _ in _owned_files(files, root, exclude) if status == "used"]
     if not usable:
         return None
@@ -2024,14 +2068,24 @@ def make_control(files, root, seed, exclude=()):
         index -= 1
     language = LANGUAGES[Path(rel).suffix.lower()]
     mark = "#" if language in ("python", "ruby") else "//"
-    comment = "%s factory control: a harmless change %08x" % (mark, rng.getrandbits(32))
+    tag = "%08x" % rng.getrandbits(32)
+    comment = "%s factory control: a harmless change %s" % (mark, tag)
+    statement = _NO_OP.get(language) if _ends_cleanly(text, language) else None
+    if statement:
+        line = (statement % tag if "%s" in statement else statement) + "  " + comment
+        what = "add one line that does nothing (%s) at the end" % (statement % tag if "%s" in statement else statement)
+    else:
+        line = comment
+        what = "add one comment line at the end (the end of this file is no place for a statement)"
     before = lines[index]
-    after = before + "\n" + comment
-    return {"id": _mutant_id(rel, index + 1, 1, "control", after), "file": rel, "line": index + 1, "column": 1,
-            "operator": "control", "before": before, "after": after,
-            "description": "%s: add one comment line at the end (a harmless change the check must still pass)"
-                           % rel,
-            "language": language, "sha256": _sha256(data)}
+    after = before + "\n" + line
+    out = {"id": _mutant_id(rel, index + 1, 1, "control", after), "file": rel, "line": index + 1, "column": 1,
+           "operator": "control", "before": before, "after": after,
+           "description": "%s: %s (a harmless change the check must still pass)" % (rel, what),
+           "language": language, "sha256": _sha256(data)}
+    if not statement:
+        out["comment_only"] = True
+    return out
 
 
 # ---------------------------------------------------------------------------

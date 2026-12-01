@@ -284,11 +284,26 @@ def _keep_copy(build_dir, sha, data):
             stream.write(data)
 
 
-def _record_index(build_dir):
-    """{span_id: (first line index, closing line index or None, merged span)} in record order."""
+def _sealed_record(build_dir):
+    """(sealed lines in record order, plain findings). Red team 4, item 2: a lock change may rest only on
+    lines whose seal holds, and on a record where no line was changed, removed or typed by hand. Without a
+    record key nothing can be checked, so that is a finding too."""
     lib = _lib()
+    walked = lib._walk_record(build_dir)
+    if walked is None:
+        return [], ["the record cannot be checked (it or its key is missing)"]
+    lines = [line for _number, line, ok, _why in walked if ok]
+    findings = [why for _number, _line, _ok, why in walked if why]
+    return lines, findings
+
+
+def _record_index(build_dir, lines=None):
+    """{span_id: (first line index, closing line index or None, merged span)} in record order, built from
+    sealed lines only (red team 4, item 2): a hand-typed line can never authorize a lock change."""
+    if lines is None:
+        lines = _sealed_record(build_dir)[0]
     found = {}
-    for index, line in enumerate(lib.raw_lines(build_dir)):
+    for index, line in enumerate(lines):
         span_id = line.get("span_id")
         if not isinstance(span_id, str):
             continue
@@ -418,9 +433,15 @@ def cmd_change(args):
     if sha == line["sha256"]:
         _refuse("%s is the same as when it was locked, so there is nothing to change." % rel,
                 "lock change with no change")
-    index = _record_index(build_dir)
+    sealed, findings = _sealed_record(build_dir)
+    if findings:
+        _refuse("the record has lines that were changed, removed or typed by hand (%s), so it cannot show who "
+                "ruled the test wrong. %s" % ("; ".join(findings[:3]) + (" and %d more" % (len(findings) - 3)
+                                                                         if len(findings) > 3 else ""), CHANGE_HOW),
+                "lock change on a tampered record")
+    index = _record_index(build_dir, sealed)
     lock_at = None
-    for position, raw in enumerate(lib.raw_lines(build_dir)):
+    for position, raw in enumerate(sealed):
         if raw.get("kind") == HAND_KIND and raw.get("span_id") == line.get("span_id"):
             lock_at = position
     ruling = _call_span(index, args.ruling, lambda actor: actor == "planner")

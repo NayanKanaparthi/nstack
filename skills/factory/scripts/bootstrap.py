@@ -161,20 +161,32 @@ def read_results(output):
     return passed, failed
 
 
-def _run_shell(command, cwd, limit):
-    process = subprocess.Popen(command, shell=True, cwd=str(cwd), stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               start_new_session=True)
+def _short_env(build_dir, extra=None):
+    """(folders, environment) for a project command: the contract runner's short environment with a fresh
+    HOME and TMPDIR outside the build folder, never the owner's whole environment (red team 4, item 4)."""
+    copies = importlib.import_module("copies")
+    folders = copies.command_folder(build_dir, prefix="factory-hand-")
+    return folders, copies.project_env(folders, extra)
+
+
+def _run_shell(command, cwd, limit, build_dir=None):
+    folders, env = _short_env(build_dir)
     try:
-        out, _err = process.communicate(timeout=limit)
-        return process.returncode, out.decode("utf-8", "replace")
-    except subprocess.TimeoutExpired:
+        process = subprocess.Popen(command, shell=True, cwd=str(cwd), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   start_new_session=True, env=env)
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        out, _err = process.communicate()
-        return 124, out.decode("utf-8", "replace") + "\n(the check ran over %d seconds and was stopped)" % limit
+            out, _err = process.communicate(timeout=limit)
+            return process.returncode, out.decode("utf-8", "replace")
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            out, _err = process.communicate()
+            return 124, out.decode("utf-8", "replace") + "\n(the check ran over %d seconds and was stopped)" % limit
+    finally:
+        importlib.import_module("copies").drop_folder(folders)
 
 
 def cmd_run_check(argv):
@@ -195,7 +207,7 @@ def cmd_run_check(argv):
     if not node["check_cmd"]:
         raise lib.FactoryError(lib.EXIT.MISSING, "factory: bootstrap: piece %s has no check_cmd" % args.piece,
                                "piece without check_cmd")
-    code, output = _run_shell(node["check_cmd"], cwd, 1800)
+    code, output = _run_shell(node["check_cmd"], cwd, 1800, build.dir)
     passed, failed = read_results(output)
     wanted = set(node["criteria"])
     if wanted:

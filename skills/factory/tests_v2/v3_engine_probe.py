@@ -14,7 +14,12 @@ Instructions: {"build": "project/id", "piece": "P1",
   "gate": true|false (run the real contract gate),
   "tamper": {path: text} written after the gate (before the merge),
   "approve_hash": "computed" | null | "<hex>" (the content hash on the approved verdict),
-  "action": "merge" | "guard"}
+  "action": "merge" | "guard" | "none",
+  "prepare": true (red team 4: the real prepare_copy, so the project's install_cmd runs in the copy, after
+             "files" are written and before the gate),
+  "piece_check": true (red team 4: the piece's own check, the way the loop runs it, after "prepare"),
+  "drop_paths": [path, ...] (red team 4: left out of the files handed to the merge),
+  "links": {path: target} (red team 4: symbolic links made in the work copy with "files")}
 Prints one JSON object: gate (ok, goals), content_hash, guard (the merge guard's answer), merged
 (the merge lines the driver wrote), verdicts (the verdict lines the driver wrote).
 """
@@ -44,12 +49,21 @@ def main(path):
         target = Path(worktree) / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
+    for relative, where in (steps.get("links") or {}).items():
+        target = Path(worktree) / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(where, str(target))
     names = sorted(set(plan.get("owns_files") or []) | set(plan.get("test_files") or []))
     try:
         content_hash = loop.files_hash(worktree, names)
     except OSError:
         content_hash = None  # the piece's files are not written (a merge guard question only)
     out = {"content_hash": content_hash}
+    if steps.get("prepare"):
+        out["prepare"] = hooks.prepare_copy(piece, "start")
+        out["install_output"] = getattr(hooks, "install_output", lambda _piece: None)(piece)
+    if steps.get("piece_check"):
+        out["piece_check"] = workspace._LoopHooks(hooks, piece, plan).run_check(piece, 1)
     if steps.get("gate"):
         gate = hooks.contract_gate(piece, 1, content_hash)
         out["gate"] = {"ok": gate.get("ok"), "goals": {g: v.get("result") for g, v in gate["goals"].items()},
@@ -64,8 +78,9 @@ def main(path):
                rubric_pass=list(plan.get("criteria") or []), rubric_fail=[], content_hash=approved)
     if steps.get("action") == "guard":
         out["guard"] = driver.proof_problem(piece)
-    else:
-        paths = list(hooks.changed_paths(piece, worktree))
+    elif steps.get("action") != "none":
+        paths = [p for p in hooks.changed_paths(piece, worktree) if p not in (steps.get("drop_paths") or [])]
+        out["paths"] = paths
         driver.merge_and_test(piece, worktree, paths)
     out["merged"] = [x for x in driver.new if x.get("kind") == "merge"]
     out["verdicts"] = [x for x in driver.new if x.get("kind") == "verdict"]

@@ -385,6 +385,26 @@ def check_run_as(user):
     return True, "Factory can run the project as the user %s." % user
 
 
+def project_env(home, tmp, extra=None):
+    """The environment of every project command Factory runs (red team 4, item 4): contract runs, piece
+    checks, installs and the fast tests. A short allowlist of the owner's variables (ENV_KEEP), a fresh
+    HOME and TMPDIR, and only the extra values Factory names. Never the owner's full environment, so no
+    keys, no FACTORY_HOME and no build name reach project code or package scripts."""
+    env = {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
+    env.setdefault("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+    for key, value in (extra or {}).items():
+        env[str(key)] = str(value)
+    tmp = str(tmp)
+    env.update({"HOME": str(home), "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp})
+    return env
+
+
+def inside_folder(path, folder):
+    """True when `path` (followed through links) is `folder` or inside it."""
+    real, top = os.path.realpath(str(path)), os.path.realpath(str(folder))
+    return real == top or real.startswith(top.rstrip(os.sep) + os.sep)
+
+
 def _cmd_and_timeout(value, default):
     if isinstance(value, dict):
         timeout = value.get("timeout_s")
@@ -456,6 +476,9 @@ class _Run(object):
 
     def make_folders(self):
         self.root = Path(tempfile.mkdtemp(prefix="factory-run-", dir=str(self.work_root) if self.work_root else None))
+        if inside_folder(self.root, self.build_dir):
+            raise RunProblem("the run's own folder %s is inside the build folder, which holds the record and its "
+                             "key, so Factory will not run the check" % self.root)
         for name in ("home", "tmp", "data", "logs"):
             (self.root / name).mkdir()
         results = self.root / ("results-" + secrets.token_hex(6))
@@ -475,13 +498,8 @@ class _Run(object):
                     os.chmod(target, os.stat(target).st_mode | 0o666)
 
     def env(self, results=False):
-        env = {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
-        env.setdefault("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        for key, value in self.env_extra.items():
-            env[str(key)] = str(value)
-        tmp = str(self.root / "tmp")
-        env.update({"HOME": str(self.root / "home"), "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp,
-                    "FACTORY_RUN_ID": self.run_id, "FACTORY_FRESH": self.fresh,
+        env = project_env(self.root / "home", self.root / "tmp", self.env_extra)
+        env.update({"FACTORY_RUN_ID": self.run_id, "FACTORY_FRESH": self.fresh,
                     "FACTORY_PORT": str(self.port), "FACTORY_DATA": str(self.root / "data")})
         if results:
             env["FACTORY_RESULTS"] = str(self.results)

@@ -3,26 +3,35 @@
 
 Three things the driver needs in every piece copy, kept here so workspace.py stays small:
 
-- results: the piece's check gets FACTORY_RESULTS (a path outside the copy). When the check writes a
-  JUnit XML report there, runner.read_junit reads it and loop.goals_from_junit decides each goal.
-  No report there: the older result lines decide (Python unittest's "... ok").
+- results: the piece's check gets FACTORY_RESULTS, a path in a fresh temporary folder outside the copy
+  and outside the build folder. When the check writes a JUnit XML report there, runner.read_junit
+  reads it and loop.goals_from_junit decides each goal. No report there: the older result lines
+  decide (Python unittest's "... ok").
 - packages: the project's `install_cmd` (the same setting the contract runner uses) runs in each
   new copy before the tests-first step, with a time limit, and again when the package files change.
-  What it adds that git does not ignore (node_modules/, .venv/) is never taken as the piece's work.
+  An install may only add files git does not track (node_modules/, .venv/), and those are never taken
+  as the piece's work, tested or merged. An install that changes a tracked file, or any file the piece
+  owns, its tests, or a file its checks run, stops the piece (red team 4, item 1).
+- every project command here (piece checks, installs, the fast tests) gets the contract runner's short
+  environment (runner.project_env) with a fresh HOME and TMPDIR, never the owner's full environment,
+  and is refused when a project file links into the build folder or the command names it (item 4).
 - the latest finished work: before the tests-first step and before every round, a copy that does not
   hold the project's latest integrated commit is brought up to it (a fast-forward, or a merge when the
   copy has saved commits of its own). Files changed on both sides stop the piece with a question.
 
-Python 3.9 standard library only. Nothing here deletes a file.
+Python 3.9 standard library only. Nothing here deletes a project file; only the temporary folders made
+here for one command are removed.
 """
 
 import hashlib
 import importlib
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -42,11 +51,73 @@ def _git(repo, *args):
 # results in any language
 # ---------------------------------------------------------------------------
 
+class OutsideProblem(OSError):
+    """A project command would reach into the build folder (which holds the record and its key)."""
+
+
+def command_folder(build_dir, prefix="factory-cmd-"):
+    """A fresh temporary folder for one project command: {"root", "home", "tmp", "results"}. It is
+    outside the build folder (OutsideProblem otherwise). The caller removes it with drop_folder."""
+    runner = importlib.import_module("runner")
+    root = Path(tempfile.mkdtemp(prefix=prefix))
+    if build_dir is not None and runner.inside_folder(root, build_dir):
+        os.rmdir(str(root))
+        raise OutsideProblem("the temporary folder %s is inside the build folder" % root)
+    folders = {"root": root}
+    for name in ("home", "tmp"):
+        folders[name] = root / name
+        folders[name].mkdir()
+    results = root / ("results-" + secrets.token_hex(6))
+    results.mkdir()
+    folders["results"] = results / "junit.xml"
+    return folders
+
+
+def drop_folder(folders):
+    """Remove a folder made by command_folder (only such a folder)."""
+    root = (folders or {}).get("root")
+    if root is not None and Path(root).name.startswith("factory-"):
+        shutil.rmtree(str(root), ignore_errors=True)
+
+
 def results_path(build_dir, piece, round_number):
-    """A fresh report path for one check run, in the build folder (outside every copy)."""
-    folder = Path(build_dir) / "results" / str(piece) / ("round-%s-%s" % (round_number, secrets.token_hex(4)))
-    folder.mkdir(parents=True, exist_ok=True)
-    return folder / "junit.xml"
+    """A fresh report path for one check run: in a new temporary folder, outside every copy and outside
+    the build folder (red team 4, item 4)."""
+    return command_folder(build_dir, prefix="factory-results-")["results"]
+
+
+def project_env(folders, extra=None):
+    """The contract runner's environment for a project command (runner.project_env)."""
+    runner = importlib.import_module("runner")
+    return runner.project_env(folders["home"], folders["tmp"], extra)
+
+
+def build_folder_problem(folder, build_dir, cmds=()):
+    """A plain reason when a project command must not run because of the build folder, else None: a file
+    in the copy is a link that leads into the build folder (outside the copy itself), or a command names a
+    path inside it. Same rule as the contract runner (runner._Run.refuse_links_into_build)."""
+    if build_dir is None:
+        return None
+    runner = importlib.import_module("runner")
+    build = os.path.realpath(str(build_dir))
+    copy = os.path.realpath(str(folder))
+    for text in cmds:
+        words = text if isinstance(text, list) else [text]
+        for word in words:
+            if isinstance(word, str) and (build in word or str(build_dir) in word):
+                return ("a command names a path inside the build folder, which holds the record and its key, "
+                        "so Factory will not run it")
+    for top, dirs, files in os.walk(copy):
+        dirs[:] = [d for d in dirs if not (d == ".git" and top == copy)]
+        for name in list(dirs) + files:
+            path = os.path.join(top, name)
+            if not os.path.islink(path):
+                continue
+            target = os.path.realpath(path)
+            if runner.inside_folder(target, build) and not runner.inside_folder(target, copy):
+                return ("the project file %s points into the build folder, which holds the record and its key, "
+                        "so Factory will not run the command" % os.path.relpath(path, copy))
+    return None
 
 
 def read_results(path, criteria):
@@ -162,22 +233,62 @@ def install_inputs(worktree, cmd):
 
 def _status(worktree):
     """{path: sha256 or None} for what git shows as changed or not tracked (folders collapsed)."""
+    return {name: sha for name, (_code, sha) in _status_codes(worktree).items()}
+
+
+def _status_codes(worktree):
+    """{path: (git's two-letter status, sha256 or None)} for what git shows as changed or not tracked."""
     done = _git(worktree, "status", "--porcelain", "--untracked-files=normal")
     out = {}
     for line in done.stdout.splitlines():
         if len(line) > 3:
             name = line[3:].split(" -> ")[-1].strip('"')
-            out[name] = _sha(Path(worktree) / name)
+            out[name] = (line[:2], _sha(Path(worktree) / name))
     return out
+
+
+def _tracked(worktree):
+    """Every path git tracks in the copy: its index and its last commit."""
+    names = set()
+    for args in (("ls-files", "-z", "--cached"), ("ls-tree", "-r", "-z", "--name-only", "HEAD")):
+        done = subprocess.run(["git", "-C", str(worktree)] + list(args), capture_output=True, timeout=120)
+        if done.returncode == 0:
+            names.update(x.decode("utf-8", "replace") for x in done.stdout.split(b"\0") if x)
+    return names
 
 
 def _sha(path):
     try:
         if path.is_file() and not path.is_symlink():
             return hashlib.sha256(path.read_bytes()).hexdigest()
+        if path.is_symlink():
+            return "link:" + os.readlink(str(path))
     except OSError:
         pass
     return None
+
+
+def _protected_state(worktree, protected):
+    """{path: sha256 or None} for every protected file (owned, test and check files), read from the disk
+    whether git tracks, ignores or does not know it. A folder entry covers every file inside it."""
+    root = Path(worktree)
+    out = {}
+    for entry in protected or []:
+        entry = str(entry).replace("\\", "/")
+        if entry.startswith("./"):
+            entry = entry[2:]
+        entry = entry.rstrip("/")
+        if not entry or entry.startswith("/") or ".." in entry.split("/"):
+            continue
+        target = root / entry
+        if target.is_dir() and not target.is_symlink():
+            for top, dirs, files in os.walk(str(target)):
+                for name in files:
+                    path = Path(top) / name
+                    out[path.relative_to(root).as_posix()] = _sha(path)
+        else:
+            out[entry] = _sha(target)
+    return out
 
 
 def _stop_group(proc):
@@ -193,33 +304,85 @@ def _stop_group(proc):
             continue
 
 
-def run_install(worktree, cmd, timeout):
-    """Run the install command in the copy. Returns {"exit_code", "timed_out", "output", "seconds",
-    "made"}; "made" lists what the install added or changed that git does not ignore."""
-    before = _status(worktree)
+def run_install(worktree, cmd, timeout, protected=None, build_dir=None):
+    """Run the install command in the copy, with the contract runner's short environment and a fresh HOME
+    and TMPDIR outside the build folder (red team 4, item 4). Returns {"exit_code", "timed_out", "output",
+    "seconds", "made", "refused"}: "made" lists what the install added that git does not track; "refused"
+    lists (path, why) for every tracked file and every protected file (`protected`: the piece's owned,
+    test and check files) the install added, changed or removed (red team 4, item 1). An install may only
+    make untracked or ignored dependency output."""
+    problem = build_folder_problem(worktree, build_dir, [cmd])
+    if problem:
+        return {"exit_code": 126, "timed_out": False, "output": "Factory refused the install: " + problem,
+                "seconds": 0.0, "made": {}, "refused": [], "outside": problem}
+    before = _status_codes(worktree)
+    guarded = _protected_state(worktree, protected)
+    try:
+        folders = command_folder(build_dir, prefix="factory-install-")
+    except OutsideProblem as exc:
+        return {"exit_code": 126, "timed_out": False, "output": "Factory refused the install: %s" % exc,
+                "seconds": 0.0, "made": {}, "refused": [], "outside": str(exc)}
     began = time.time()
     timed_out = False
     try:
-        proc = subprocess.Popen(cmd, shell=isinstance(cmd, str), cwd=str(worktree), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                start_new_session=True)
-    except OSError as exc:
-        return {"exit_code": 127, "timed_out": False, "output": str(exc), "seconds": 0.0, "made": {}}
-    try:
-        output, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _stop_group(proc)
         try:
-            output, _ = proc.communicate(timeout=5)
-        except (subprocess.TimeoutExpired, ValueError):
-            output = ""
-    else:
-        _stop_group(proc)  # anything the install left running in its group
-    after = _status(worktree)
-    made = {name: sha for name, sha in after.items() if before.get(name, "absent") != sha}
+            proc = subprocess.Popen(cmd, shell=isinstance(cmd, str), cwd=str(worktree), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                    start_new_session=True, env=project_env(folders))
+        except OSError as exc:
+            return {"exit_code": 127, "timed_out": False, "output": str(exc), "seconds": 0.0, "made": {},
+                    "refused": []}
+        try:
+            output, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _stop_group(proc)
+            try:
+                output, _ = proc.communicate(timeout=5)
+            except (subprocess.TimeoutExpired, ValueError):
+                output = ""
+        else:
+            _stop_group(proc)  # anything the install left running in its group
+    finally:
+        drop_folder(folders)
+    after = _status_codes(worktree)
+    changed = sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
+    tracked = _tracked(worktree)
+    refused = []
+    for name in changed:
+        inside = [t for t in tracked if t == name.rstrip("/") or t.startswith(name.rstrip("/") + "/")]
+        if inside or (after.get(name) or before.get(name) or ("??", None))[0] != "??":
+            refused.append((name, "a file git tracks"))
+    now = _protected_state(worktree, protected)
+    for name in sorted(set(guarded) | set(now)):
+        if guarded.get(name) != now.get(name) and not any(r[0] == name for r in refused):
+            refused.append((name, "a file the piece owns, a test or a file its checks run"))
+    made = {}
+    for name in changed:
+        if name in after and after[name][0] == "??" and not any(r[0] == name for r in refused):
+            made[name] = after[name][1]
     return {"exit_code": proc.returncode, "timed_out": timed_out, "output": output or "",
-            "seconds": round(time.time() - began, 3), "made": made}
+            "seconds": round(time.time() - began, 3), "made": made, "refused": refused}
+
+
+def install_changed_problem(plain_name, cmd, result):
+    """The stop for an install that changed project files, not only dependency output (red team 4, item 1)."""
+    text = cmd if isinstance(cmd, str) else " ".join(str(x) for x in cmd)
+    shown = _names(["%s (%s)" % (name, why) for name, why in result.get("refused") or []])
+    why = ("The install step (%s) changed project files in the piece's copy: %s. An install may only add "
+           "files git does not track, such as installed packages, so Factory would test files it does not "
+           "merge" % (text, shown))
+    question = ("%s stopped because the project's install step changed the project's own files, not only "
+                "the installed packages. Fix the install command in the settings, then give it more tries."
+                % plain_name)
+    return {"reason": "install_changed_files", "why": why, "question": question}
+
+
+def install_outside_problem(plain_name, result):
+    why = result.get("outside") or "the install would reach into the build folder"
+    question = ("%s stopped because a project file or the install command points into Factory's own build "
+                "folder. Remove that link or path, then give it more tries." % plain_name)
+    return {"reason": "build_folder_link", "why": "Factory refused the install: %s" % why, "question": question}
 
 
 def install_problem(plain_name, cmd, result):
@@ -239,19 +402,34 @@ def install_problem(plain_name, cmd, result):
     return {"reason": "install_failed", "why": why, "question": question}
 
 
-def install_for_tests(cfg, folder):
+def install_for_tests(cfg, folder, build_dir=None):
     """Install the project's packages in the merge candidate before the fast tests. None when there is
     no install_cmd or it worked; else a plain line saying why the fast tests could not run."""
     cmd, timeout = install_setting(cfg)
     if not cmd:
         return None
-    result = run_install(folder, cmd, timeout)
+    result = run_install(folder, cmd, timeout, build_dir=build_dir)
+    if result.get("outside"):
+        return "Factory refused the install in the merge copy: %s, so the fast tests did not run." % result["outside"]
+    if result["refused"]:
+        return ("The install step changed project files in the merge copy (%s), not only installed packages, "
+                "so the fast tests did not run." % _names([name for name, _why in result["refused"]]))
     if result["exit_code"] == 0 and not result["timed_out"]:
         return None
     tail = "\n".join((result["output"] or "").strip().splitlines()[-INSTALL_TAIL:])
     what = ("ran past its time limit of %s seconds" % timeout if result["timed_out"]
             else "failed with exit %s" % result["exit_code"])
     return "%s\nThe install step %s in the merge copy, so the fast tests did not run." % (tail, what)
+
+
+def install_output(made, worktree):
+    """The entries of `made` that still count as install output (every folder, and files nobody has
+    changed since the install): left out of the tested files and the merge alike."""
+    out = []
+    for entry, sha in sorted((made or {}).items()):
+        if entry.endswith("/") or (sha is not None and _sha(Path(worktree) / entry) == sha):
+            out.append(entry)
+    return out
 
 
 def made_by_install(made, worktree, name):

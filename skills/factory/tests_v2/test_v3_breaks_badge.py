@@ -142,7 +142,7 @@ class ApplyRevertControl(unittest.TestCase):
             with self.assertRaises(mutate.BreakError):
                 mutate.apply(mutant, copy)
 
-    def test_control_is_a_harmless_comment_in_an_owned_file(self):
+    def test_control_is_a_harmless_no_op_line_in_an_owned_file(self):
         control = mutate.make_control(["pricing.py", "tests"], self.root, seed="c")
         self.assertEqual(control["operator"], "control")
         self.assertEqual(control["file"], "pricing.py")
@@ -155,7 +155,8 @@ class ApplyRevertControl(unittest.TestCase):
         self.assertNotEqual(changed, original)
         extra = [line for line in changed.splitlines() if line not in original.splitlines()]
         self.assertEqual(len(extra), 1)
-        self.assertTrue(extra[0].startswith("# "), extra)
+        # red team 4, item 8: a statement that does nothing, then a comment (not only a comment)
+        self.assertTrue(extra[0].startswith("_factory_control_") and "# factory control" in extra[0], extra)
         result = support.python_check("tests.test_pricing")(copy)
         self.assertEqual(result["result"], "pass", "(f) the control change passes on a good check")
         mutate.revert(control, copy)
@@ -169,7 +170,7 @@ class ApplyRevertControl(unittest.TestCase):
         marks = {"a.js": "//", "b.go": "//", "c.rb": "#", "D.java": "//", "e.ts": "//"}
         for rel, mark in marks.items():
             control = mutate.make_control([rel], root, seed="k")
-            self.assertTrue(control["after"].splitlines()[-1].startswith(mark + " "), control)
+            self.assertIn(mark + " factory control", control["after"].splitlines()[-1], control)
 
 
 if __name__ == "__main__":

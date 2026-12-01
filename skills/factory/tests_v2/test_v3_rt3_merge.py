@@ -120,9 +120,11 @@ class FailClosed(Base):
         self.digest = contracts.contract_hash(sup.price_contract())
 
     def result(self, **fields):
+        # the tree the piece's untouched copy holds: a result must name the tree it tested (red team 4)
+        tree = sup.git(self.p.repo, "rev-parse", "HEAD^{tree}").stdout.strip()
         line = {"kind": "goal_result", "goal": "G1.1", "piece": "P1", "node": "P1", "result": "passed",
                 "badges": [], "counts": {}, "content_hash": "a" * 64, "contract_sha256": self.digest,
-                "start": lib.now()}
+                "tested_tree": tree, "start": lib.now()}
         line.update(fields)
         for key in [k for k, v in line.items() if v is None]:
             line.pop(key)

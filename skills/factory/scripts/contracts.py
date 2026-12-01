@@ -207,6 +207,85 @@ def _cmd(value):
     return _text(value) or (isinstance(value, list) and bool(value) and all(isinstance(x, str) for x in value))
 
 
+def _file_list(value):
+    return (isinstance(value, list) and bool(value) and all(
+        _text(f) and not os.path.isabs(f) and ".." not in Path(f).parts and not f.endswith("/")
+        and not any(ch in f for ch in "*?[") for f in value))
+
+
+# Programs that run a script file named after them (python3 checks/run.py). Anything else (npm test, make,
+# pytest, python3 -m ..., a shell line with ; or |) runs files Factory cannot see in the command.
+_INTERPRETERS = re.compile(r"^(python[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|sh|bash|zsh|dash)$")
+_SHELL_JOIN = re.compile(r"[;&|`<>]|\$\(")
+_RUN_OTHER_CODE = ("-m", "-c", "-e", "--eval", "-r", "--require", "--import", "--loader", "-p", "--print",
+                   "--test", "run", "test", "x")
+
+
+def direct_script(cmd):
+    """The project file a command runs directly (`checks/run.py` for `python3 checks/run.py x`, or
+    `./check.sh` for `./check.sh`), or None when the command runs other code: a module (-m), a package
+    script (npm test), a make target, a tool such as pytest, an absolute program, or a shell line joining
+    several commands (red team 4, item 3)."""
+    if isinstance(cmd, str):
+        if _SHELL_JOIN.search(cmd):
+            return None
+        try:
+            words = shlex.split(cmd)
+        except ValueError:
+            return None
+    elif isinstance(cmd, list) and all(isinstance(w, str) for w in cmd):
+        words = list(cmd)
+    else:
+        return None
+    while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+        words = words[1:]  # VAR=value before the program
+    if not words:
+        return None
+
+    def project_path(word):
+        if not word or os.path.isabs(word) or word.startswith("-") or "$" in word:
+            return None
+        rel = Path(word[2:] if word.startswith("./") else word)
+        if ".." in rel.parts or not rel.parts or ("/" not in word and "." not in rel.name):
+            return None  # a word that does not look like a file (a test name, a value)
+        return rel.as_posix()
+
+    program = words[0]
+    if "/" in program:
+        return project_path(program) if not os.path.isabs(program) else None
+    if not _INTERPRETERS.match(program):
+        return None
+    for word in words[1:]:
+        if word in _RUN_OTHER_CODE or any(word.startswith(flag + "=") for flag in _RUN_OTHER_CODE if flag.startswith("--")):
+            return None
+        if word.startswith("-"):
+            continue
+        return project_path(word)
+    return None
+
+
+def lock_problems(contract):
+    """Plain problems when a contract's check or confirmation runs files Factory cannot lock (red team 4,
+    item 3): a check_cmd that is not a direct project file needs action.check_files, and a confirm_cmd that
+    is not one needs evidence.confirm_files, naming every project file the command runs."""
+    if not isinstance(contract, dict):
+        return []
+    goal = contract.get("goal") if isinstance(contract.get("goal"), str) else "a contract"
+    action = contract.get("action") if isinstance(contract.get("action"), dict) else {}
+    evidence = contract.get("evidence") if isinstance(contract.get("evidence"), dict) else {}
+    out = []
+    for cmd, files, field in ((action.get("check_cmd"), action.get("check_files"), "action.check_files"),
+                              (evidence.get("confirm_cmd"), evidence.get("confirm_files"), "evidence.confirm_files")):
+        if not cmd or direct_script(cmd) or _file_list(files):
+            continue
+        shown = cmd if isinstance(cmd, str) else " ".join(str(x) for x in cmd)
+        out.append('%s: the command %s does not name the project file it runs, so Factory cannot lock what '
+                   'judges the goal. List every project file it runs (the test runner script, the test files, '
+                   'package.json for npm, the Makefile for make) in "%s"; they are locked with the tests.'
+                   % (goal, json.dumps(shown[:120]), field))
+    return out
+
+
 def check_one(contract):
     """Plain problems with one contract (an empty list when it is whole)."""
     goal = contract.get("goal") if isinstance(contract, dict) else None
@@ -290,6 +369,9 @@ def check_one(contract):
             bad('"action.fresh_input_note" must say why no fresh input is used each run')
         if action.get("timeout_s") is not None and not _is_pos(action["timeout_s"]):
             bad('"action.timeout_s" must be a positive number')
+        if action.get("check_files") is not None and not _file_list(action["check_files"]):
+            bad('"action.check_files" must list project files (paths inside the project, no folders or "..") '
+                'that the check runs, for example ["checks/run.py", "tests/test_export.py"]')
     expect = contract.get("expect")
     if not isinstance(expect, dict):
         bad('"expect" must be an object with "must" and "must_not" lists')
@@ -340,6 +422,9 @@ def check_one(contract):
                 bad('"evidence.confirm_expect" must give the exact output the confirm_cmd must print')
         if evidence.get("timeout_s") is not None and not _is_pos(evidence["timeout_s"]):
             bad('"evidence.timeout_s" must be a positive number')
+        if evidence.get("confirm_files") is not None and not _file_list(evidence["confirm_files"]):
+            bad('"evidence.confirm_files" must list project files (paths inside the project, no folders or "..") '
+                'that the confirm_cmd runs')
     review = contract.get("kind_of_review")
     if review is not None and review not in REVIEW_KINDS:
         bad('"kind_of_review" must be null or one of %s' % ", ".join(REVIEW_KINDS))
@@ -360,7 +445,10 @@ def check_contracts(data, criteria=None, pieces=None, repo=None):
         return out + ['%s: "contracts" must be a list with one contract per goal' % FILE_NAME]
     seen = []
     for item in items:
-        out.extend(check_one(item))
+        problems = check_one(item)
+        out.extend(problems)
+        if not problems:
+            out.extend(lock_problems(item))
         goal = item.get("goal") if isinstance(item, dict) else None
         if isinstance(goal, str):
             if goal in seen:
@@ -418,7 +506,9 @@ def command_files(cmd, repo):
 
 
 def contract_files(contract, repo):
-    """The project files the goal's check and its separate confirmation run (locked with the tests)."""
+    """The project files the goal's check and its separate confirmation run (locked with the tests): the
+    files the commands name, the script a command runs directly, and action.check_files and
+    evidence.confirm_files."""
     if not isinstance(contract, dict):
         return []
     action = contract.get("action") if isinstance(contract.get("action"), dict) else {}
@@ -426,6 +516,15 @@ def contract_files(contract, repo):
     out = []
     for cmd in (action.get("check_cmd"), evidence.get("confirm_cmd")):
         for name in command_files(cmd, repo):
+            if name not in out:
+                out.append(name)
+        script = direct_script(cmd)
+        if script and script not in out:
+            out.append(script)
+    # red team 4, item 3: the files the owner names for an indirect check (npm test, python3 -m ..., make)
+    for files in (action.get("check_files"), evidence.get("confirm_files")):
+        for name in files if _file_list(files) else []:
+            name = Path(name[2:] if name.startswith("./") else name).as_posix()
             if name not in out:
                 out.append(name)
     return sorted(out)

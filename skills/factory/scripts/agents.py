@@ -605,13 +605,21 @@ def _execute(build, spec, finalize=None):
     interrupted = None
     launch_error = None
     code = None
+    folders = None
     try:
         try:
             feed = input_text is not None and not spec.get("input_as_arg")
             command = spec["shell"] if spec.get("shell") is not None else (
                 argv + [input_text] if spec.get("input_as_arg") and input_text is not None else argv)
+            env = None
+            if spec.get("project_env"):
+                # the project's tests get the contract runner's short environment with a fresh HOME and
+                # TMPDIR outside the build folder, never the owner's whole environment (red team 4, item 4)
+                copies = importlib.import_module("copies")
+                folders = copies.command_folder(build.dir, prefix="factory-step-")
+                env = copies.project_env(folders)
             process = subprocess.Popen(
-                command, shell=spec.get("shell") is not None, cwd=spec.get("cwd"),
+                command, shell=spec.get("shell") is not None, cwd=spec.get("cwd"), env=env,
                 stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         except FileNotFoundError:
@@ -646,6 +654,8 @@ def _execute(build, spec, finalize=None):
                 capture.finish(process)
     finally:
         state["armed"] = False
+        if folders is not None:
+            importlib.import_module("copies").drop_folder(folders)
         for signum, handler in saved.items():
             try:
                 signal.signal(signum, handler)
@@ -1049,6 +1059,7 @@ def cmd_step(argv):
     return _execute(build, {
         "release_gate": release_gate,
         "kind": "command", "actor": "orchestrator", "step": args.name, "shell": command,
+        "project_env": args.name.startswith("tests."),
         "timeout": float(timeout), "cwd": str(cwd), "next_step": args.next_step,
         "plain": args.plain if args.plain is not None else (
             entry.get("plain") if isinstance(entry.get("plain"), str) else None)}, finalize)

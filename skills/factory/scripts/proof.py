@@ -22,8 +22,8 @@ A piece may be approved and merged only when every goal it owns passed or was wa
 Interface for the engine:
     block_reason(build_dir, folder, goals, settings, plain_name=None) -> None or {"reason", "question"}
     run_gate(ctx) -> {"ok", "stop", "question", "goals", "passed", "failed", "sent_back", "summary", ...}
-    candidate_commit(worktree) -> (commit, tree)
-    proof_problem(build_dir, node, goals, content_hash) -> None or a plain reason (the merge guard)
+    candidate_commit(worktree, install_output=None) -> (commit, tree)
+    proof_problem(build_dir, node, goals, content_hash, folder, tree) -> None or a plain reason (the merge guard)
     goal_board(build_dir, repo=None) -> the board's goal rows and build summary
 
 Record lines written here (SPEC 7): `contract_run` (one per run, with node and gate) and `goal_result`
@@ -62,7 +62,7 @@ OPERATOR_PLAIN = {
     "comparison": "a comparison turned around", "boolean": "true and false swapped",
     "logic": "an and swapped with an or", "arithmetic": "a plus, minus, times or divide swapped",
     "number": "a number changed", "negate-if": "a condition turned around",
-    "delete-line": "a line removed", "control": "a harmless comment added", "custom": "a change by hand",
+    "delete-line": "a line removed", "control": "a harmless line that does nothing added", "custom": "a change by hand",
     "return-value": "an empty value returned", "string": "a piece of text changed",
     "regex": "a text pattern changed", "chain-call": "one call in a chain removed",
     "argument-swap": "two arguments swapped", "index": "an index moved by one", "slice": "a slice bound moved",
@@ -225,6 +225,10 @@ def block_reason(build_dir, folder, goals, settings, plain_name=None):
         for goal in goals:
             if states[goal]["state"] != "approved":
                 continue
+            unlocked = contracts_mod.lock_problems(states[goal]["contract"])
+            if unlocked:  # red team 4, item 3: never run a check whose files Factory cannot lock
+                problems.extend(unlocked)
+                kinds.add("unlocked")
             for service in _services_of(states[goal]["contract"]):
                 if service not in declared:
                     problems.append("%s: the contract uses the service %s, which factory.json does not declare "
@@ -247,6 +251,9 @@ def block_reason(build_dir, folder, goals, settings, plain_name=None):
     elif "limit" in kinds:
         question = ("%s cannot start because you have not set a limit on real calls to outside services. "
                     "Approve the contracts again with a limit." % name)
+    elif "unlocked" in kinds:
+        question = ("%s cannot start because one of its checks runs files that are not named in its contract, "
+                    "so they cannot be locked. Name them in the contract, then approve it again." % name)
     elif "service" in kinds:
         question = ("%s cannot start because its checks use an outside service the settings do not name. "
                     "Add it to the settings, or change the checks." % name)
@@ -271,11 +278,16 @@ _JUNK = (":(exclude)**/__pycache__/**", ":(exclude)**/*.pyc", ":(exclude)**/.DS_
          ":(exclude).factory-break-copy")
 
 
-def candidate_commit(worktree):
+def candidate_commit(worktree, install_output=None):
     """(commit, tree) holding every file of the work copy as it is now, on top of its HEAD.
 
+    `install_output`: what the project's install step added that git does not track (node_modules/, ...).
+    It is left out, so the tested tree holds only the piece's work, exactly what a merge can take (red team
+    4, item 1); every contract run installs the packages again in its own fresh copy.
     Uses a temporary index, so the work copy, its index and its branch do not change."""
     worktree = str(worktree)
+    left_out = tuple(":(exclude,literal)%s" % str(entry).rstrip("/") for entry in install_output or []
+                     if str(entry).rstrip("/"))
     with tempfile.TemporaryDirectory(prefix="factory-gate-index-") as tmp:
         env = dict(os.environ, GIT_INDEX_FILE=os.path.join(tmp, "index"))
         env.pop("GIT_DIR", None)
@@ -287,7 +299,7 @@ def candidate_commit(worktree):
         head = git("rev-parse", "--verify", "HEAD")
         if head.returncode != 0:
             raise GateProblem("the piece's copy has no commit to start from")
-        steps = [("read-tree", "HEAD"), ("add", "-A", "--", ".") + _JUNK]
+        steps = [("read-tree", "HEAD"), ("add", "-A", "--", ".") + _JUNK + left_out]
         for step in steps:
             done = git(*step)
             if done.returncode != 0:
@@ -518,7 +530,8 @@ class _Gate(object):
 
     def _whitespace_control(self, files=None):
         """A harmless change when no owned file is in a language the break maker knows: one blank line
-        added at the end of the first owned text file."""
+        added at the end of the first owned text file. Factory cannot write a statement that does nothing
+        in a language it does not know, so this control only changes whitespace (red team 4, item 8)."""
         for entry in (self.owned if files is None else files):
             path = self.worktree / entry
             if not path.is_file():
@@ -720,8 +733,9 @@ class _Gate(object):
         if control_out is not None:
             if control_out["verdict"] == "opposite":
                 failed = True
-                reasons.append("%s: the check failed after a harmless change (one extra comment or blank line), "
-                               "so its failures do not show that it tests the behaviour." % goal)
+                reasons.append("%s: the check failed after a harmless change (one added line that does nothing, "
+                               "or a comment or blank line where no statement fits), so its failures do not show "
+                               "that it tests the behaviour." % goal)
                 plain.append("The check failed after a harmless change, so its failures do not show much.")
             elif control_out["verdict"] == "couldnt_tell":
                 couldnt = True
@@ -825,7 +839,7 @@ class _Gate(object):
         needs_runs = [g for g in self.goals if states[g]["state"] == "approved"]
         try:
             # taken even when every goal is waived: the merge compares what it merges with this tree
-            self.commit, self.tree = candidate_commit(self.worktree)
+            self.commit, self.tree = candidate_commit(self.worktree, self.ctx.get("install_output"))
         except GateProblem as exc:
             for goal in needs_runs:
                 states[goal]["problem"] = str(exc)
@@ -1007,7 +1021,8 @@ def proof_problem(build_dir, node, goals, content_hash=None, folder=None, tree=N
     - a passed result counts only while its contract is approved as it is now and the result was for that
       very contract (its contract hash equals the approved one);
     - a "not checked for real" result counts only while the owner's newest decision for the goal is the waiver;
-    - when `tree` is given (the tree about to be merged), a result that names the tree it tested must name it.
+    - each result must name the tree it tested, and that must be `tree`, the tree about to be merged (red
+      team 4, old item 5: a missing tree on either side fails closed).
     `folder` is the plan folder; without it no result can be shown current, so nothing merges."""
     found = latest_results(build_dir, node)
     states = goal_states(build_dir, folder, goals) if folder is not None else {}
@@ -1027,7 +1042,7 @@ def proof_problem(build_dir, node, goals, content_hash=None, folder=None, tree=N
             old_contract.append(goal)
         elif line["result"] == "not_checked" and state != "waived":
             no_waiver.append(goal)
-        elif tree and line.get("tested_tree") and line["tested_tree"] != tree:
+        elif not tree or not line.get("tested_tree") or line["tested_tree"] != tree:
             other_tree.append(goal)
     parts = []
     if missing:
@@ -1042,7 +1057,8 @@ def proof_problem(build_dir, node, goals, content_hash=None, folder=None, tree=N
     if no_waiver:
         parts.append("the owner's waiver is no longer the current decision: %s" % ", ".join(no_waiver))
     if other_tree:
-        parts.append("the files to merge are not the files that were tested: %s" % ", ".join(other_tree))
+        parts.append("the files to merge changed after they were tested, so they are not the tested tree (or a "
+                     "result names no tested tree): %s" % ", ".join(other_tree))
     return ("PROOF: nothing was merged, because %s." % "; ".join(parts)) if parts else None
 
 
