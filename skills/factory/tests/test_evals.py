@@ -42,6 +42,16 @@ class EvalTestCase(FactoryTestCase):
     def require_evals(self):
         return self.require_module("evals")
 
+    def run_factory(self, *args, **kwargs):
+        """Eval commands run inside Factory's sandbox with the short environment (red team 6, C1): the fake
+        program's settings go in a file in the project folder, and it may write in the test's folder."""
+        if self.project.is_dir():
+            values = {k: v for k, v in dict(self.env, **(kwargs.get("env") or {})).items() if k.startswith("FAKE_")}
+            (self.project / "fake_env.json").write_text(json.dumps(values))
+        if not (self.factory_home / "config.json").exists():
+            self.let_stand_ins_write()
+        return FactoryTestCase.run_factory(self, *args, **kwargs)
+
     def install_suts(self):
         bindir = self.project / "bin"
         bindir.mkdir(exist_ok=True)

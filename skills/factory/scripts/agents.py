@@ -552,6 +552,8 @@ def _execute(build, spec, finalize=None):
     sandbox = importlib.import_module("sandbox")
     if kind == "agent_call" or spec.get("project_env"):
         start_fields["sandbox"] = "on" if sandbox.is_on(cfg) else "off"
+    if spec.get("owner_unsandboxed"):
+        start_fields["sandbox"] = "owner-run outside"
     if kind == "agent_call" and os.environ.get("FACTORY_STARTED_BY"):
         start_fields["started_by"] = os.environ["FACTORY_STARTED_BY"]
     if kind == "agent_call" and str(os.environ.get("FACTORY_ROUND") or "").isdigit():
@@ -650,7 +652,8 @@ def _execute(build, spec, finalize=None):
                                 "this codex call runs with danger-full-access inside Factory's sandbox" % had)
                 command = box.wrap_command(command) if shell else box.wrap(command)
                 shell = False
-                env = dict(os.environ, TMPDIR=agent_tmp)
+                # red team 6, H5: a scrubbed environment, never the owner's keys or agent sockets
+                env = sandbox.agent_env(cfg, program, agent_tmp)
             process = subprocess.Popen(
                 command, shell=shell, cwd=spec.get("cwd"), env=env,
                 stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
@@ -989,6 +992,9 @@ def cmd_run(argv):
         "runner": args.runner, "argv": program, "input_text": input_text,
         "input_as_arg": args.input_as_arg, "timeout": timeout, "cwd": args.cwd, "extra": extra,
         "group": args.group, "plain": args.plain, "plain_file": args.plain_file,
+        # red team 6, C1: a project command started with `factory run --kind command` runs in the project
+        # sandbox with the short environment, like every project command
+        "project_env": args.kind == "command",
         "next_step": args.next_step})
 
 
@@ -1066,6 +1072,8 @@ def cmd_step(argv):
     p.add_argument("--plain")
     p.add_argument("--next-step", dest="next_step")
     p.add_argument("--build")
+    p.add_argument("--owner-unsandboxed", dest="owner_unsandboxed", action="store_true",
+                   help="for release steps only: the owner runs this release command outside Factory's sandbox")
     args = p.parse_args(list(argv))
     cwd = Path(os.getcwd())
     if not (cwd / "factory.json").is_file():
@@ -1090,6 +1098,17 @@ def cmd_step(argv):
     build = lib.select_build(args)
     if args.name.startswith("tests."):
         _locks_hold(build, "run")
+    release = args.name.startswith("release.")
+    if release and not args.owner_unsandboxed:
+        # red team 6, C1: release commands need the owner's keys and network, so they run outside Factory's
+        # sandbox, only when the owner says so; they are owner-run unsafe actions and never evidence
+        _fail(lib.EXIT.USAGE, "the release step \"%s\" runs outside Factory's sandbox with your own keys and "
+              "network, so Factory runs it only when you ask for that yourself: factory step %s "
+              "--owner-unsandboxed. Its result is never used as evidence that the work is right."
+              % (args.name, args.name), "release steps need --owner-unsandboxed")
+    if not release and args.owner_unsandboxed:
+        _fail(lib.EXIT.USAGE, "--owner-unsandboxed is only for release steps; \"%s\" always runs inside "
+              "Factory's sandbox" % args.name, "--owner-unsandboxed is only for release steps")
     release_gate = None
     if args.name.startswith("release.steps."):
         work_id = entry.get("work_id")
@@ -1098,7 +1117,11 @@ def cmd_step(argv):
     return _execute(build, {
         "release_gate": release_gate,
         "kind": "command", "actor": "orchestrator", "step": args.name, "shell": command,
-        "project_env": args.name.startswith("tests."),
+        # red team 6, C1: every project step (tests, eval measures) runs in the short environment inside
+        # Factory's sandbox; only a release step, with the owner's flag, runs outside it
+        "project_env": not release,
+        "owner_unsandboxed": release,
+        "extra": {"unsafe": "owner-run", "evidence": False} if release else None,
         "timeout": float(timeout), "cwd": str(cwd), "next_step": args.next_step,
         "plain": args.plain if args.plain is not None else (
             entry.get("plain") if isinstance(entry.get("plain"), str) else None)}, finalize)

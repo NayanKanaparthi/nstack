@@ -215,7 +215,9 @@ _server = None
 def setUpModule():
     global _server
     if not os.environ.get("UPPER_BASE_URL"):
-        _server = ThreadingHTTPServer(("127.0.0.1", 0), _StandIn)
+        # inside Factory's sandbox a test may listen only on the spare ports Factory gives it
+        spare = (os.environ.get("FACTORY_SPARE_PORTS") or "0").split(",")[0]
+        _server = ThreadingHTTPServer(("127.0.0.1", int(spare)), _StandIn)
         threading.Thread(target=_server.serve_forever, daemon=True).start()
         os.environ["UPPER_BASE_URL"] = "http://127.0.0.1:%%d" %% _server.server_address[1]
 

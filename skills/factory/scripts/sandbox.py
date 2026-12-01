@@ -2,47 +2,64 @@
 """Factory's sandbox: Apple's Seatbelt on macOS (`/usr/bin/sandbox-exec -p <profile> <command>`).
 
 It is the same mechanism Claude Code's and Codex's own sandboxes use on macOS. Every project command
-(installs, builds, piece checks, fast tests, contract runs, setup, start, ready and confirm commands)
-and every agent run (test writer, builder, checker, reviewers, researcher, summaries) is started inside
-a profile Factory writes for that one command. Everything it starts inherits the profile.
+(installs, builds, piece checks, fast tests, contract runs, setup, start, ready and confirm commands, every
+`factory step` except release steps, eval runs and eval measures, bootstrap's engine-test runs) and every agent
+run (test writer, builder, checker, reviewers, researcher, summaries, preflight's model probes) is started
+inside a profile Factory writes for that one command. Everything it starts inherits the profile. Release steps
+are the one exception: they run outside it only when the owner passes --owner-unsandboxed, are recorded as
+owner-run and are never evidence (red team 6, C1).
 
 What a project command's profile does:
   - no reading and no writing of the Factory home (every build folder, the record and its key, the
     seals, the outbox, the machine settings), the gateway's key files, and the owner's private folders
     (the `sandbox.private` setting, DEFAULT_PRIVATE when it is not set);
-  - writing only in the run's own folders (its copy, its HOME, its TMPDIR and its results folder);
-  - no outbound network except this computer (127.0.0.1, so the Factory gateway works), never Factory's
-    own ports 4242 and 7878, and the hosts the contract (`subject.hosts`) or the machine settings
-    (`sandbox.hosts`) approve, reached over https through a small proxy Factory runs (HTTPS_PROXY);
+  - writing only in the run's own folders (its copy, its HOME, its TMPDIR and its results folder), never the
+    copy's git metadata (.git), never a .git above it, and never moving the copy itself;
+  - no outbound network except this run's own ports on this computer (its app, its spare ports, its gateway
+    and its proxy; red team 6, H3), never Factory's own ports 4242 and 7878, and the hosts the contract
+    (`subject.hosts`) or the machine settings (`sandbox.hosts`) approve, reached over https through a small
+    proxy Factory runs (HTTPS_PROXY, with this run's own token);
+  - listening only on its own app port and spare ports (FACTORY_SPARE_PORTS) and on sockets in its own folders;
+  - no helpers outside the sandbox acting for it (red team 6, H4): no launchd jobs, no Apple events, no
+    osascript, cron or at, no opening of other apps (LaunchServices), no clipboard, no Spotlight, no keychain,
+    no ssh-agent, gpg-agent or Docker socket;
   - no signals to processes outside the sandbox.
 
 What an agent's profile does:
   - the same denials of the Factory home, build folders, key files and private folders, except the
-    exact files its own program needs to sign in (AGENT_PROGRAMS, checked on this Mac on 2026-11-30);
-  - writing only in the folder it works in (its piece's copy), its own temporary folder and what its
-    own program needs (codex: its ~/.codex folder, but never the files that hold its settings or
-    instructions);
-  - network open (it must reach its model provider), but never Factory's own ports 4242 and 7878;
+    exact files its own program needs to sign in (AGENT_PROGRAMS, checked on this Mac on 2026-12-01);
+  - writing only in the folder it works in (its piece's copy, never its .git) and its own temporary folder;
+  - network open (it must reach its model provider), but never Factory's own ports 4242 and 7878, never a
+    socket in the owner's home folder, and no listening on any network port;
+  - the same helpers closed, except the keychain service for a program that signs in with it (claude) or
+    checks certificates with it (codex);
+  - a scrubbed environment (agent_env, red team 6, H5);
   - no signals to processes outside the sandbox.
 
 The setting `sandbox` (machine settings file <factory home>/config.json only, never the project's
 factory.json): "on" (the default on macOS), or {"mode": "off", "reason": "..."}. When it is on and the
 sandbox cannot be used (sandbox-exec is missing, or a profile does not apply), Factory refuses to run the
 command and says why; there is no quiet fallback. On Linux the equivalent is bubblewrap, which is not built
-yet: there the setting defaults to off and the board says "Not sandboxed".
+yet: there the setting defaults to off and the board says "Not sandboxed". `sandbox.agent_env` lists extra
+environment names (or name starts ending in *) every agent keeps.
 
 Python 3.9 standard library only.
 """
 
+import base64
 import hashlib
+import hmac
 import json
 import os
+import re
+import secrets
 import select
 import socket
 import subprocess
 import sys
 import threading
 from pathlib import Path
+from urllib.parse import urlsplit
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 LABEL_ON = "Sandboxed (macOS)"
@@ -63,21 +80,29 @@ DEFAULT_PRIVATE = (
 
 # What each agent program needs to sign in and run, found on this Mac (macOS 26.5.1, claude 2.1.331,
 # codex 0.144.1) by running each one under a profile that denied the folder, then allowing only what it
-# needed:
-#   claude reads its sign-in from the login keychain: it needs to read the two keychain files, nothing in
-#          ~/.claude and not ~/.claude.json (it runs and answers with both unreadable; it prints a warning
-#          that ~/.claude/settings.json cannot be read, which `--setting-sources project,local` silences).
-#   codex  keeps its sign-in in ~/.codex/auth.json and must write its state there (sqlite files, logs,
-#          caches); it fails to start without writing ~/.codex. It does not need the keychain. The files
-#          that hold its settings and standing instructions stay unwritable ("protect").
-# "*" at the end of a protect entry means every name that starts with it.
+# needed, one file at a time (red team 6, H5):
+#   claude reads its sign-in from the login keychain: it needs to read the two keychain files and to ask the
+#          keychain service (com.apple.SecurityServer); nothing in ~/.claude and not ~/.claude.json (it runs
+#          and answers with both unreadable; it prints a warning that ~/.claude/settings.json cannot be
+#          read, which `--setting-sources project,local` silences).
+#   codex  needs to read the ~/.codex folder entry itself, its sign-in (auth.json) and its settings
+#          (config.toml), and to write installation_id. Nothing else in ~/.codex: not its past sessions,
+#          memories, skills, logs or state files (it answers and edits files without them, and says it
+#          could not record this session or create PATH aliases). It also needs the keychain service to
+#          check https certificates (without it: "invalid peer certificate: UnknownIssuer"). Its settings
+#          and instruction files stay unwritable ("protect").
+# "*" at the end of a protect entry means every name that starts with it; "/" at the end of a path means the
+# folder entry itself, not what is in it. "services": the keychain services it may ask (KEYCHAIN_SERVICES).
+# "env": extra environment names it keeps (AGENT_ENV_KEEP).
 AGENT_PROGRAMS = {
     "claude": {"read": ["~/Library/Keychains/login.keychain-db", "~/Library/Keychains/metadata.keychain-db"],
-               "write": [], "protect": []},
-    "codex": {"read": ["~/.codex"], "write": ["~/.codex"],
-              "protect": ["~/.codex/config.toml", "~/.codex/AGENTS*", "~/.codex/rules", "~/.codex/prompts",
-                          "~/.codex/skills", "~/.codex/plugins", "~/.codex/memories", "~/.codex/memories_*",
-                          "~/.codex/automations", "~/.codex/hooks*"]},
+               "write": [], "protect": [], "services": ["com.apple.SecurityServer"], "env": []},
+    "codex": {"read": ["~/.codex/", "~/.codex/auth.json", "~/.codex/config.toml"],
+              "write": ["~/.codex/installation_id"],
+              "protect": ["~/.codex/config.toml", "~/.codex/auth.json", "~/.codex/AGENTS*", "~/.codex/rules",
+                          "~/.codex/prompts", "~/.codex/skills", "~/.codex/plugins", "~/.codex/memories",
+                          "~/.codex/memories_*", "~/.codex/automations", "~/.codex/hooks*"],
+              "services": ["com.apple.SecurityServer"], "env": ["CODEX_HOME"]},
 }
 
 # Files every process may write: the terminal and the null devices, and xcrun's cache (git and python3
@@ -85,6 +110,30 @@ AGENT_PROGRAMS = {
 DEVICE_WRITES = ('(literal "/dev/null")', '(literal "/dev/zero")', '(literal "/dev/dtracehelper")',
                  '(regex #"^/dev/tty")', '(regex #"^/dev/fd/")',
                  '(regex #"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db")')
+
+
+# Programs that hand work to a helper outside the sandbox: AppleScript (Apple events to other apps) and the
+# schedulers (cron and at run their jobs later, outside it). Tried on this Mac: osascript starts and sends.
+DEPUTY_PROGRAMS = ("/usr/bin/osascript", "/usr/bin/crontab", "/usr/bin/at", "/usr/bin/batch")
+# Mach services of same-user helpers that act for whoever asks: the clipboard, Apple events and Spotlight
+# (it answers questions about every indexed file). bootstrap_look_up on each works outside the sandbox and
+# is refused inside it (checked on this Mac, tests_v2/test_v3_sandbox_rt6.py).
+DEPUTY_SERVICES = ("com.apple.pasteboard.1", "com.apple.coreservices.appleevents", "com.apple.metadata.mds")
+# The keychain's services: securityd hands out items for the caller. Only an agent program that keeps its
+# sign-in in the keychain (claude) may use them (AGENT_PROGRAMS "services").
+KEYCHAIN_SERVICES = ("com.apple.SecurityServer", "com.apple.securityd.xpc")
+# The owner's agent sockets: ssh-agent (launchd's Listeners socket, SSH_AUTH_SOCK), gpg-agent and Docker.
+AGENT_SOCKETS_RX = (r"^/private/tmp/com\.apple\.launchd\.[^/]+/Listeners$", r"/S\.gpg-agent", r"docker\.sock$")
+# Spare ports each project command may listen on besides its app's own (FACTORY_SPARE_PORTS): a test
+# that starts its own small server uses one of them; it cannot listen on any other port.
+SPARE_PORTS = 3
+# What an agent program keeps of the owner's environment (red team 6, H5): what a command-line program needs
+# to run and reach the network. Never a service key, SSH_AUTH_SOCK or another agent socket, cloud settings
+# (AWS_*, GOOGLE_*, ...), FACTORY_HOME or the build's name. A program's own extra names: AGENT_PROGRAMS "env".
+AGENT_ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "NO_COLOR", "LANG", "LC_ALL",
+                  "LC_CTYPE", "TZ", "__CF_USER_TEXT_ENCODING", "SSL_CERT_FILE", "SSL_CERT_DIR",
+                  "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY",
+                  "http_proxy", "NO_PROXY", "no_proxy", "FACTORY_STARTED_BY", "FACTORY_ROUND", "FACTORY_NOTIFY")
 
 
 class SandboxError(Exception):
@@ -117,7 +166,7 @@ def settings_problems(value, label="the machine settings"):
         out.append('%s: "sandbox.mode" must be "on" or "off"' % label)
     if mode == "off" and not (isinstance(value.get("reason"), str) and value["reason"].strip()):
         out.append('%s: "sandbox.mode" is "off", which needs a "reason" saying why' % label)
-    for key in ("private", "hosts", "write"):
+    for key in ("private", "hosts", "write", "agent_env"):
         if key in value and (not isinstance(value[key], list) or not all(isinstance(x, str) and x.strip()
                                                                        for x in value[key])):
             out.append('%s: "sandbox.%s" must be a list of texts' % (label, key))
@@ -125,6 +174,10 @@ def settings_problems(value, label="the machine settings"):
         if isinstance(host, str) and not host_ok(host):
             out.append('%s: "sandbox.hosts" lists %s, which is not a host name such as registry.npmjs.org'
                        % (label, json.dumps(host)))
+    for name in value.get("agent_env") or []:
+        if isinstance(name, str) and not re.match(r"^[A-Za-z_][A-Za-z0-9_]*\*?$", name):
+            out.append('%s: "sandbox.agent_env" lists %s, which is not an environment name (a name, or the start of '
+                       'names followed by *)' % (label, json.dumps(name)))
     programs = value.get("agent_paths")
     if programs is not None:
         if not isinstance(programs, dict):
@@ -133,11 +186,11 @@ def settings_problems(value, label="the machine settings"):
         else:
             for name, entry in programs.items():
                 if not isinstance(entry, dict) or any(
-                        k not in ("read", "write", "protect") or not isinstance(v, list)
+                        k not in ("read", "write", "protect", "services", "env") or not isinstance(v, list)
                         or not all(isinstance(x, str) for x in v) for k, v in entry.items()):
                     out.append('%s: "sandbox.agent_paths.%s" must be {"read": [...], "write": [...], '
-                               '"protect": [...]}' % (label, name))
-    known = ("mode", "reason", "private", "hosts", "write", "agent_paths")
+                               '"protect": [...], "services": [...], "env": [...]}' % (label, name))
+    known = ("mode", "reason", "private", "hosts", "write", "agent_paths", "agent_env")
     for key in value:
         if key not in known:
             out.append('%s: "sandbox.%s" is not known (use %s)' % (label, key, ", ".join(known)))
@@ -153,7 +206,7 @@ def host_ok(host):
 
 
 def config(cfg):
-    """The effective sandbox setting: {"mode", "reason", "private", "hosts", "write", "agent_paths"}."""
+    """The effective sandbox setting: {"mode", "reason", "private", "hosts", "write", "agent_paths", "agent_env"}."""
     raw = (cfg or {}).get("sandbox") if isinstance(cfg, dict) else None
     if isinstance(raw, str):
         raw = {"mode": raw}
@@ -172,7 +225,9 @@ def config(cfg):
            "private": list(raw["private"]) if isinstance(raw.get("private"), list) else list(DEFAULT_PRIVATE),
            "hosts": [h for h in raw.get("hosts") or [] if host_ok(h)],
            "write": [w for w in raw.get("write") or [] if isinstance(w, str) and w.strip()],
-           "agent_paths": raw.get("agent_paths") if isinstance(raw.get("agent_paths"), dict) else {}}
+           "agent_paths": raw.get("agent_paths") if isinstance(raw.get("agent_paths"), dict) else {},
+           "agent_env": [n for n in raw.get("agent_env") or [] if isinstance(n, str)
+                         and re.match(r"^[A-Za-z_][A-Za-z0-9_]*\*?$", n)]}
     return out
 
 
@@ -260,6 +315,8 @@ def _filters(paths, prefix_ok=False):
         text = str(path)
         if prefix_ok and text.endswith("*"):
             out.append('(regex #"^%s")' % _rx_escape(_prefix_real(text[:-1])))
+        elif text.endswith("/") and len(text) > 1:
+            out.append("(literal %s)" % _q(real(text.rstrip("/"))))  # the folder itself, not what is in it
         else:
             out.append("(subpath %s)" % _q(real(text)))
     return out
@@ -277,39 +334,164 @@ def _rule(action, ops, filters):
     return "(%s %s\n  %s)\n" % (action, ops, "\n  ".join(filters))
 
 
-def project_profile(write, guard, private, extra_write=()):
-    """The Seatbelt profile for one project command."""
+def _git_filters(work):
+    """Filters for the git metadata of each work folder (a copy or the project folder): its `.git` file or
+    folder and every `.git` below it (regex), a `.git` in any folder above it, the folder itself (it is
+    never moved away), and the git folder a `.git` file points to (a worktree's) with its common folder. Project commands and agents never write these (red team 6, C2); the git
+    commands Factory itself runs on the copy start outside the sandbox."""
+    out = []
+    for folder in work or ():
+        top = real(folder)
+        out.append('(regex #"^%s/(.*/)?\\.git(/.*)?$")' % _rx_escape(top))
+        # the folder itself is never moved away, and no folder above it gets a .git of its own (git would
+        # find that one instead when the copy's own is gone)
+        out.append("(literal %s)" % _q(top))
+        above = os.path.dirname(top)
+        while above and above != "/":
+            out.append('(regex #"^%s/\\.git(/.*)?$")' % _rx_escape(above))
+            above = os.path.dirname(above)
+        pointer = os.path.join(top, ".git")
+        if not os.path.isfile(pointer):
+            continue
+        try:
+            with open(pointer, "r", encoding="utf-8", errors="replace") as handle:
+                text = handle.read(4096)
+        except OSError:
+            continue
+        if not text.startswith("gitdir:"):
+            continue
+        gitdir = text.split(":", 1)[1].strip()
+        gitdir = os.path.realpath(gitdir if os.path.isabs(gitdir) else os.path.join(top, gitdir))
+        out.append("(subpath %s)" % _q(gitdir))
+        try:
+            with open(os.path.join(gitdir, "commondir"), "r", encoding="utf-8", errors="replace") as handle:
+                common = handle.read(4096).strip()
+        except OSError:
+            common = ""
+        if common:
+            common = os.path.realpath(common if os.path.isabs(common) else os.path.join(gitdir, common))
+            out.append("(subpath %s)" % _q(common))
+    return out
+
+
+def _socket_filters(paths):
+    return ["(remote unix-socket (subpath %s))" % _q(real(p)) for p in paths]
+
+
+def _deputies(allowed_services=()):
+    """Same-user helpers outside the sandbox that would act for a sandboxed program (red team 6, H4): no new
+    background jobs (launchd), no Apple events and no AppleScript or scheduler programs, no opening of other
+    apps (LaunchServices), no clipboard, no Spotlight, no keychain (only an agent program that signs in with
+    it, AGENT_PROGRAMS "services"), and no connecting to the owner's agent sockets (ssh-agent, gpg-agent,
+    Docker). Each was tried for real on this Mac (tests_v2/test_v3_sandbox_rt6.py)."""
+    text = "; helpers outside the sandbox: no jobs, Apple events, opened apps, clipboard, Spotlight or keychain\n"
+    text += "(deny job-creation)\n(deny appleevent-send)\n(deny lsopen)\n"
+    text += _rule("deny", "process-exec", ['(literal "%s")' % p for p in DEPUTY_PROGRAMS])
+    text += _rule("deny", "mach-lookup", ['(global-name "%s")' % name for name in DEPUTY_SERVICES + KEYCHAIN_SERVICES
+                                          if name not in allowed_services])
+    text += _rule("deny", "network-outbound", ['(remote unix-socket (path-regex #"%s"))' % rx for rx in AGENT_SOCKETS_RX])
+    return text
+
+
+def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), work=()):
+    """The Seatbelt profile for one project command. ports: the loopback ports it may reach (this run's own
+    app, spare ports, gateway and proxy); listen: the ones it may listen on (its app and spare ports);
+    work: the copies whose git metadata it may never write."""
+    write = list(write) + list(extra_write)
     text = "(version 1)\n(allow default)\n"
     text += "; files: written only in the run's own folders\n(deny file-write*)\n"
-    text += _rule("allow", "file-write*", _filters(list(write) + list(extra_write)) + list(DEVICE_WRITES))
+    text += _rule("allow", "file-write*", _filters(write) + list(DEVICE_WRITES))
+    text += "; the copy's git metadata: never written (Factory's own git commands run outside)\n"
+    text += _rule("deny", "file-write*", _git_filters(work))
     text += "; the owner's private folders: never read or written\n"
     text += _rule("deny", "file-read* file-write*", _filters(private))
-    text += "; network: this computer only, never Factory's own ports\n(deny network-outbound)\n"
-    text += _rule("allow", "network-outbound", ['(remote ip "localhost:*")'] + _filters(write))
+    text += "; network: only this run's own ports on this computer, never Factory's own ports\n"
+    text += "(deny network-outbound)\n"
+    text += _rule("allow", "network-outbound", ['(remote ip "localhost:%d")' % p for p in _ports(ports)]
+                  + _socket_filters(write))
     text += _rule("deny", "network-outbound", ['(remote ip "localhost:%d")' % p for p in NEVER_PORTS])
+    text += "; listening: only on this run's own ports and sockets in its own folders\n"
+    text += "(deny network-bind network-inbound)\n"
+    text += _rule("allow", "network-bind network-inbound", ['(local ip "localhost:%d")' % p for p in _ports(listen)]
+                  + ["(local unix-socket (subpath %s))" % _q(real(p)) for p in write])
+    text += _deputies()
+    text += _rule("deny", "network-outbound", _socket_filters(list(private) + list(guard)))
     text += "; other processes: no signals\n(deny signal)\n(allow signal (target same-sandbox))\n"
     text += "; the Factory home, the build folders and the gateway's key files: never read or written\n"
     text += _rule("deny", "file-read* file-write*", _filters(guard))
     return text
 
 
-def agent_profile(write, guard, private, program_paths, extra_write=()):
-    """The Seatbelt profile for one agent run. program_paths: {"read", "write", "protect"} of its program."""
+def agent_profile(write, guard, private, program_paths, extra_write=(), work=()):
+    """The Seatbelt profile for one agent run. program_paths: {"read", "write", "protect", "services"} of its
+    program. work: the folder it works in, whose git metadata it never writes."""
+    own = list(write) + list(extra_write)
     text = "(version 1)\n(allow default)\n"
     text += "; files: written only in its own folder and its temporary folder\n(deny file-write*)\n"
-    text += _rule("allow", "file-write*", _filters(list(write) + list(extra_write)) + list(DEVICE_WRITES))
+    text += _rule("allow", "file-write*", _filters(own) + list(DEVICE_WRITES))
     text += "; the owner's private folders: never read or written\n"
     text += _rule("deny", "file-read* file-write*", _filters(private))
     text += "; what its own program needs to sign in and run, and nothing more\n"
     text += _rule("allow", "file-read*", _filters(program_paths.get("read") or []))
     text += _rule("allow", "file-read* file-write*", _filters(program_paths.get("write") or []))
     text += _rule("deny", "file-write*", _filters(program_paths.get("protect") or [], prefix_ok=True))
-    text += "; network: open (its model provider), never Factory's own ports\n"
-    text += _rule("deny", "network-outbound", ['(remote ip "localhost:%d")' % p for p in NEVER_PORTS])
+    text += "; the folder's git metadata: never written (Factory's own git commands run outside)\n"
+    text += _rule("deny", "file-write*", _git_filters(work))
+    text += "; network: open (its model provider), never Factory's own ports, no sockets in the home folder\n"
+    text += _rule("deny", "network-outbound", ['(remote ip "localhost:%d")' % p for p in NEVER_PORTS]
+                  + _socket_filters([owner_home()]))
+    text += _rule("allow", "network-outbound", _socket_filters(own + list(program_paths.get("write") or [])))
+    text += "; listening: never on a network port, only sockets in its own folders\n"
+    text += "(deny network-bind network-inbound)\n"
+    text += _rule("allow", "network-bind network-inbound", ["(local unix-socket (subpath %s))" % _q(real(p))
+                                                            for p in own])
+    text += _deputies(program_paths.get("services") or ())
+    text += _rule("deny", "network-outbound", _socket_filters(list(private) + list(guard)))
     text += "; other processes: no signals\n(deny signal)\n(allow signal (target same-sandbox))\n"
     text += "; the Factory home, the build folders and the gateway's key files: never read or written\n"
     text += _rule("deny", "file-read* file-write*", _filters(guard))
     return text
+
+
+def _ports(ports):
+    out = []
+    for port in ports or ():
+        if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536 and port not in NEVER_PORTS \
+                and port not in out:
+            out.append(port)
+    return out
+
+
+def loopback_ports(values):
+    """The ports of the loopback addresses (http://127.0.0.1:PORT/...) among `values`: a run's gateway URLs."""
+    out = []
+    for value in values or ():
+        try:
+            parts = urlsplit(str(value))
+            port = parts.port
+        except ValueError:
+            continue
+        if parts.scheme in ("http", "https") and parts.hostname in ("127.0.0.1", "localhost") and port:
+            out.append(port)
+    return out
+
+
+def free_ports(count):
+    """`count` free ports on 127.0.0.1, never Factory's own."""
+    found = []
+    held = []
+    try:
+        while len(found) < count:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            held.append(sock)
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            if port not in NEVER_PORTS and port not in found:
+                found.append(port)
+    finally:
+        for sock in held:
+            sock.close()
+    return found
 
 
 _APPLIES = {}
@@ -353,10 +535,12 @@ def refusal(what, why):
 class Box(object):
     """One command's sandbox: wrap(argv) or wrap_shell(text) gives the command to start."""
 
-    def __init__(self, profile, kind, proxy=None):
+    def __init__(self, profile, kind, proxy=None, ports=(), spare=()):
         self.profile = profile
         self.kind = kind
         self.proxy = proxy
+        self.ports = list(ports)
+        self.spare = list(spare)
         self.label = LABEL_ON
 
     def wrap(self, argv):
@@ -367,12 +551,16 @@ class Box(object):
         return self.wrap(["/bin/sh", "-c", cmd] if isinstance(cmd, str) else list(cmd))
 
     def env(self):
-        """Extra environment for the command: the proxy to the approved hosts, when there are any."""
-        if self.proxy is None:
-            return {}
-        url = "http://127.0.0.1:%d" % self.proxy.port
-        return {"HTTPS_PROXY": url, "https_proxy": url, "HTTP_PROXY": url, "http_proxy": url,
-                "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1"}
+        """Extra environment for the command: the spare ports it may listen on, and the proxy to the approved
+        hosts with this run's own token (the proxy refuses every request without it)."""
+        out = {}
+        if self.spare:
+            out["FACTORY_SPARE_PORTS"] = ",".join(str(p) for p in self.spare)
+        if self.proxy is not None:
+            url = self.proxy.url()
+            out.update({"HTTPS_PROXY": url, "https_proxy": url, "HTTP_PROXY": url, "http_proxy": url,
+                        "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1"})
+        return out
 
     def close(self):
         if self.proxy is not None:
@@ -380,26 +568,40 @@ class Box(object):
             self.proxy = None
 
 
-def for_project(cfg, build_dir, write, hosts=(), what="the project's command"):
+def _refuse_inside(what, folders, guard):
+    for folder in folders:
+        if folder and any(real(folder) == g or real(folder).startswith(g.rstrip("/") + "/") for g in guard):
+            raise SandboxError(refusal(what, "its folder %s is inside the Factory home or the build folder" % folder))
+
+
+def for_project(cfg, build_dir, write, hosts=(), what="the project's command", listen=(), reach=(), work=None):
     """The Box for one project command, or None when the sandbox is off. Raises SandboxError when it is
-    on and cannot be used. write: the run's own folders (its copy, HOME, TMPDIR, results)."""
+    on and cannot be used. write: the run's own folders (its copy, HOME, TMPDIR, results).
+    listen: this run's own app port (it may listen there and reach it); reach: this run's gateway ports.
+    Every other port on this computer is closed to it, as is listening anywhere else (red team 6, H3, H4).
+    work: the copies whose git metadata it may never write (default: each write folder that holds .git)."""
     conf = config(cfg)
     if conf["mode"] != "on":
         return None
     guard = guarded(cfg, build_dir)
-    for folder in write:
-        if any(real(folder) == g or real(folder).startswith(g.rstrip("/") + "/") for g in guard):
-            raise SandboxError(refusal(what, "its folder %s is inside the Factory home or the build folder" % folder))
-    profile = project_profile(write, guard, conf["private"], conf["write"])
-    why = applies(profile)
-    if why:
-        raise SandboxError(refusal(what, why))
+    _refuse_inside(what, write, guard)
+    if work is None:
+        work = [w for w in write if os.path.lexists(os.path.join(expand(w), ".git"))]
     approved = []
     for host in list(conf["hosts"]) + list(hosts or ()):
         if host_ok(host) and host not in approved:
             approved.append(host)
     proxy = HostProxy(approved).start() if approved else None
-    return Box(profile, "project", proxy)
+    spare = free_ports(SPARE_PORTS)
+    own = _ports(list(listen or ()) + spare)
+    ports = _ports(own + list(reach or ()) + ([proxy.port] if proxy else []))
+    profile = project_profile(write, guard, conf["private"], conf["write"], ports, own, work)
+    why = applies(profile)
+    if why:
+        if proxy is not None:
+            proxy.stop()
+        raise SandboxError(refusal(what, why))
+    return Box(profile, "project", proxy, ports, spare)
 
 
 def program_name(argv, runner=None):
@@ -411,15 +613,31 @@ def program_name(argv, runner=None):
 
 
 def program_paths(cfg, name):
-    """What an agent's program may read and write beyond its own folders: the built-in AGENT_PROGRAMS
-    entry and the owner's `sandbox.agent_paths` entry for it."""
+    """What an agent's program may read and write beyond its own folders, the keychain services it may use
+    and the extra environment names it keeps: the built-in AGENT_PROGRAMS entry and the owner's
+    `sandbox.agent_paths` entry for it."""
     conf = config(cfg)
     base = AGENT_PROGRAMS.get(name) or {}
     more = conf["agent_paths"].get(name) if isinstance(conf["agent_paths"].get(name), dict) else {}
     out = {}
-    for key in ("read", "write", "protect"):
+    for key in ("read", "write", "protect", "services", "env"):
         out[key] = list(base.get(key) or []) + [p for p in more.get(key) or [] if isinstance(p, str)]
     return out
+
+
+def agent_env(cfg, program, tmp, environ=None):
+    """The environment an agent program starts with (red team 6, H5): AGENT_ENV_KEEP, its program's own
+    names and the names the owner lists in the machine settings (`sandbox.agent_env`), its own TMPDIR. No service keys, no SSH_AUTH_SOCK or other agent sockets, no cloud settings."""
+    environ = os.environ if environ is None else environ
+    keep = list(AGENT_ENV_KEEP) + list(program_paths(cfg, program).get("env") or []) + config(cfg)["agent_env"]
+    exact = [k for k in keep if not k.endswith("*")]
+    starts = [k[:-1] for k in keep if k.endswith("*")]
+    env = {k: v for k, v in environ.items() if k in exact or any(k.startswith(p) for p in starts)}
+    env.setdefault("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+    env["HOME"] = owner_home()
+    if tmp:
+        env.update({"TMPDIR": str(tmp), "TMP": str(tmp), "TEMP": str(tmp)})
+    return env
 
 
 def for_agent(cfg, build_dir, folder, tmp, program, what="the agent"):
@@ -429,11 +647,10 @@ def for_agent(cfg, build_dir, folder, tmp, program, what="the agent"):
     if conf["mode"] != "on":
         return None
     guard = guarded(cfg, build_dir)
-    for item in (folder, tmp):
-        if item and any(real(item) == g or real(item).startswith(g.rstrip("/") + "/") for g in guard):
-            raise SandboxError(refusal(what, "its folder %s is inside the Factory home or the build folder" % item))
+    _refuse_inside(what, (folder, tmp), guard)
     paths = program_paths(cfg, program)
-    profile = agent_profile([p for p in (folder, tmp) if p], guard, conf["private"], paths, conf["write"])
+    profile = agent_profile([p for p in (folder, tmp) if p], guard, conf["private"], paths, conf["write"],
+                            [folder] if folder else [])
     why = applies(profile)
     if why:
         raise SandboxError(refusal(what, why))
@@ -464,15 +681,32 @@ def codex_own_sandbox(argv):
 # ---------------------------------------------------------------------------
 
 class HostProxy(object):
-    """A small https proxy on 127.0.0.1 that opens tunnels only to the approved hosts (port 443).
-    Project commands reach it through HTTPS_PROXY; the sandbox blocks every other way out."""
+    """A small https proxy on 127.0.0.1 that opens tunnels only to the approved hosts (port 443), and only for
+    a request that carries this run's own token (Proxy-Authorization, from the user:token in HTTPS_PROXY).
+    Project commands reach it through HTTPS_PROXY; the sandbox blocks every other way out, and another run's
+    commands cannot reach its port (red team 6, H3)."""
 
-    def __init__(self, hosts):
+    USER = "factory"
+
+    def __init__(self, hosts, token=None):
         self.hosts = [h.lower() for h in hosts]
+        self.token = token or secrets.token_urlsafe(24)
         self.port = None
         self.sock = None
         self.stopping = threading.Event()
         self.refused = []
+        self.unauthorized = 0
+
+    def url(self):
+        return "http://{user}:{token}@127.0.0.1:{port}".format(user=self.USER, token=self.token, port=self.port)
+
+    def authorized(self, head):
+        expected = "Basic " + base64.b64encode(("%s:%s" % (self.USER, self.token)).encode("ascii")).decode("ascii")
+        for raw in head.split(b"\r\n")[1:]:
+            name, _sep, value = raw.decode("latin-1", "replace").partition(":")
+            if name.strip().lower() == "proxy-authorization" and hmac.compare_digest(value.strip(), expected):
+                return True
+        return False
 
     def allowed(self, host, port):
         host = host.lower().rstrip(".")
@@ -520,6 +754,11 @@ class HostProxy(object):
                     return
                 head += chunk
             line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace").split()
+            if not self.authorized(head):
+                self.unauthorized += 1
+                client.sendall(b"HTTP/1.1 407 This proxy serves one Factory run only\r\n"
+                               b"Proxy-Authenticate: Basic realm=\"factory\"\r\nContent-Length: 0\r\n\r\n")
+                return
             if len(line) < 2 or line[0].upper() != "CONNECT":
                 client.sendall(b"HTTP/1.1 405 Only https through Factory's proxy\r\nContent-Length: 0\r\n\r\n")
                 return
@@ -569,17 +808,28 @@ BLOCKS = (
     "key, the seals, the outbox and your machine settings.",
     "Project commands and agents cannot read the gateway's key files or your private folders (~/.ssh, ~/.aws, "
     "~/.config, your keychains and browser profiles, and the rest of the list).",
-    "Project commands and agents can write only in the folder they work in and their own temporary folders.",
-    "Project commands cannot reach the internet: only this computer, and the hosts you approve.",
+    "Project commands and agents can write only in the folder they work in and their own temporary folders, and "
+    "never the copy's git metadata (.git).",
+    "Project commands cannot reach the internet: only their own run's app, gateway and proxy on this computer, and "
+    "the hosts you approve. Another run's gateway and proxy refuse them without that run's own token.",
+    "Project commands can listen only on their own app's ports; agents cannot listen on any network port.",
+    "Project commands and agents cannot start background jobs, run AppleScript or send Apple events, open other "
+    "apps, use the clipboard or Spotlight, or reach your ssh-agent, gpg-agent or Docker; project code cannot ask "
+    "your keychain.",
+    "Agents start without your exported keys, SSH_AUTH_SOCK or cloud settings.",
     "Project commands and agents cannot stop or signal Factory or other programs.",
 )
 DOES_NOT_BLOCK = (
     "Agents can still send the code they were given to their model provider; their network stays open.",
     "Project commands and agents can still read your other files that are not on the private list.",
-    "Any program you run can read the environment of your other programs, so a key you export in your shell "
-    "is not hidden from them; keep service keys in a key file.",
-    "An agent can read and replace its own program's sign-in file when the program keeps one in a file. It can "
-    "also ask your keychain for items, and macOS asks you first for any item that is not its program's own.",
+    "Any program you run outside Factory can read the environment of your other programs, so a key you export in "
+    "your shell is not hidden from them; keep service keys in a key file.",
+    "A Codex agent can read its own sign-in token (~/.codex/auth.json), because codex must sign in, and its "
+    "network is open. A Claude agent can ask your keychain for items, and macOS asks you first for any item that "
+    "is not claude's own.",
+    "A project's app may listen on all addresses of its own port during a run, so other computers on your network "
+    "could reach that one port while it runs.",
+    "Release steps you run with --owner-unsandboxed run outside the sandbox with your keys and network.",
     "Apple marks the sandbox tool as deprecated, though the major coding agents use it on macOS today.",
 )
 

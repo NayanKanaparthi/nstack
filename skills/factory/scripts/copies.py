@@ -102,7 +102,8 @@ def boxed(cmd, cwd, folders, build_dir, cfg, extra=None, what="the project's com
     the short environment. Raises sandbox.SandboxError, in plain words, when the sandbox is on and cannot be
     used. The caller closes the box (box.close()) when the command has ended."""
     sandbox = importlib.import_module("sandbox")
-    box = sandbox.for_project(cfg, build_dir, [cwd, folders["root"]], (), what)
+    box = sandbox.for_project(cfg, build_dir, [cwd, folders["root"]], (), what,
+                              reach=sandbox.loopback_ports((extra or {}).values()))
     env = project_env(folders, dict(extra or {}, **(box.env() if box else {})))
     if box is None:
         return cmd, isinstance(cmd, str), env, None

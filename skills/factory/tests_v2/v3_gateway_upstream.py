@@ -182,11 +182,13 @@ class Upstream(object):
 
 def call(base_url, method, path, headers=None, body=None, timeout=10):
     """One real HTTP call: (status, [(name, value)], body bytes)."""
-    host_port = base_url.split("://", 1)[1]
+    rest = base_url.split("://", 1)[1]
+    host_port, _sep, prefix = rest.partition("/")
     host, port = host_port.rsplit(":", 1)
     conn = http.client.HTTPConnection(host, int(port), timeout=timeout)
     try:
-        conn.putrequest(method, path, skip_accept_encoding=True)
+        # the base URL's own path (the run's token) comes first, as a project's client would send it
+        conn.putrequest(method, ("/" + prefix if prefix else "") + path, skip_accept_encoding=True)
         data = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode("utf-8")
         for name, value in (headers or []):
             conn.putheader(name, value)

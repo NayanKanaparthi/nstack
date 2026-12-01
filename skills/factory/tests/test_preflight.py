@@ -7,7 +7,7 @@ import stat
 import time
 from pathlib import Path
 
-from tests.common import (DEFAULT_PROJECT_CONFIG, FactoryTestCase, PYTHON,
+from tests.common import (DEFAULT_PROJECT_CONFIG, FactoryTestCase, PYTHON, SANDBOX_TEST_SETTINGS,
                           read_jsonl, write_json)
 
 
@@ -265,9 +265,10 @@ class PreflightTests(FactoryTestCase):
         self.config["roles"] = {}
         self.config["vendors"] = {"required": ["opencode"], "optional": []}
         self.config["runners"]["opencode"]["probe_model"] = "opencode/free-model"
-        write_json(self.factory_home / "config.json", {
+        # the probe runs inside Factory's agent sandbox (red team 6, C1): the stand-in may write in the test folder
+        write_json(self.factory_home / "config.json", dict(SANDBOX_TEST_SETTINGS(self.tmp), **{
             "runners": {"opencode": {"bin_glob": str(versions / "*" / "opencode")}}
-        })
+        }))
         self.write_config()
         found = self.run_factory("preflight", "--only", "vendor:opencode",
                                  "--no-notify-test")

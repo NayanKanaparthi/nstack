@@ -7,6 +7,7 @@ adds a new stamped file under <factory home>/preflight/ and one index line.
 """
 
 import argparse
+import importlib
 import json
 import os
 import re
@@ -89,7 +90,7 @@ def _kill_group(proc):
             pass
 
 
-def _run(argv_or_cmd, limit, cwd=None, shell=False):
+def _run(argv_or_cmd, limit, cwd=None, shell=False, env=None):
     """Run once with stdin closed. Returns dict(state, code, out, err, seconds).
 
     state: ran | missing | timeout
@@ -97,7 +98,7 @@ def _run(argv_or_cmd, limit, cwd=None, shell=False):
     started = time.monotonic()
     try:
         proc = subprocess.Popen(argv_or_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, cwd=cwd, shell=shell,
+                                stderr=subprocess.PIPE, cwd=cwd, shell=shell, env=env,
                                 start_new_session=True, universal_newlines=True,
                                 errors="replace")
     except (OSError, ValueError):
@@ -228,7 +229,27 @@ def _probe_cloud(cfg, runner, model):
             cmd = [program, "run"] + (["-m", model] if model else []) + [PROMPT]
         else:  # cursor: login check only
             cmd = [program, "status"]
-        result = _run(cmd, limit, cwd=workdir)
+        # red team 6, C1: the model probe runs the agent program the way a build does, inside Factory's agent
+        # sandbox with the agent's scrubbed environment, so a pass here means it signs in and answers there
+        sandbox = importlib.import_module("sandbox")
+        if not (os.path.isfile(program) and os.access(program, os.X_OK)):
+            return {"ok": False, "reason": "not installed", "seconds": 0.0, "path": program,
+                    "fix": "install %s, or set runners.%s.bin in the factory settings" % (runner, runner)}
+        env = None
+        agent_tmp = tempfile.mkdtemp(prefix="factory-preflight-tmp-")
+        try:
+            try:
+                box = sandbox.for_agent(cfg, None, workdir, agent_tmp, runner, "the %s probe" % runner)
+            except sandbox.SandboxError as exc:
+                return {"ok": False, "reason": "the sandbox cannot be used", "fix": str(exc),
+                        "seconds": time.monotonic() - started, "path": program}
+            if box is not None:
+                cmd, _had = sandbox.codex_own_sandbox(cmd)
+                cmd = box.wrap(cmd)
+                env = sandbox.agent_env(cfg, runner, agent_tmp)
+            result = _run(cmd, limit, cwd=workdir, env=env)
+        finally:
+            shutil.rmtree(agent_tmp, ignore_errors=True)
     seconds = time.monotonic() - started
     passed = False
     if result["state"] == "ran" and result["code"] == 0:

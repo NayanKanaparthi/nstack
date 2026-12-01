@@ -4533,6 +4533,10 @@ def _review_kind(contract, result_line):
 ADDS_UP_REASON = "the record does not add up"
 SAME_USER_WARNING = ("Same user: a harmful builder could forge approvals or read keys until project code runs as a "
                      "separate user or inside Factory's sandbox.")
+# red team 6, C1: release steps run outside the sandbox, only with the owner's --owner-unsandboxed
+OWNER_RUN_WARNING = ("You ran %s outside Factory's sandbox (--owner-unsandboxed). A release step is never evidence "
+                     "that the work is right, and while it ran it could read and change anything you can, the "
+                     "record included.")
 
 
 def _breaks_enough(caught, valid):
@@ -4932,6 +4936,12 @@ def goals_board(build_dir, plan_pieces=None, now_e=None):
     for kind, (one, many) in _NOTE_WARNINGS:
         if note_counts.get(kind):
             warnings.append(_count_phrase(len(note_counts[kind]), one, many))
+    owner_run = sorted({line["step"] for line in trusted if line.get("unsafe") == "owner-run"
+                        and isinstance(line.get("step"), str)})
+    if owner_run:
+        warnings.append(OWNER_RUN_WARNING % (
+            "the release step " + owner_run[0] if len(owner_run) == 1 else
+            "the release steps " + ", ".join(owner_run[:-1]) + " and " + owner_run[-1]))
     every_run = [line for found in runs.values() for line in found]
     boxed = bool(every_run) and all(SANDBOX_LABEL in (line.get("labels") or []) for line in every_run)
     if every_run and not boxed and not all(any(isinstance(label, str) and label.startswith("Separate user")

@@ -523,14 +523,33 @@ def _copy_repo(repo, dest, omit=()):
 
 
 def _run(cmd, cwd):
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-    env.pop("FACTORY_TEST_LIMIT_S", None)
+    """Run the repository's own code (bin/test, the engine tests) for the tests-first check: inside Factory's
+    sandbox with the short environment, like every project command (red team 6, C1). It may write only its
+    copy and its own temporary folder, never the Factory home or a build, and reach no network."""
+    copies = importlib.import_module("copies")
+    sandbox = importlib.import_module("sandbox")
     try:
-        done = subprocess.run(cmd, cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              universal_newlines=True, timeout=RUN_LIMIT_S)
-    except subprocess.TimeoutExpired:
-        return 124, "timed out after %d seconds" % RUN_LIMIT_S
-    return done.returncode, done.stdout or ""
+        cfg = lib.lenient_config(Path(os.getcwd()))
+    except Exception:
+        cfg = {}
+    folders = copies.command_folder(None, prefix="factory-g05-")
+    box = None
+    try:
+        try:
+            args, shell, env, box = copies.boxed(list(cmd), str(cwd), folders, None, cfg,
+                                                 {"PYTHONDONTWRITEBYTECODE": "1"}, "the engine tests")
+        except sandbox.SandboxError as exc:
+            return 126, str(exc)
+        try:
+            done = subprocess.run(args, shell=shell, cwd=str(cwd), env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, universal_newlines=True, timeout=RUN_LIMIT_S)
+        except subprocess.TimeoutExpired:
+            return 124, "timed out after %d seconds" % RUN_LIMIT_S
+        return done.returncode, done.stdout or ""
+    finally:
+        if box is not None:
+            box.close()
+        copies.drop_folder(folders)
 
 
 RUNNER = """import sys, unittest

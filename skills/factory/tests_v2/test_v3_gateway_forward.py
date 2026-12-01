@@ -14,6 +14,7 @@ import socket
 import subprocess
 import time
 import unittest
+from urllib.parse import urlsplit
 
 from tests_v2.v3_gateway_upstream import KEY_ENV, GatewayCase, call, header, read_lines
 
@@ -133,10 +134,10 @@ class PassMode(GatewayCase):
         """A streamed reply reaches the client in pieces before the upstream has finished, unchanged,
         and its usage numbers are read from the stream."""
         _proc, urls, record = self.start()
-        host, port = urls["model"].split("://", 1)[1].rsplit(":", 1)
-        sock = socket.create_connection((host, int(port)), timeout=10)
+        parts = urlsplit(urls["model"])
+        sock = socket.create_connection((parts.hostname, parts.port), timeout=10)
         started = time.time()
-        request = (b"POST /v1/stream HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+        request = (b"POST " + parts.path.encode() + b"/v1/stream HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
                    b"Content-Length: 15\r\n\r\n{\"stream\":true}")
         sock.sendall(request)
         first = sock.recv(65536)
@@ -194,7 +195,7 @@ class PassMode(GatewayCase):
         """The address is 127.0.0.1; the listening socket is bound to it alone; stop ends that process."""
         proc, urls, _record = self.start()
         self.assertTrue(urls["model"].startswith("http://127.0.0.1:"))
-        port = int(urls["model"].rsplit(":", 1)[1])
+        port = urlsplit(urls["model"]).port
         lsof = shutil.which("lsof") or ("/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else None)
         if lsof:
             listing = subprocess.run([lsof, "-nP", "-a", "-p", str(proc.pid), "-iTCP", "-sTCP:LISTEN"],
