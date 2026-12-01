@@ -811,11 +811,11 @@ BLOCKS = (
     "Project commands and agents can write only in the folder they work in and their own temporary folders, and "
     "never the copy's git metadata (.git).",
     "Project commands cannot reach the internet: only their own run's app, gateway and proxy on this computer, and "
-    "the hosts you approve. Another run's gateway and proxy refuse them without that run's own token.",
+    "the hosts you approve. Another run's gateway and proxy refuse them without that run's own secret.",
     "Project commands can listen only on their own app's ports; agents cannot listen on any network port.",
-    "Project commands and agents cannot start background jobs, run AppleScript or send Apple events, open other "
-    "apps, use the clipboard or Spotlight, or reach your ssh-agent, gpg-agent or Docker; project code cannot ask "
-    "your keychain.",
+    "Project commands and agents cannot start background jobs, run AppleScript, send Apple events or open other "
+    "apps. They cannot use the clipboard or Spotlight, or reach your ssh-agent, gpg-agent or Docker; project code "
+    "cannot ask your keychain.",
     "Agents start without your exported keys, SSH_AUTH_SOCK or cloud settings.",
     "Project commands and agents cannot stop or signal Factory or other programs.",
 )
@@ -824,12 +824,12 @@ DOES_NOT_BLOCK = (
     "Project commands and agents can still read your other files that are not on the private list.",
     "Any program you run outside Factory can read the environment of your other programs, so a key you export in "
     "your shell is not hidden from them; keep service keys in a key file.",
-    "A Codex agent can read its own sign-in token (~/.codex/auth.json), because codex must sign in, and its "
-    "network is open. A Claude agent can ask your keychain for items, and macOS asks you first for any item that "
-    "is not claude's own.",
+    "An agent program that keeps its sign-in in a file can read that file, because it must sign in, and its "
+    "network is open. An agent program that signs in with your keychain can ask it for items, and macOS asks you "
+    "first for any item that is not its own.",
     "A project's app may listen on all addresses of its own port during a run, so other computers on your network "
     "could reach that one port while it runs.",
-    "Release steps you run with --owner-unsandboxed run outside the sandbox with your keys and network.",
+    "Release steps run outside the sandbox, with your keys and network, only when you ask for that yourself.",
     "Apple marks the sandbox tool as deprecated, though the major coding agents use it on macOS today.",
 )
 

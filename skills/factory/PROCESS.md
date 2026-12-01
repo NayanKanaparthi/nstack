@@ -198,7 +198,7 @@ Release candidate:
 
 Before GATE B, open `factory dashboard` once and check that what needs the owner and the plan read correctly.
 
-GATE B: the owner approves the candidate commit and the publish. After that: merge, tag, publish, then the smoke steps (`factory step release.smoke.<name>`). A broken publish gets a deprecation or yank plus a fixed patch release. Never overwrite a version.
+GATE B: the owner approves the candidate commit and the publish. After that: merge, tag, publish, then the smoke steps (`factory step release.smoke.<name> --owner-unsandboxed`; release steps run outside Factory's sandbox and are never evidence). A broken publish gets a deprecation or yank plus a fixed patch release. Never overwrite a version.
 
 ## Retro
 

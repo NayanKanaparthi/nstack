@@ -102,7 +102,7 @@
       "status": "on trust",
       "text": "`factory check` runs before each gate, and project commands run only through `factory step`.",
       "claims": [
-        "Project commands run through `factory step tests.fast`, `factory step evals.<metric id>`, `factory eval run <set id>` and `factory step release.steps.<name>`, never typed from memory.",
+        "Project commands run through `factory step tests.fast`, `factory step evals.<metric id>`, `factory eval run <set id>` and `factory step release.steps.<name> --owner-unsandboxed`, never typed from memory.",
         "Fix each finding with a late `factory log event`, or explain it to the owner.",
         "Project commands run through `factory step <name>`."
       ]
@@ -1118,11 +1118,11 @@
         "Nothing inside the sandbox can stop or signal Factory or your other programs.",
         "So an agent cannot read the record key, add a sealed line to the record, approve a contract with `factory contracts approve`, or edit a message in the outbox, and a project check cannot read the build folder or the gateway's key.",
         "Agents cannot read or change the Factory home or the build folder, so never ask an agent to run `factory` commands; you run them.",
-        "Agents: the same denials, except the exact files their own program needs to sign in; writing only in the folder they work in and their own temporary folder; network open except ports 4242 and 7878; no signals outside.",
+        "Agents: the same denials, except the exact files their own program needs to sign in; writing only in the folder they work in (never its `.git`) and their own temporary folder; network open, this computer's other ports included, except ports 4242 and 7878 and sockets in your home folder; no signals outside.",
         "An agent's own program may read the files it needs to sign in, and never write the files that hold its settings or standing instructions.",
-        "Project commands cannot reach the internet: only this computer, never ports 4242 and 7878, and the hosts you approve, over https through Factory's proxy.",
-        "On macOS every agent run (`factory run`, the driver's builders, test writers and checkers, reviewers, the researcher, summaries) and the project commands Factory runs for pieces and contract runs (installs, builds, piece checks, `factory step tests.*`, the fast tests, and every command of a contract run: install, build, setup, start, ready, check and confirm) start inside `/usr/bin/sandbox-exec` with rules Factory writes for that one command (`scripts/sandbox.py`).",
-        "Project commands: no reading or writing of the Factory home, the build folder, the gateway's key files or the private folders; writing only in the run's own folder (its copy, HOME, TMPDIR, data and results); outbound network only to this computer, never ports 4242 and 7878 (other ports here, including the gateways and proxies of other runs, stay reachable), plus the approved hosts over https through Factory's proxy (`HTTPS_PROXY`); no signals to programs outside the sandbox.",
+        "Project commands cannot reach the internet: on this computer they reach only their own run's app, spare ports, gateway and proxy, never ports 4242 and 7878, plus the hosts you approve, over https through Factory's proxy.",
+        "On macOS every agent run (`factory run`, the driver's builders, test writers and checkers, reviewers, the researcher, summaries, preflight's model probes) and every command that runs the project's code (installs, builds, piece checks, the fast tests, every `factory step` except release steps, eval runs and eval measures, `factory run --kind command`, bootstrap's engine-test runs, and every command of a contract run: install, build, setup, start, ready, check and confirm) start inside `/usr/bin/sandbox-exec` with rules Factory writes for that one command (`scripts/sandbox.py`).",
+        "Project commands: no reading or writing of the Factory home, the build folder, the gateway's key files or the private folders; writing only in the run's own folder (its copy, HOME, TMPDIR, data and results); outbound network only to their own run's ports on this computer, never ports 4242 and 7878, plus the approved hosts over https through Factory's proxy (`HTTPS_PROXY`); no signals to programs outside the sandbox.",
         "With the sandbox on (the default on macOS), every agent and every project command Factory runs for pieces and contract runs runs inside it and cannot read or write the Factory home, so it cannot reach the record key, the record, the outbox or `factory contracts approve`."
       ]
     },
@@ -1214,7 +1214,10 @@
         "test_c1_factory_run_kind_command_runs_inside_the_sandbox",
         "test_c1_a_preflight_model_probe_runs_under_the_agent_profile"
       ],
-      "claims": []
+      "claims": [
+        "Every command that runs your project's code runs inside the sandbox with the short environment, except release steps: installs, builds, piece checks, fast tests, every `factory step` except release steps, eval runs and eval measures, `factory run --kind command`, bootstrap's engine-test runs and every command of a contract run.",
+        "Every path that runs project code runs it inside the project sandbox with the short environment, so none can read the record key or your exported keys: eval runs (`factory eval run`), eval measures and every other `factory step` except release steps, `factory run --kind command` and bootstrap's engine-test runs; preflight's model probes run under the agent rules."
+      ]
     },
     {
       "id": "release-owner-run-unsafe",
@@ -1223,7 +1226,11 @@
       "tests": [
         "test_c1_a_release_step_needs_the_owners_flag_and_is_never_evidence"
       ],
-      "claims": []
+      "claims": [
+        "Release steps run outside the sandbox only when you add `--owner-unsandboxed` (for example `factory step release.steps.publish --owner-unsandboxed`); their record lines say owner-run and not evidence, they never count as a test result, and the board warns that they ran outside the sandbox.",
+        "Release steps run outside the sandbox only when you pass `--owner-unsandboxed`; their record lines say owner-run and not evidence, they never count as a test result, and the board warns that they ran outside the sandbox.",
+        "Factory refuses a release step without `--owner-unsandboxed`, records it as owner-run and never as evidence, and the board warns that it ran outside the sandbox."
+      ]
     },
     {
       "id": "sandbox-git-metadata",
@@ -1235,7 +1242,10 @@
         "test_c2_an_agent_cannot_write_git_metadata_and_factorys_git_still_works",
         "test_c2_an_install_that_rewrites_git_stops_the_contract_run"
       ],
-      "claims": []
+      "claims": [
+        "Project commands and agents cannot write the copy's `.git` file or folder, any `.git` inside it or above it, or the git folder a worktree's `.git` points to, and cannot move the copy away; Factory's own git commands run outside the sandbox.",
+        "Git metadata: project commands and agents cannot write the copy's `.git` file or folder, any `.git` inside it or above it, or the git folder a worktree's `.git` points to, and cannot move the copy away; Factory's own git commands run outside the sandbox."
+      ]
     },
     {
       "id": "sandbox-own-run-ports",
@@ -1248,7 +1258,11 @@
         "test_h3_the_proxy_refuses_a_request_without_its_runs_token",
         "test_this_runs_own_ports_are_reachable_and_factorys_ports_are_not"
       ],
-      "claims": []
+      "claims": [
+        "Project commands cannot reach the internet: on this computer they reach only their own run's app, spare ports, gateway and proxy, never ports 4242 and 7878, plus the hosts you approve, over https through Factory's proxy.",
+        "Each gateway and proxy refuses a request without its own run's secret token, so one run cannot use another run's gateway or proxy.",
+        "A project command reaches only its own run's ports on this computer (its app, its spare ports, its gateway and its proxy), and each gateway and proxy refuses a request without its own run's secret token, so a second run cannot use the first run's gateway or proxy."
+      ]
     },
     {
       "id": "sandbox-no-deputies",
@@ -1264,7 +1278,12 @@
         "test_h4_sensitive_services_are_refused",
         "test_h4_no_ssh_agent_or_private_socket"
       ],
-      "claims": []
+      "claims": [
+        "Project commands listen only on their own app port (`FACTORY_PORT`) and spare ports (`FACTORY_SPARE_PORTS`), and agents listen on no network port.",
+        "Nothing inside the sandbox can submit launchd jobs, run osascript, cron or at, send Apple events, open other apps, use the clipboard or Spotlight, or connect to your ssh-agent, gpg-agent or Docker sockets, and project code cannot use the keychain service.",
+        "Listening: a project command may listen only on its contract run's app port (`FACTORY_PORT`), its spare ports (`FACTORY_SPARE_PORTS`, three ports separated by commas, given to every project command) and sockets in its own folders; agents listen on no network port.",
+        "Helpers outside the sandbox: inside the sandbox nothing submits launchd jobs, runs osascript, cron, at or batch, sends Apple events, opens other apps (LaunchServices), uses the clipboard or Spotlight, or connects to your ssh-agent, gpg-agent or Docker sockets, and project code never uses the keychain service."
+      ]
     },
     {
       "id": "agent-scrubbed-environment",
@@ -1275,7 +1294,12 @@
         "test_h5_the_owner_can_add_a_name_an_agent_program_needs",
         "test_h5_codex_reads_only_its_sign_in_and_settings_and_writes_only_its_installation_id"
       ],
-      "claims": []
+      "claims": [
+        "For Claude Code that is two keychain files; Codex may read the `~/.codex` folder itself, `auth.json` and `config.toml` (read, not replace), and may write only `installation_id` there.",
+        "Agents start with a short environment: no exported service keys, `SSH_AUTH_SOCK`, cloud settings, `FACTORY_HOME` or build name.",
+        "The agent's environment: agents start with a scrubbed environment (no exported service keys, `SSH_AUTH_SOCK`, cloud settings, `FACTORY_HOME` or build name), and you may add names with `sandbox.agent_env`.",
+        "Codex may read only the `~/.codex` folder itself, `auth.json` and `config.toml`, and write only `installation_id`."
+      ]
     }
   ]
 }

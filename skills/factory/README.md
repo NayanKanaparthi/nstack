@@ -65,25 +65,33 @@ An outside red team reviewed this design and gave the exact honest label for a p
 
 ## The sandbox (macOS)
 
-On macOS, Factory starts its agents (test writer, builder, checker, reviewers, researcher, summaries) and the project commands it runs for pieces and contract runs (installs, builds, piece checks, fast tests, and the setup, start, ready, check and confirm commands of a contract run) inside Apple's built-in sandbox, `sandbox-exec`, the same mechanism Claude Code's and Codex's own sandboxes use on macOS. Some commands still run outside it today; they are listed under "What it does not block". Each command gets rules written for it alone, and everything it starts keeps them.
+On macOS, Factory starts every agent (test writer, builder, checker, reviewers, researcher, summaries, and preflight's model probes) and every command that runs your project's code inside Apple's built-in sandbox, `sandbox-exec`, the same mechanism Claude Code's and Codex's own sandboxes use on macOS. Each command gets rules written for it alone, and everything it starts keeps them.
+
+- Every command that runs your project's code runs inside the sandbox with the short environment, except release steps: installs, builds, piece checks, fast tests, every `factory step` except release steps, eval runs and eval measures, `factory run --kind command`, bootstrap's engine-test runs and every command of a contract run. [enforced by code]
+- Release steps run outside the sandbox only when you add `--owner-unsandboxed` (for example `factory step release.steps.publish --owner-unsandboxed`); their record lines say owner-run and not evidence, they never count as a test result, and the board warns that they ran outside the sandbox. [enforced by code]
 
 What it blocks:
 
 - Agents and project commands cannot read or change the Factory home: the build folders, the record and its key, the seals, the outbox and your machine settings. [enforced by code]
 - Agents and project commands cannot read the gateway's key files or your private folders (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.claude`, `~/.codex`, your keychains, browser profiles and the rest of the `sandbox.private` list). [enforced by code]
-- An agent's own program may read the files it needs to sign in, and never write the files that hold its settings or standing instructions. [enforced by code] For Claude Code that is two keychain files; Codex may read and write the whole `~/.codex` folder apart from those settings files, its sign-in file included.
+- An agent's own program may read the files it needs to sign in, and never write the files that hold its settings or standing instructions. [enforced by code] For Claude Code that is two keychain files; Codex may read the `~/.codex` folder itself, `auth.json` and `config.toml` (read, not replace), and may write only `installation_id` there. [enforced by code]
 - Agents and project commands can write only in the folder they work in (a piece's own copy, or the folder a contract run made) and their own temporary folders. [enforced by code]
-- Project commands cannot reach the internet: only this computer, never ports 4242 and 7878, and the hosts you approve, over https through Factory's proxy. [enforced by code] Other ports on this computer stay reachable, including the gateways and proxies Factory starts for other runs.
+- Project commands and agents cannot write the copy's `.git` file or folder, any `.git` inside it or above it, or the git folder a worktree's `.git` points to, and cannot move the copy away; Factory's own git commands run outside the sandbox. [enforced by code]
+- Project commands cannot reach the internet: on this computer they reach only their own run's app, spare ports, gateway and proxy, never ports 4242 and 7878, plus the hosts you approve, over https through Factory's proxy. [enforced by code] Each gateway and proxy refuses a request without its own run's secret token, so one run cannot use another run's gateway or proxy. [enforced by code]
+- Project commands listen only on their own app port (`FACTORY_PORT`) and spare ports (`FACTORY_SPARE_PORTS`), and agents listen on no network port. [enforced by code] A project test that asks the system for any free port (port 0) is refused; have it take one of the three ports listed in `FACTORY_SPARE_PORTS` instead.
+- Nothing inside the sandbox can submit launchd jobs, run osascript, cron or at, send Apple events, open other apps, use the clipboard or Spotlight, or connect to your ssh-agent, gpg-agent or Docker sockets, and project code cannot use the keychain service. [enforced by code]
+- Agents start with a short environment: no exported service keys, `SSH_AUTH_SOCK`, cloud settings, `FACTORY_HOME` or build name. [enforced by code] They keep what a command-line program needs (such as `PATH`, `HOME`, language, certificate and proxy settings), and you can add names in `sandbox.agent_env` in your machine settings.
 - Nothing inside the sandbox can stop or signal Factory or your other programs. [enforced by code]
 - So an agent cannot read the record key, add a sealed line to the record, approve a contract with `factory contracts approve`, or edit a message in the outbox, and a project check cannot read the build folder or the gateway's key. [enforced by code]
 
 What it does not block:
 
-- Agents keep their network, so an agent can still send the code it was given to its model provider.
+- Agents keep their network and this computer's other ports (apart from 4242 and 7878), so an agent can still send the code it was given to its model provider; another run's gateway or proxy still refuses it without that run's token.
 - Agents and project commands still run as your own user and can read your other files that are not on the private list.
 - Any program you run can read the environment of your other programs, so a key you export in your shell is not hidden; give the gateway its key in a key file.
-- A codex agent can read and replace codex's own sign-in file (`~/.codex/auth.json`), and a claude agent can ask your keychain for items; macOS asks you first for any item that is not claude's own.
-- Release steps (you run those yourself, as the owner), eval runs and eval measures, bootstrap audit commands, preflight's model probes and `factory run --kind command` run outside the sandbox, as your own user with your full environment.
+- A codex agent can read codex's own sign-in token (`~/.codex/auth.json`), because codex must sign in, and its network is open. Claude and codex agents can ask your keychain for items (claude signs in with it, codex checks certificates with it); macOS asks you first for any item that is not the program's own.
+- During a contract run your app may listen on all addresses (0.0.0.0) of its own port, so other computers on your network could reach that one port while the run lasts.
+- Release steps you run with `--owner-unsandboxed`, and the release login checks of `factory preflight --release`, run outside the sandbox with your keys and network.
 - Apple marks `sandbox-exec` as deprecated, though Claude Code and Codex use it on macOS today.
 
 When the sandbox is on and cannot be used (`sandbox-exec` is missing, or a rule set does not apply), Factory refuses to run the agent or the command and says why, with no quiet fallback. [enforced by code] Only your machine settings file can turn it off, and only with a reason; the board then says Not sandboxed. [enforced by code] On Linux the equivalent is bubblewrap, which is not built yet, so there the board says Not sandboxed.
@@ -120,7 +128,7 @@ Good to know:
 
 - Factory saves approved work to your current git branch as commits named like "factory: <piece> approved". A release step never runs without your yes on the exact work. [enforced by code] Nothing is pushed before then. [on trust]
 - It adds a settings file (`factory.json`) and your plan files to the project. Keep them or commit them; they hold no secrets.
-- Your builds, the record and the dashboard stay on your computer, and the dashboard is shown only to you. What leaves it: the prompts your AI tools send to their own companies; when research is used, the question you approved in the plan and the goal's approved claim, which go to the researcher's model company and the web services it searches; and whatever your project's own commands (builds, installs, checks and tests) send, because they can reach the internet when Factory's sandbox is off. With the sandbox on, they reach only this computer and the hosts you approve, over https through Factory's proxy.
+- Your builds, the record and the dashboard stay on your computer, and the dashboard is shown only to you. What leaves it: the prompts your AI tools send to their own companies; when research is used, the question you approved in the plan and the goal's approved claim, which go to the researcher's model company and the web services it searches; and whatever your project's own commands (builds, installs, checks and tests) send, because they can reach the internet when Factory's sandbox is off. With the sandbox on, they reach only their own run's ports on this computer and the hosts you approve, over https through Factory's proxy; release steps you run with `--owner-unsandboxed` keep your network.
 
 ## Words you will see
 
