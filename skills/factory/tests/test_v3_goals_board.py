@@ -351,7 +351,7 @@ def _test_top_card_names_the_unsettled_goals(self):
         self.assertEqual(calm.get("title"), "Not every goal passed its check")
         self.assertEqual(calm.get("tone"), "stalled")
         self.assertIn("1 failed", calm.get("text", ""))
-        self.assertIn("could not be judged", calm.get("text", ""))
+        self.assertIn("1 couldn't tell", calm.get("text", ""))
         self.assertIn("not checked yet", calm.get("text", ""))
         self.assertFalse(lib.plain_check(calm["title"], ()))
         self.assertFalse(lib.plain_check(calm["text"], ()))

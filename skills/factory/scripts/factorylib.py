@@ -5348,7 +5348,7 @@ def board(build_dir, now_value=None, cfg=None):
     unsettled = [g for g in goals["items"] if g.get("result") in ("failed", "couldnt_tell", "not_yet")]
     if unsettled and isinstance(owner, dict) and owner.get("calm") is not None:
         parts = []
-        for key, word in (("failed", "failed"), ("couldnt_tell", "could not be judged"),
+        for key, word in (("failed", "failed"), ("couldnt_tell", "couldn't tell"),
                           ("not_yet", "not checked yet")):
             n = sum(1 for g in unsettled if g.get("result") == key)
             if n:
