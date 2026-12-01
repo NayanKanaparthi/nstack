@@ -1170,7 +1170,7 @@
         "Project commands cannot reach the internet: on this computer they reach only their own run's app, spare ports, gateway and proxy, never ports 4242 and 7878, plus the hosts you approve, over https through Factory's proxy.",
         "On macOS every agent run (`factory run`, the driver's builders, test writers and checkers, reviewers, the researcher, summaries, preflight's model probes) and every command that runs the project's code (installs, builds, piece checks, the fast tests, every `factory step` except release steps, eval runs and eval measures, `factory run --kind command`, bootstrap's engine-test runs, and every command of a contract run: install, build, setup, start, ready, check and confirm) start inside `/usr/bin/sandbox-exec` with rules Factory writes for that one command (`scripts/sandbox.py`).",
         "With the sandbox on (the default on macOS), every agent and every project command Factory runs for pieces and contract runs runs inside it and cannot read or write the Factory home, so it cannot reach the record key, the record, the outbox or `factory contracts approve`.",
-        "Project commands: no reading or writing of the Factory home, the build folder, the gateway's key files or the private folders; writing only in the run's own folder, each part of a contract run in its own places (setup steps in the copy, HOME, their TMPDIR and the data folder; the started app only in the data folder and its own TMPDIR; the check in the copy, HOME, the data folder, its own TMPDIR and its fresh results folder, which nothing else in the run can write); outbound network only to their own run's ports on this computer, never ports 4242 and 7878, plus the approved hosts over https through Factory's proxy (`HTTPS_PROXY`); no signals to programs outside the sandbox."
+        "Project commands: no reading or writing of the Factory home, the build folder, the gateway's key files or the private folders; writing only in the run's own folder, each part of a contract run in its own places (install and build steps in the copy, HOME and their TMPDIR; the setup command there and in the data folder; the started app only in the data folder and its own TMPDIR; the check in the copy, HOME, the data folder, its own TMPDIR and its fresh results folder, which nothing else in the run can write); outbound network only to their own run's ports on this computer, never ports 4242 and 7878, plus the approved hosts over https through Factory's proxy (`HTTPS_PROXY`); no signals to programs outside the sandbox."
       ]
     },
     {
@@ -1443,15 +1443,16 @@
     {
       "id": "contract-run-fresh-root",
       "status": "enforced",
-      "text": "After the setup steps of a contract run, Factory stops the setup processes it finds still running from the staging folder and builds a new folder no setup step could write, from git's own bytes and the sealed setup output copied byte for byte; the app, the check and the confirmation run only there, on new ports.",
+      "text": "After the setup steps of a contract run, Factory stops the setup processes it finds still running from the staging folder and builds a new folder no setup step could write, from git's own bytes and the sealed setup output and data snapshot copied byte for byte; the app, the check and the confirmation run only there, on new ports.",
       "claims": [
-        "When the install, build and setup steps end, Factory moves their staging folder aside, stops every process it finds still running from it (by process id: its working folder, program or an open file is in the staging folder; never by name), and builds a new folder that, with the sandbox on, no setup step could ever write, from the commit's files written from git's own bytes and modes and the sealed setup output copied byte for byte, never linked; the app, the check and the confirmation run only there, on new ports."
+        "When the install, build and setup steps end, Factory moves their staging folder aside, stops every process it finds still running from it (by process id: its working folder, program or an open file is in the staging folder; never by name), and builds a new folder that, with the sandbox on, no setup step could ever write, from the commit's files written from git's own bytes and modes and the sealed setup output and the sealed data snapshot copied byte for byte, never linked; the app, the check and the confirmation run only there, on new ports."
       ],
       "tests": [
         "test_a_detached_setup_process_that_swaps_the_subject_during_the_check_never_passes",
         "test_a_detached_setup_process_hidden_from_the_scan_still_cannot_change_the_run_folder",
         "test_the_run_folder_is_new_and_the_setup_profile_cannot_write_it_even_through_the_staging_path",
-        "test_control_an_honest_setup_with_dependency_output_still_passes_from_the_new_root"
+        "test_control_an_honest_setup_with_dependency_output_still_passes_from_the_new_root",
+        "test_control_honest_plain_data_is_sealed_named_in_setup_output_and_the_run_passes"
       ]
     },
     {
@@ -1498,6 +1499,24 @@
         "test_an_owner_proxy_on_another_address_opens_no_port_on_any_address",
         "test_factorys_relay_chains_to_the_owner_proxy_and_still_refuses_local_destinations",
         "test_control_a_proxy_the_owner_lists_in_the_machine_settings_is_used"
+      ]
+    },
+    {
+      "id": "contract-run-data-sealed",
+      "status": "enforced",
+      "text": "In a contract run only the setup command may write the data folder, and only plain data: it is snapshotted when setup ends (path, sha256, mode, link target), code, executables, special files and links named like code or pointing outside it are refused, and the snapshot is sealed in setup-output.json, copied into the run folder with the sealed copier and named by a pass.",
+      "claims": [
+        "The install and build steps' sandbox denies the data folder (`FACTORY_DATA`), and with the sandbox off anything they leave there stops the run; when the contract's setup command ends, Factory snapshots the data folder (path, sha256, mode and link target of every entry), stops the run on code, an executable file, a special file, or a link named like code or pointing outside the data folder, seals the snapshot in `setup-output.json`, copies only that snapshot into the new folder, and a pass names it."
+      ],
+      "tests": [
+        "test_a_build_step_that_writes_a_helper_into_the_data_folder_is_refused",
+        "test_an_install_step_that_writes_the_data_folder_is_refused_even_plain_data",
+        "test_with_the_sandbox_off_a_build_step_that_writes_the_data_folder_is_still_refused",
+        "test_the_build_profile_does_not_name_the_data_folder_as_writable_and_traps_it",
+        "test_a_setup_step_that_writes_a_code_file_into_data_is_refused",
+        "test_a_setup_step_that_writes_an_executable_into_data_is_refused",
+        "test_a_link_in_data_that_points_outside_it_is_refused",
+        "test_control_honest_plain_data_is_sealed_named_in_setup_output_and_the_run_passes"
       ]
     }
   ]

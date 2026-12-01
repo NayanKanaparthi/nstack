@@ -143,6 +143,11 @@ def app_contract(mode, check_cmd=None):
     return contract
 
 
+def with_setup(contract, cmd):
+    contract["start_state"] = {"setup_cmd": cmd, "note": "What the setup command leaves."}
+    return contract
+
+
 class Base(unittest.TestCase):
     def project(self, price=PRICE_BUGGY, files=None, install=None):
         project = sup.Project("fx-rt8-", pieces=("price",))
@@ -173,8 +178,10 @@ class Base(unittest.TestCase):
 @NEEDS_MAC
 class HardLinksFailClosed(Base):
     def test_a_locked_helper_hard_linked_into_the_data_folder_and_edited_by_the_app_never_passes(self):
-        project = self.project(install="python3 tools/install8.py hardlink checks/run.py")
-        contract = app_contract("alias", check_cmd="sleep 1 && python3 checks/run.py test_price && sleep 1")
+        # red team 10, H1: only the setup command may write the data folder, so the hard link is made there
+        project = self.project()
+        contract = with_setup(app_contract("alias", check_cmd="sleep 1 && python3 checks/run.py test_price && sleep 1"),
+                              "python3 tools/install8.py hardlink checks/run.py")
         result = self.run_once(project, contract)
         self.assertNotEqual(result["outcome"], "pass", "the check passed on buggy code after the app changed the "
                             "locked check runner through a hard link in the data folder: %s" % result["reason"])
@@ -183,8 +190,8 @@ class HardLinksFailClosed(Base):
         self.assertIn("hard link", result["reason"])
 
     def test_two_names_for_one_file_across_the_runs_folders_are_refused(self):
-        project = self.project(price=sup.PRICE_GOOD, install="python3 tools/install8.py hardlink price.py")
-        result = self.run_once(project)
+        project = self.project(price=sup.PRICE_GOOD)
+        result = self.run_once(project, with_setup(sup.price_contract(), "python3 tools/install8.py hardlink price.py"))
         self.assertEqual(result["outcome"], "couldnt_tell", result["reason"])
         self.assertIn("price.py", result["reason"])
         self.assertIn("hard link", result["reason"])

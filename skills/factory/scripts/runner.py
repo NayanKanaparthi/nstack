@@ -5,7 +5,8 @@ For one run it makes a fresh git worktree of the exact candidate commit in a sta
 HOME, TMPDIR, data folder and port, and installs, builds and sets up there. Then (red team 9, C1) it moves the
 staging folder aside, stops the setup processes still running from it (by process id), and builds a new run
 folder no setup step could write: the tree under test written from git's own bytes and modes, the sealed setup
-output copied byte for byte. There, on new ports, it starts the app in the background and waits until it is
+output and the sealed data snapshot (red team 10, H1: the data folder as the setup command left it, plain data
+only) copied byte for byte. There, on new ports, it starts the app in the background and waits until it is
 ready, runs the contract's check with a time limit, runs the independent confirmation, stops only the
 processes it started (by their own process group), then writes a sealed evidence manifest into the build
 folder (outside the copy) and one `contract_run` line on the record.
@@ -23,7 +24,11 @@ app cannot write the copy, the check's files or its results, and every locked fi
 before and after the check (red team 7, C2). Every file in the copy, the data folder, HOME and the results has one
 name (no hard link, no file twice by device and inode), the sealed setup output is hashed again around the check,
 and the check cannot read the piece's files that are not the goal's subject.files (red team 8, C1 and H1). The fresh copy is compared with git's own bytes, and setup output
-may hold code only in the dependency folders, sealed by manifest and named by a pass (red team 7, C3).
+may hold code only in the dependency folders, sealed by manifest and named by a pass (red team 7, C3). Only
+the contract's setup command may write the data folder (the install and build profiles deny it); when it ends
+the data folder is snapshotted (path, sha256, mode, link target), must hold plain data only (no code, executable,
+special file or link pointing outside it), and is sealed in the same manifest and named by a pass (red team 10,
+H1). The app may change its own copy of that data while it runs.
 Known limits: the run is on this computer, as your own user unless run_as is set (the labels say so). A setup
 process that leaves its process group (setsid, a daemon) and also leaves the staging folder (no working folder,
 program or open file there) is not found or stopped; it can write nothing the check reads and cannot listen on
@@ -677,42 +682,6 @@ def copy_sealed(source_top, target_top, name, entry):
     return digest == entry.get("sha256")
 
 
-def copy_plain_tree(source_top, target_top):
-    """Copy the data folder setup left (never sealed: the app may change it) into the run folder: folders and
-    plain files byte for byte, links made again with their own target text, nothing else (no socket, no pipe)."""
-    source_top = str(source_top)
-    for here, folders, files in os.walk(source_top):
-        rel_here = os.path.relpath(here, source_top)
-        rel_here = "" if rel_here == "." else rel_here.replace(os.sep, "/")
-        keep = []
-        for name in folders:
-            path = os.path.join(here, name)
-            rel = (rel_here + "/" + name) if rel_here else name
-            if os.path.islink(path):
-                files.append(name)
-            else:
-                safe_makedirs(target_top, rel)
-                keep.append(name)
-        folders[:] = keep
-        for name in files:
-            path = os.path.join(here, name)
-            rel = (rel_here + "/" + name) if rel_here else name
-            target = os.path.join(str(target_top), rel)
-            try:
-                info = os.lstat(path)
-            except OSError:
-                continue
-            if stat.S_ISLNK(info.st_mode):
-                os.symlink(os.readlink(path), target)
-            elif stat.S_ISREG(info.st_mode):
-                try:
-                    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                except OSError:
-                    continue
-                with os.fdopen(fd, "rb") as handle:
-                    _write_new(target, iter(lambda: handle.read(1 << 20), b""), bool(info.st_mode & stat.S_IXUSR))
-
-
 LSOF = "/usr/sbin/lsof"
 LEFTOVER_ROUNDS = 8
 
@@ -923,6 +892,8 @@ class _Run(object):
         self.top = None
         self.setup_ports = []
         self.setup_profile_sha256 = None
+        self.build_profile_sha256 = None
+        self.data_refused = []
         self.setup_processes = None
         self.run_root = None
         self.results = None
@@ -978,9 +949,14 @@ class _Run(object):
                                            listen=[self.port], reach=sandbox.loopback_ports(self.env_extra.values()),
                                            work=[self.copy], avoid=self.setup_ports)
             if self.box is not None and stage:
-                self.boxes = {"setup": self.box}
+                # red team 10, H1: the install and build steps may not write the data folder; only the contract's
+                # setup command may (its output there is then sealed). A write there stops the step at once.
+                self.boxes = {"setup": self.box,
+                              "build": self.box.variant([self.copy] + own("home", "tmp"), own("data"),
+                                                        "the install and build steps")}
                 self.setup_ports = sorted(set(self.box.ports) | {self.port})
                 self.setup_profile_sha256 = hashlib.sha256(self.box.profile.encode("utf-8")).hexdigest()
+                self.build_profile_sha256 = hashlib.sha256(self.boxes["build"].profile.encode("utf-8")).hexdigest()
             elif self.box is not None:
                 # red team 7, C2: the started app may write only its data folder and its own TMPDIR; a write to the
                 # copy, the run's HOME, the setup or check folders or the results stops it (and so the run)
@@ -1062,18 +1038,19 @@ class _Run(object):
         for name in names:
             if (self.root / name).is_dir():
                 os.chmod(str(self.root / name), 0o777)
-        for folder, dirs, files in os.walk(str(self.copy)):
-            os.chmod(folder, 0o777)
-            for name in files:
-                target = os.path.join(folder, name)
-                if not os.path.islink(target):
-                    os.chmod(target, os.stat(target).st_mode | 0o666)
+        for top in (self.copy, self.root / "data"):  # the app may change its own copy of the data
+            for folder, dirs, files in os.walk(str(top)):
+                os.chmod(folder, 0o777)
+                for name in files:
+                    target = os.path.join(folder, name)
+                    if not os.path.islink(target):
+                        os.chmod(target, os.stat(target).st_mode | 0o666)
 
     def env(self, part="setup"):
         """The environment of one part of the run (TMP_OF): its own TMPDIR, and Python's byte code kept there
         (PYTHONPYCACHEPREFIX, red team 7, C3), so no __pycache__ in the copy is ever written or read. Only the
         check gets FACTORY_RESULTS."""
-        tmp = self.root / TMP_OF[part]
+        tmp = self.root / TMP_OF.get(part, TMP_OF["setup"])
         env = project_env(self.root / "home", tmp, self.env_extra)
         env.update({"FACTORY_RUN_ID": self.run_id, "FACTORY_FRESH": self.fresh,
                     "FACTORY_PORT": str(self.port), "FACTORY_DATA": str(self.root / "data"),
@@ -1160,10 +1137,15 @@ class _Run(object):
         self.steps.append(item)
         return item
 
-    def must_pass(self, name, cmd, timeout, what):
-        item = self.step(name, cmd, timeout)
+    def must_pass(self, name, cmd, timeout, what, part="setup"):
+        item = self.step(name, cmd, timeout, part)
         if item["timed_out"]:
             raise RunProblem("the %s ran past its time limit of %s seconds" % (what, timeout))
+        if part == "build" and item["exit_code"] in (-signal.SIGKILL, 128 + signal.SIGKILL) \
+                and self.box_of("build") is not None:
+            raise RunProblem("the %s was stopped by Factory's sandbox (exit %s): it tried to write the data folder "
+                             "(FACTORY_DATA), which only the contract's setup command may write"
+                             % (what, item["exit_code"]))
         if item["exit_code"] != 0:
             raise RunProblem("the %s failed (exit %s)" % (what, item["exit_code"]))
         return item
@@ -1588,7 +1570,8 @@ class _Run(object):
         if missing:
             raise RunProblem("the fresh copy does not hold every file of the commit (%s)" % ", ".join(missing[:5]))
         self.refuse_copy_not_commit(state)
-        return {"copy": state, "git": self.git_link(), "home": disk_state(self.root / "home")}
+        return {"copy": state, "git": self.git_link(), "home": disk_state(self.root / "home"),
+                "data": disk_state(self.root / "data")}
 
     def refuse_copy_not_commit(self, state):
         """Red team 7, C3: every tracked file of the fresh copy holds git's own bytes and mode for the tree under
@@ -1614,8 +1597,9 @@ class _Run(object):
                              "commit" % (", ".join(wrong[:5]), " and %d more" % (len(wrong) - 5) if len(wrong) > 5
                                          else ""))
 
-    def setup_changes(self, snapshot):
-        """(refused [(path, why)], output {path: sha256}, home {path: sha256}) since `snapshot`."""
+    def setup_changes(self, snapshot, what="setup step"):
+        """The refused [(path, why)] in the copy and HOME since `snapshot`; sets setup_output (the copy's output,
+        HOME and the data folder) and data_refused (the data folder's own refusals, data_changes)."""
         from contracts import output_dirs_of
         dirs = output_dirs_of(self.contract)
         protected = []
@@ -1657,8 +1641,69 @@ class _Run(object):
                 refused.append(("~/" + name, why))
             else:
                 home[name] = self.output_entry(self.root / "home", name, entry)
-        self.setup_output = {"dirs": dirs, "files": output, "home_files": home}
+        data, data_dirs, self.data_refused = self.data_changes(snapshot, what)
+        self.setup_output = {"dirs": dirs, "files": output, "home_files": home, "data_files": data,
+                             "data_dirs": data_dirs}
         return refused
+
+    # red team 10, H1: the data folder (FACTORY_DATA) is written only by the contract's setup command. The install
+    # and build steps' sandbox profile denies it (a write stops the step), and with the sandbox off anything they
+    # left there is refused here. When the setup command ends, the data folder is snapshotted (path, sha256, mode
+    # and link target of every entry, and its folders) and must hold plain data only; that snapshot is sealed in
+    # setup-output.json, copied into the run folder by copy_sealed and named by a pass. The app may change its own
+    # copy at runtime, so it is not hashed again around the check.
+
+    def data_changes(self, snapshot, what):
+        """(sealed {name: entry}, folders [name], refused [(path, why)]) of the data folder after `what`."""
+        top = self.root / "data"
+        before = snapshot.get("data") or {}
+        now = disk_state(top)
+        refused = []
+        if what != "setup step":
+            for name in sorted(set(before) | set(now)):
+                if before.get(name) != now.get(name):
+                    refused.append(("FACTORY_DATA/" + name, "written by the %s; only the contract's setup command "
+                                    "may write the data folder" % what))
+            return {}, [], refused
+        data = {}
+        for name, entry in sorted(now.items()):
+            why = self.data_problem(name, entry, top)
+            if why:
+                refused.append(("FACTORY_DATA/" + name, why))
+            else:
+                data[name] = self.output_entry(top, name, entry)
+        folders = []
+        for here, dirs, _files in os.walk(str(top)):
+            dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(here, d)))
+            for name in dirs:
+                rel = os.path.relpath(os.path.join(here, name), str(top)).replace(os.sep, "/")
+                if _safe_name(rel):
+                    folders.append(rel)
+                else:
+                    refused.append(("FACTORY_DATA/" + rel, "a folder name Factory will not copy"))
+        return data, folders, refused
+
+    @staticmethod
+    def data_problem(name, entry, top):
+        """Why one entry the setup command left in the data folder must be refused, or None: the setup output
+        rules outside the dependency folders (red team 7, C3), with the data folder as the only place a link may
+        point. Code, an executable, a special file, a link named like code or pointing outside the data folder,
+        and a name Factory will not copy are refused."""
+        if not _safe_name(name):
+            return "a name Factory will not copy"
+        if entry is None or (entry[0] == "file" and entry[2] is None):
+            return "a file Factory could not read"
+        if entry[0] == "other":
+            return "not a plain file or link (a socket, pipe or device)"
+        if entry[0] == "link":
+            if not inside_folder(os.path.join(str(top), name), top):
+                return "a link that points outside the data folder"
+            if name.lower().endswith(CODE_SUFFIXES):
+                return "a link named like code; the data folder may hold only plain data"
+            return None
+        if is_code(name, entry):
+            return "code (an executable file or a file named like code); the data folder may hold only plain data"
+        return None
 
     def output_problem(self, name, entry, base, top, dependency):
         """Red team 7, C3: why one new file a setup step left must be refused, or None. Anywhere: a link that
@@ -1718,14 +1763,22 @@ class _Run(object):
         a file with two names (red team 8, C1)."""
         self.refuse_aliases("after the %s" % what)
         self.refuse_lockfile_changes(what)
-        refused = self.setup_changes(snapshot)
+        refused = self.setup_changes(snapshot, what)
         if refused:
             shown = ", ".join("%s (%s)" % (name, why) for name, why in refused[:5])
             more = " and %d more" % (len(refused) - 5) if len(refused) > 5 else ""
-            self.setup_refused = [name for name, _why in refused]
+            self.setup_refused = [name for name, _why in refused + self.data_refused]
             raise RunProblem("the %s changed project files, not only installed packages or build output: %s%s. "
                              "Factory would then test code that is not the recorded commit and not what merges, "
                              "so it did not run the check" % (what, shown, more))
+        if self.data_refused:
+            refused = self.data_refused
+            shown = ", ".join("%s (%s)" % (name, why) for name, why in refused[:5])
+            more = " and %d more" % (len(refused) - 5) if len(refused) > 5 else ""
+            self.setup_refused = [name for name, _why in refused]
+            raise RunProblem("the %s left in the data folder what Factory will not seal as data: %s%s. The app and "
+                             "the check would read it while it is never merged, so Factory did not run the check"
+                             % (what, shown, more))
 
     # red team 9, C1: a setup process that leaves its process group (setsid, a daemon) keeps the setup profile,
     # which may write the staging copy, HOME and data folder. So once setup is checked and sealed, Factory itself
@@ -1755,8 +1808,7 @@ class _Run(object):
         self.make_run_folders(root)
         copy = root / "copy"
         self.build_run_copy(copy)
-        self.copy_setup_output(gone, root)
-        copy_plain_tree(gone / "data", root / "data")
+        self.copy_setup_output(gone, root)  # with the sealed data snapshot (red team 10, H1)
         for item in sorted(os.listdir(str(gone / "logs"))):
             source = gone / "logs" / item
             if source.is_file() and not source.is_symlink():
@@ -1766,7 +1818,8 @@ class _Run(object):
         self.port = free_port(avoid=list(self.setup_ports) + [self.setup_port])
         self.run_root = {"fresh": True, "staging": str(stage), "staging_moved_to": gone.name, "run": root.name,
                          "setup_port": self.setup_port, "port": self.port,
-                         "setup_profile_sha256": self.setup_profile_sha256}
+                         "setup_profile_sha256": self.setup_profile_sha256,
+                         "build_profile_sha256": self.build_profile_sha256}
         if self.run_as:
             self.open_up_for_run_as()
         self.folder_ids = None
@@ -1796,8 +1849,9 @@ class _Run(object):
     def copy_setup_output(self, gone, root):
         """The sealed setup output (setup_changes) copied from the moved staging folder into the run folder: each
         file's bytes are hashed as they are copied and must be the sealed sha256 and mode, each link is made again
-        with its sealed target, and the folders setup made in the output folders and HOME are made again. A file
-        that changed after it was sealed stops the run."""
+        with its sealed target, and the folders setup made in the output folders and HOME are made again. The data
+        folder is made from its sealed snapshot the same way, and nothing else the staging data folder holds is
+        copied (red team 10, H1). A file that changed after it was sealed stops the run."""
         if not self.setup_output:
             return
         dirs = self.setup_output["dirs"]
@@ -1815,6 +1869,12 @@ class _Run(object):
             for name, entry in sorted(sealed.items()):
                 if not copy_sealed(source_top, target_top, name, entry):
                     changed.append(name if base == "copy" else "~/" + name)
+        # red team 10, H1: the data folder as the setup command left it, from its sealed snapshot only
+        for rel in self.setup_output.get("data_dirs") or []:
+            safe_makedirs(root / "data", rel)
+        for name, entry in sorted((self.setup_output.get("data_files") or {}).items()):
+            if not copy_sealed(gone / "data", root / "data", name, entry):
+                changed.append("FACTORY_DATA/" + name)
         if changed:
             raise RunProblem("the sealed setup output changed after it was sealed (%s%s), so Factory did not run the "
                              "check" % (", ".join(changed[:5]), " and %d more" % (len(changed) - 5)
@@ -1887,11 +1947,11 @@ class _Run(object):
         self.refuse_aliases("in the fresh copy")  # also notes each folder's identity
         install, install_t = _cmd_and_timeout(self.settings.get("install_cmd"), DEFAULT_TIMEOUTS["install"])
         if install:
-            self.must_pass("install", install, install_t, "install step")
+            self.must_pass("install", install, install_t, "install step", "build")
             self.refuse_setup_changes(snapshot, "install step")
         if subject.get("build_cmd"):
             self.must_pass("build", subject["build_cmd"], subject.get("build_timeout_s") or DEFAULT_TIMEOUTS["build"],
-                           "build step")
+                           "build step", "build")
             self.refuse_setup_changes(snapshot, "build step")
         state = self.contract.get("start_state") or {}
         if state.get("setup_cmd"):
@@ -1947,11 +2007,18 @@ class _Run(object):
         if note:
             reason = "%s %s" % ((reason or "").rstrip(), note)
         sealed = (len(self.setup_output["files"]) + len(self.setup_output["home_files"])) if self.setup_output else 0
-        if outcome == "pass" and sealed:
-            # red team 7, C3: what passed is the commit plus the sealed setup output; the pass says so
-            reason = "%s Tested with the commit plus the setup output sealed in %s/setup-output.json (%d files; " \
-                     "dependencies are tested, not merged)." % (
-                         (reason or "").rstrip(), self.evidence_rel, sealed)
+        data = len(self.setup_output.get("data_files") or {}) if self.setup_output else 0
+        if outcome == "pass" and (sealed or data):
+            # red team 7, C3 and red team 10, H1: what passed is the commit plus the sealed setup output and the
+            # sealed data snapshot; the pass says so
+            parts = []
+            if sealed:
+                parts.append("the setup output (%d files; dependencies are tested, not merged)" % sealed)
+            if data:
+                parts.append("the data folder as the setup command left it (%d files, plain data only; the app may "
+                             "change its own copy while it runs)" % data)
+            reason = "%s Tested with the commit plus %s, sealed in %s/setup-output.json." % (
+                (reason or "").rstrip(), " and ".join(parts), self.evidence_rel)
         self.outcome, self.reason = outcome, reason
 
     # -- after the run -----------------------------------------------------
@@ -1987,15 +2054,21 @@ class _Run(object):
             listing = {"dirs": self.setup_output["dirs"],
                        "files": [dict(v, path=k) for k, v in sorted(self.setup_output["files"].items())],
                        "home_files": [dict(v, path=k) for k, v in sorted(self.setup_output["home_files"].items())],
+                       "data_files": [dict(v, path=k) for k, v in
+                                      sorted((self.setup_output.get("data_files") or {}).items())],
+                       "data_dirs": list(self.setup_output.get("data_dirs") or []),
                        "lockfiles": self.lockfiles,
                        "note": "Tested with the commit and never merged: reproduce these dependencies from the "
-                               "commit's lockfiles."}
+                               "commit's lockfiles. data_files is the data folder (FACTORY_DATA) as the contract's "
+                               "setup command left it, plain data only, copied into the run folder from this "
+                               "snapshot; the app may change its own copy while it runs."}
             target = self.evidence / "setup-output.json"
             with open(str(target), "x", encoding="utf-8") as handle:
                 handle.write(json.dumps(listing, indent=1, sort_keys=True) + "\n")
             self.setup_output_file = {"file": "%s/setup-output.json" % self.evidence_rel, "sha256": _sha_file(target),
                                       "dirs": listing["dirs"], "files": len(listing["files"]),
-                                      "home_files": len(listing["home_files"])}
+                                      "home_files": len(listing["home_files"]),
+                                      "data_files": len(listing["data_files"])}
         data = getattr(self, "report_bytes", None)
         if data is not None and len(data) <= JUNIT_MAX_BYTES:
             target = self.evidence / "junit.xml"
