@@ -21,7 +21,12 @@ const CLOCKS = {
   'pg-stop': '2026-01-10T15:44:00Z',
   xss: '2026-01-10T15:44:00Z',
   'pg-goals': '2026-01-10T15:44:00Z',
+  'pg-live': '2026-01-10T15:10:00Z',
 };
+// The simple dashboard's first-screen answer for pg1 while its builder and checker work (14:50).
+const PG1_ANSWER = '1 of 4 parts are done. 2 are being worked on now.';
+// Words that live only in the technical details (Level 3), never on Level 1 or 2 (NOTES.md of the mockup).
+const LEVEL3_WORDS = /\b(?:goals?|contracts?|badges?|sandbox(?:ed|es)?|mutations?|gateway|proxy|seals?|sealed|manifests?|pieces?)\b/i;
 const textDump = [];
 const results = [];
 const liveServers = new Set();
@@ -141,7 +146,8 @@ async function installClock(page, iso) {
 
 async function openState(browser, fixtureHome, build, options) {
   const now = (options && options.now) || CLOCKS[build] || CLOCKS.pg1;
-  const home = options && options.empty ? `${fixtureHome}-empty` : (options && options.goals ? `${fixtureHome}-goals` : fixtureHome);
+  const goals = (options && options.goals) || build === 'pg-goals' || build === 'pg-live';
+  const home = options && options.empty ? `${fixtureHome}-empty` : (goals ? `${fixtureHome}-goals` : fixtureHome);
   const server = await startServer(home, now);
   const made = await guardedContext(browser, options && options.context);
   if (options && options.seen) {
@@ -161,13 +167,42 @@ async function cleanupState(state) {
 }
 
 async function settleData(page) {
-  await page.locator('[data-fx=sentence], [data-fx=empty], [data-fx=banner]').first().waitFor({timeout: 3000});
+  await page.locator('[data-fx=answer], [data-fx=stuck], [data-fx=empty], [data-fx=banner], [data-fx=builds-count], [data-fx=activity-title]')
+    .first().waitFor({timeout: 3000});
 }
 
+async function answerOf(page) { return page.locator('[data-fx=answer]').getAttribute('aria-label'); }
+
+/* "Show how it was built" (Level 3) and the folded stages inside it. */
 async function openCardFolds(page) {
-  await page.locator('details[data-fx=plan-fold], details[data-fx=stage]').evaluateAll((nodes) => {
-    for (const node of nodes) node.open = true;
+  await page.locator('details[data-fx=how-built]').evaluateAll((nodes) => { for (const node of nodes) node.open = true; });
+  await page.locator('details[data-fx=stage]').evaluateAll((nodes) => { for (const node of nodes) node.open = true; });
+}
+
+/* Every text node in the page data that is not inside a marked element (plain, label, exempt or Level 3). */
+async function unmarkedText(page) {
+  return page.locator('.fx2-data').evaluate((root) => {
+    const out = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const value = node.nodeValue.trim();
+      if (!value || /^[\s\u203a\u2039\u2713\u2715?\u2212!\u2022\u2026\u00b7\d]*$/.test(value)) continue;
+      let el = node.parentElement, ok = false;
+      while (el && el !== root.parentElement) {
+        if (el.hasAttribute('data-plain') || el.hasAttribute('data-label') || el.hasAttribute('data-plain-exempt') || el.hasAttribute('data-deep')) { ok = true; break; }
+        el = el.parentElement;
+      }
+      if (!ok) out.push(value);
+    }
+    return out;
   });
+}
+
+/* Marked strings on Level 1 and 2 (outside every Level 3 part). */
+async function levelOneTwoStrings(page) {
+  return page.locator('.fx2-data [data-plain="1"], .fx2-data [data-label="1"]').evaluateAll((nodes) =>
+    nodes.filter((n) => !n.closest('[data-deep]')).map((n) => n.textContent));
 }
 
 async function finishGuards(state, allowFetchErrors) {
@@ -238,12 +273,12 @@ async function introCases(browser, home) {
     const introElapsed = await introEnded;
     check(introElapsed <= 3400, `intro exceeded its 3.4 second budget: ${introElapsed}ms`);
     check(await intro.count() === 0, 'intro end signal fired before removal');
-    equal(await page.locator('[data-fx=sentence]').innerText(), 'Building: 1 of 4 pieces done, 1 being checked, 1 being built.');
+    equal(await answerOf(page), PG1_ANSWER);
   }, true);
   await test('T-DB-45', async () => {
     check(first, 'T-DB-40 state unavailable');
     check(first.guard.requests.some((url) => url.includes('/api/factory?build=toy%2Fpg1')), 'data request did not start during intro');
-    equal(await first.page.locator('[data-fx=sentence]').innerText(), 'Building: 1 of 4 pieces done, 1 being checked, 1 being built.');
+    equal(await answerOf(first.page), PG1_ANSWER);
   }, true);
   await test('T-DB-42', async () => {
     check(first, 'T-DB-40 state unavailable');
@@ -308,7 +343,8 @@ async function introCases(browser, home) {
     await state.page.clock.runFor(160);
     check(await state.page.locator('#fd-intro').count() === 0, 'intro remains after click skip');
     equal(await state.page.locator('[data-fx=drawer]').getAttribute('aria-hidden'), 'true');
-    check(!(await state.page.locator('[data-fx=picker-menu]').evaluate((el) => el.classList.contains('fx2-open'))), 'picker opened through intro');
+    check(new URL(state.page.url()).search === '?build=toy/pg1', 'a click through the intro changed the screen');
+    equal(await state.page.locator('[data-fx=thing-more]').count(), 0, 'a click through the intro opened a line');
     await cleanupState(state);
   });
 
@@ -376,12 +412,18 @@ async function pageCases(browser, home) {
   });
 
   await test('T-DB-51', async () => {
+    // A build without things to test, while its builder and checker work: the parts list, one word each.
     const state = await openState(browser, home, 'pg1', {seen: true}); await settleData(state.page);
-    check((await state.page.locator('[data-fx=calm]').innerText()).includes('Nothing needs you'), 'calm panel missing');
-    equal(await state.page.locator('[data-fx=sentence]').innerText(), 'Building: 1 of 4 pieces done, 1 being checked, 1 being built.');
-    equal(await state.page.locator('[data-fx=stage-name]').allInnerTexts(), ['Groundwork', 'Two options', 'Final check']);
-    const progress = state.page.locator('[data-fx=progress]');
-    equal(await progress.getAttribute('aria-valuemin'), '0'); equal(await progress.getAttribute('aria-valuemax'), '4'); equal(await progress.getAttribute('aria-valuenow'), '1');
+    equal(await answerOf(state.page), PG1_ANSWER);
+    equal(await state.page.locator('[data-fx=build-word]').innerText(), 'Working');
+    equal(await state.page.locator('[data-fx=part]').evaluateAll((nodes) => nodes.map((n) => [n.getAttribute('data-part'), n.getAttribute('data-kind')])),
+      [['A1', 'done'], ['B1', 'working'], ['B2', 'working'], ['C1', 'waiting']]);
+    equal(await state.page.locator('[data-fx=part-word]').allInnerTexts(), ['Done', 'Working', 'Working', 'Waits for the 2 parts']);
+    equal(await state.page.locator('[data-fx=next-text]').innerText(), 'Nothing right now. Factory is working. This page updates by itself.');
+    equal((await state.page.locator('[data-fx=agent-who]').allInnerTexts()).sort(), ['Builder', 'Checker']);
+    // the plan of stages is still there, behind "Show how it was built" (Level 3)
+    equal(await state.page.locator('[data-fx=stage-name]').allTextContents(), ['Groundwork', 'Two options', 'Final check']);
+    check(!(await state.page.locator('details[data-fx=how-built]').evaluate((d) => d.open)), 'how it was built is open on the first screen');
     equal(await state.page.locator('[data-piece=B1]').getAttribute('data-state'), 'building');
     equal(await state.page.locator('[data-piece=B2]').getAttribute('data-state'), 'checking');
     equal(await state.page.locator('[data-piece=C1]').getAttribute('data-state'), 'waiting');
@@ -389,34 +431,41 @@ async function pageCases(browser, home) {
   });
 
   await test('T-DB-52', async () => {
+    // A question for the owner: the stuck screen asks it, with the suggestion; the page cannot answer.
     const state = await openState(browser, home, 'pg-needs', {seen: true}); await settleData(state.page);
-    equal(await state.page.locator('[data-fx=needs]').count(), 1);
-    const text = await state.page.locator('[data-fx=needs]').innerText();
-    for (const phrase of ['Needs you · Release decision', 'Suggested answer', 'Asked at', 'To answer, go back to your Claude Code chat and say what you want.']) check(text.includes(phrase), `${phrase} missing`);
-    equal(await state.page.locator('[data-fx=needs] button, [data-fx=needs] input, [data-fx=needs] textarea, [data-fx=needs] select, [data-fx=needs] a[href]').count(), 0);
-    equal(await state.page.locator('[data-fx=sentence]').innerText(), '3 of 4 pieces are done. Your answer is needed: release decision.');
+    const card = state.page.locator('[data-fx=stuck]');
+    equal(await card.count(), 1);
+    equal(await card.getAttribute('data-kind'), 'question');
+    const text = await card.textContent();
+    for (const phrase of ['Factory needs your answer before it goes on.', 'Suggested answer', 'Asked at', 'To answer, go back to your Claude Code chat and say what you want.']) check(text.includes(phrase), `${phrase} missing`);
+    equal(await card.locator('button, input, textarea, select, a[href]').count(), 0);
+    equal(await state.page.locator('[data-fx=build-word]').innerText(), 'Needs you');
+    equal(await state.page.locator('[data-fx=answer]').count(), 0, 'the stuck screen replaces the answer');
     await cleanupState(state);
   });
 
   await test('T-DB-53', async () => {
     const state = await openState(browser, home, 'pg-done', {seen: true}); await settleData(state.page);
-    equal(await state.page.locator('[data-fx=needs]').count(), 0);
-    check((await state.page.locator('[data-fx=plan-fold]').innerText()).match(/The plan: \d+ pieces, all finished/), 'finished plan fold missing');
-    equal(await state.page.locator('[data-fx=sentence]').innerText(), 'Finished. All 4 pieces are done.');
-    await state.page.locator('[data-fx=picker]').click();
-    check((await state.page.locator('[data-fx=picker-menu]').innerText()).includes('Finished'), 'picker state is not Finished');
+    equal(await state.page.locator('[data-fx=stuck]').count(), 0);
+    equal(await answerOf(state.page), 'All 4 parts are done. The build is closed.');
+    equal(await state.page.locator('[data-fx=build-word]').innerText(), 'Done');
+    equal(await state.page.locator('[data-fx=next-text]').innerText(), 'Nothing. This build is done.');
+    await state.page.locator('[data-fx=all-builds]').click();
+    equal(await state.page.locator('[data-fx=build-row][data-build="toy/pg-done"] [data-fx=build-word]').innerText(), 'Done');
     await cleanupState(state);
   });
 
   await test('T-DB-71', async () => {
+    // Nothing runs on a finished build: "Right now" says when it finished, in the owner's time zone.
     const state = await openState(browser, home, 'pg-done', {seen: true}); await settleData(state.page);
-    equal(await state.page.locator('.fx2-meta-l').innerText(), 'Started at 9:00 am. Took 1 h 44 min.');
+    equal(await state.page.locator('[data-fx=now-idle]').innerText(), 'Nothing is running. Finished at 10:51 am.');
+    equal(await state.page.locator('[data-fx=agent]').count(), 0);
     await cleanupState(state);
   });
 
   await test('T-DB-54', async () => {
     const state = await openState(browser, home, 'pg1', {seen: true}); await settleData(state.page);
-    await state.page.locator('[data-piece=B1]').click();
+    await state.page.locator('[data-part=B1] [data-fx=part-row]').click();
     const drawer = state.page.locator('[data-fx=drawer]');
     equal(await drawer.getAttribute('aria-hidden'), 'false');
     const toggle = state.page.locator('[data-fx=tech-switch]');
@@ -424,10 +473,13 @@ async function pageCases(browser, home) {
     let text = await drawer.innerText(); check(!text.includes('B1.maker.1') && !text.includes('piece id'), 'technical text leaked');
     await toggle.check(); text = await drawer.innerText(); check(text.includes('piece id: B1') && text.includes('B1.maker.1'), 'technical text missing');
     await state.page.keyboard.press('Escape'); equal(await drawer.getAttribute('aria-hidden'), 'true');
+    check(await state.page.evaluate(() => document.activeElement && document.activeElement.closest('[data-part="B1"]') !== null), 'focus did not return to the part');
+    await state.page.locator('[data-part=A1] [data-fx=part-row]').click(); check(await toggle.isChecked(), 'switch did not persist in memory');
+    await state.page.keyboard.press('Escape');
     await openCardFolds(state.page);
-    await state.page.locator('[data-piece=A1]').click(); check(await toggle.isChecked(), 'switch did not persist in memory');
+    await state.page.locator('[data-piece=A1]').click(); equal(await drawer.getAttribute('data-piece'), 'A1');
     await state.page.reload({waitUntil: 'domcontentloaded', timeout: 3000}); await settleData(state.page);
-    await state.page.locator('[data-piece=B1]').click(); check(!(await toggle.isChecked()), 'switch persisted across reload');
+    await state.page.locator('[data-part=B1] [data-fx=part-row]').click(); check(!(await toggle.isChecked()), 'switch persisted across reload');
     await cleanupState(state);
   });
 
@@ -442,13 +494,21 @@ async function pageCases(browser, home) {
         }
       }
       await collect('page');
-      await openCardFolds(state.page);
-      for (const card of await state.page.locator('[data-piece]').all()) {
-        const id = await card.getAttribute('data-piece'); await card.click(); await collect(`piece:${id}`); await state.page.keyboard.press('Escape');
+      equal(await unmarkedText(state.page), [], `unmarked text on toy/${build}`);
+      for (const row of await state.page.locator('[data-fx=part-row]').all()) {
+        await row.click(); await collect('part'); await state.page.keyboard.press('Escape');
       }
-      if (await state.page.locator('[data-fx=activity]').count()) {
-        await state.page.locator('[data-fx=activity]').click(); await collect('activity');
+      if (await state.page.locator('[data-fx=agent-row]').count()) {
+        await state.page.locator('[data-fx=agent-row]').first().click(); await collect('agent-steps');
+        equal(await unmarkedText(state.page), [], `unmarked agent steps on toy/${build}`);
       }
+      await state.page.locator('[data-fx=activity]').click(); await settleData(state.page);
+      if (await state.page.locator('[data-fx=activity-row]').count()) await state.page.locator('[data-fx=activity-row]').first().click();
+      await collect('activity');
+      equal(await unmarkedText(state.page), [], `unmarked activity text on toy/${build}`);
+      await state.page.locator('[data-fx=activity-back]').click();
+      await state.page.locator('[data-fx=all-builds]').click(); await collect('builds');
+      equal(await unmarkedText(state.page), [], 'unmarked build list text');
       await cleanupState(state);
     }
     fs.writeFileSync(path.join(EVIDENCE, 'dashboard-text.json'), `${JSON.stringify(textDump, null, 2)}\n`);
@@ -459,32 +519,38 @@ async function pageCases(browser, home) {
     const text = (await state.page.locator('body').innerText()).replace("Didn't finish (shown as 'failed' in technical details)", '');
     const forbidden = /\b[A-Z]\d\b|\bs\d{3,}\b|sonnet-5-5|opus-5-5|fable-5-2|gpt-5\.6|\bspan\b|iteration|agent_call|rubric|\bnode\b|jsonl|\bloop\b|\bfailed\b/;
     check(!forbidden.test(text), `technical word visible: ${text.match(forbidden)}`);
-    await state.page.locator('[data-piece=B1]').click(); await state.page.locator('[data-fx=tech-switch]').check();
+    for (const line of await levelOneTwoStrings(state.page)) check(!LEVEL3_WORDS.test(line), `Level 3 word on the first screen: ${line}`);
+    await state.page.locator('[data-part=B1] [data-fx=part-row]').click(); await state.page.locator('[data-fx=tech-switch]').check();
     check((await state.page.locator('[data-fx=drawer]').innerText()).includes('piece id:'), 'technical switch did not reveal ids');
     await cleanupState(state);
   });
 
+  async function openLegend(page) {
+    await page.locator('details[data-fx=how-built] > summary').click();
+    await page.getByText('What do these words mean?', {exact: true}).click();
+  }
+
   await test('T-DB-58', async () => {
     const state = await openState(browser, home, 'pg1', {seen: true}); await settleData(state.page);
-    await state.page.getByText('What do these words mean?', {exact: true}).click();
-    // ten words for the pieces, then the six words the build list uses
-    equal(await state.page.locator('[data-fx=legend-row]').count(), 16);
+    await openLegend(state.page);
+    // ten words for the pieces, then the four words the build list uses
+    equal(await state.page.locator('[data-fx=legend-row]').count(), 14);
     equal(await state.page.locator('[data-fx=legend-title]').allInnerTexts(), ['Waiting', 'Building', 'Being checked', 'Sent back', 'Done', 'Stopped', "Didn't finish (shown as 'failed' in technical details)", 'Waiting for you', 'Try 2', 'Built, not reviewed yet',
-      'Working', 'Quiet', 'Stalled', 'Needs you', 'All done', 'Finished']);
+      'Working', 'Needs you', 'Stuck', 'Done']);
     equal(await state.page.locator('[data-fx=legend-group]').textContent(), 'Words in the build list');
     await cleanupState(state);
   });
 
   await test('T-DB-72', async () => {
     const state = await openState(browser, home, 'pg1', {seen: true}); await settleData(state.page);
-    await state.page.getByText('What do these words mean?', {exact: true}).click();
+    await openLegend(state.page);
     equal(await state.page.locator('[data-fx=legend-title]').nth(2).innerText(), 'Being checked');
     await cleanupState(state);
   });
 
   await test('T-DB-73', async () => {
     const state = await openState(browser, home, 'pg1', {seen: true}); await settleData(state.page);
-    await state.page.getByText('What do these words mean?', {exact: true}).click();
+    await openLegend(state.page);
     const box = state.page.locator('.fx2-legend-box');
     const last = state.page.locator('[data-fx=legend-row]').last();
     const stripTop = await state.page.evaluate(() => innerHeight - 40);
@@ -514,26 +580,24 @@ async function pageCases(browser, home) {
   });
 
   await test('T-DB-81', async () => {
-    // One line says what the page is; the bar fills with finished pieces only (1 of 4).
+    // "You asked" shows the owner's own words when Factory saved them, and says so plainly when it did not.
     const state = await openState(browser, home, 'pg1', {seen: true}); await settleData(state.page);
-    equal(await state.page.locator('[data-fx=about]').innerText(),
-      'This page shows one build: what needs you, how far along it is, and every piece the AI is building.');
-    const widths = await state.page.locator('[data-fx=progress]').evaluate((bar) => [bar.getBoundingClientRect().width,
-      Array.from(bar.children).map((child) => child.getBoundingClientRect().width)]);
-    equal(widths[1].length, 1);
-    check(Math.abs(widths[1][0] / widths[0] - 0.25) < 0.01, `bar is not a quarter full: ${widths[1][0]} of ${widths[0]}`);
+    equal(await state.page.locator('[data-fx=asked-missing]').innerText(), 'Factory did not save your own words for this build.');
+    equal(await state.page.locator('[data-fx=asked] [data-fx=not-recorded]').innerText(), 'not recorded');
     await cleanupState(state);
+    const goals = await openState(browser, home, 'pg-goals', {seen: true}); await settleData(goals.page);
+    equal(await goals.page.locator('[data-fx=asked-text]').innerText(), 'A shared item list. People can add and remove items, see a count, pay once, and get a short AI summary.');
+    equal(await goals.page.locator('[data-fx=asked-text]').getAttribute('data-exempt-kind'), 'owner-request');
+    equal(await goals.page.locator('[data-fx=asked] [data-fx=not-recorded]').count(), 0);
+    await cleanupState(goals);
   });
 
   await test('T-DB-82', async () => {
-    // Long after the last activity, with nothing running and nothing asked, the page says it stalled.
+    // Long after the last activity, with nothing running and nothing asked, the build is Stuck and says what to do.
     const state = await openState(browser, home, 'pg1', {seen: true, now: '2026-01-10T18:00:00Z'}); await settleData(state.page);
-    const calm = state.page.locator('[data-fx=calm]');
-    equal(await calm.getAttribute('data-tone'), 'stalled');
-    const text = await calm.innerText();
-    check(text.includes('Stalled: nothing is running'), 'stalled title missing');
-    check(!text.includes('Nothing needs you'), 'stalled build still says nothing needs you');
-    equal(await state.page.locator('[data-fx=calm-hint]').innerText(), 'To continue, ask Claude to run the build again (factory drive).');
+    equal(await state.page.locator('[data-fx=build-word]').getAttribute('data-word'), 'stuck');
+    equal(await state.page.locator('[data-fx=next-title]').allInnerTexts(), ['Start the build again.']);
+    equal(await state.page.locator('[data-fx=next] [data-fx=say-words]').innerText(), '“Run the build again.”');
     await state.page.screenshot({path: shot('T-DB-82-stalled.png')});
     await cleanupState(state);
   });
@@ -541,7 +605,7 @@ async function pageCases(browser, home) {
   await test('T-DB-83', async () => {
     // The drawer numbers builder tries, names the role with its model, and says what really came next.
     const state = await openState(browser, home, 'pg1', {seen: true}); await settleData(state.page);
-    await state.page.locator('[data-piece=B1]').click();
+    await state.page.locator('[data-part=B1] [data-fx=part-row]').click();
     const labels = await state.page.locator('[data-fx=call] .fx2-call-a b').allInnerTexts();
     equal(labels, ['Try 1', 'Review 1', 'Try 2']);
     const who = await state.page.locator('[data-fx=call] .fx2-who').allInnerTexts();
@@ -554,40 +618,57 @@ async function pageCases(browser, home) {
   });
 
   await test('T-DB-84', async () => {
-    // A finished plan starts open, so "Select any piece" is true at once; it can still be folded.
-    const state = await openState(browser, home, 'pg-done', {seen: true}); await settleData(state.page);
-    const fold = state.page.locator('details[data-fx=plan-fold]');
-    check(await fold.evaluate((el) => el.open), 'finished plan is folded');
-    check(await state.page.locator('[data-piece=A1]').isVisible(), 'piece cards hidden in a finished plan');
-    equal(await state.page.locator('[data-fx=plan-fold-toggle]').innerText(), 'Hide');
-    await state.page.locator('details[data-fx=plan-fold] > summary').click();
-    check(!(await fold.evaluate((el) => el.open)), 'plan did not fold');
-    equal(await state.page.locator('[data-fx=plan-fold-toggle]').innerText(), 'Show');
-    equal(await state.page.locator('[data-fx=legend]').count(), 1, 'word guide missing on a finished plan');
+    // "Show how it was built" starts closed, opens to the plan of pieces, and stays open across updates.
+    const state = await openState(browser, home, 'pg1', {seen: true}); await settleData(state.page);
+    const fold = state.page.locator('details[data-fx=how-built]');
+    check(!(await fold.evaluate((el) => el.open)), 'the plan is open on the first screen');
+    check(!(await state.page.locator('[data-piece=A1]').isVisible()), 'piece cards visible on the first screen');
+    await state.page.locator('details[data-fx=how-built] > summary').click();
+    check(await state.page.locator('[data-piece=B1]').isVisible(), 'piece cards hidden after opening');
+    await state.page.clock.runFor(3100);
+    await state.page.locator('[data-fx=answer]').waitFor({timeout: 3000});
+    check(await state.page.locator('details[data-fx=how-built]').evaluate((el) => el.open), 'the plan folded itself on an update');
+    equal(await state.page.locator('[data-fx=legend]').count(), 1, 'word guide missing in the plan');
     await cleanupState(state);
   });
 
   await test('T-DB-85', async () => {
-    // A stopped piece with no question open needs the owner: the card says why and what to say.
+    // A stopped part with no question open: the stuck screen says what happened, asks one question,
+    // suggests an answer and gives the words to say; it never says more parts stopped for the limit than did.
     const state = await openState(browser, home, 'pg-stop', {seen: true}); await settleData(state.page);
-    equal(await state.page.locator('[data-fx=calm]').count(), 0);
-    const text = await state.page.locator('[data-fx=needs]').innerText();
-    for (const phrase of ['Needs you · A piece is stuck', 'Quiet option stopped.', 'Stopped at 9:50 am.']) check(text.includes(phrase), `${phrase} missing`);
-    equal(await state.page.locator('[data-fx=answer-how]').innerText(), 'Fix what it says, then tell Claude to try again.');
-    await state.page.locator('[data-fx=picker]').click();
-    const item = state.page.locator('[data-fx=picker-item][data-build="toy/pg-stop"]');
-    equal(await item.locator('.fx2-mi-s').innerText(), 'Needs you');
+    equal(await state.page.locator('[data-fx=build-word]').innerText(), 'Stuck');
+    equal(await state.page.locator('[data-fx=stuck]').getAttribute('data-kind'), 'stopped');
+    equal(await state.page.locator('[data-fx=stuck-happened]').innerText(),
+      'The second AI, the one that tests the work, used up its usage limit. So 1 part stopped before the end. 1 more part stopped too, and the reason was not written down.');
+    equal(await state.page.locator('[data-fx=stuck-question]').innerText(), 'Should Factory wait for the limit to reset, and then try the 2 parts again?');
+    equal(await state.page.locator('[data-fx=suggested-answer]').innerText(), 'Yes, wait.');
+    equal(await state.page.locator('[data-fx=stuck] [data-fx=say-words]').innerText(), '“Wait for the limit to reset. Then try Shout option and Quiet option again.”');
+    check((await state.page.locator('[data-fx=stop-say]').innerText()).includes('Stop this build for now.'), 'stop words missing');
+    equal(await state.page.locator('[data-fx=stuck-when]').innerText(), 'Stopped at 9:50 am.');
+    equal(await state.page.locator('[data-fx=part-word]').allInnerTexts(), ['Done', 'Stopped', 'Stopped', 'Waits for the 2 parts']);
+    await state.page.locator('[data-fx=all-builds]').click();
+    equal(await state.page.locator('[data-fx=build-row][data-build="toy/pg-stop"] [data-fx=build-word]').innerText(), 'Stuck');
+    await state.page.locator('[data-fx=build-row][data-build="toy/pg-stop"]').click();
     await state.page.screenshot({path: shot('T-DB-85-stopped-needs-you.png')});
     await cleanupState(state);
   });
 
   await test('T-DB-59', async () => {
+    // The build list: one count line, one word and one line per build; a choice survives a reload.
     const state = await openState(browser, home, 'pg-needs', {seen: true, path: '/'}); await settleData(state.page);
-    await state.page.locator('[data-fx=picker]').click(); equal(await state.page.locator('[data-fx=picker-item]').count(), 5);
-    await state.page.locator('[data-fx=picker-item]').filter({hasText: 'Finish the greeting tool'}).click();
+    await state.page.locator('[data-fx=all-builds]').click();
+    equal(new URL(state.page.url()).searchParams.get('view'), 'builds');
+    equal(await state.page.locator('[data-fx=build-row]').count(), 5);
+    equal(await state.page.locator('[data-fx=builds-count]').innerText(), '4 builds need you. 1 is done.');
+    const words = await state.page.locator('[data-fx=build-row]').evaluateAll((rows) => rows.map((r) => [r.getAttribute('data-build'), r.querySelector('[data-fx=build-word]').textContent]));
+    const byBuild = Object.fromEntries(words);
+    equal([byBuild['toy/pg-done'], byBuild['toy/pg-needs'], byBuild['toy/pg-stop']], ['Done', 'Needs you', 'Stuck']);
+    equal(await state.page.locator('[data-fx=build-row][data-build="toy/pg-needs"] [data-fx=build-row-line]').innerText(),
+      '3 of 4 parts are done. Factory needs your answer: release decision.');
+    await state.page.locator('[data-fx=build-row]').filter({hasText: 'Finish the greeting tool'}).click();
     equal(new URL(state.page.url()).search, '?build=toy%2Fpg-done');
     await state.page.reload({waitUntil: 'domcontentloaded', timeout: 3000}); await settleData(state.page);
-    check((await state.page.locator('[data-fx=picker]').innerText()).includes('Finish the greeting tool'), 'choice did not survive reload');
+    equal(await state.page.locator('[data-fx=build-name]').innerText(), 'Finish the greeting tool');
     equal(await state.page.locator('#fd-intro').count(), 0);
     await cleanupState(state);
   });
@@ -620,18 +701,23 @@ async function watermarkAndLiveCases(browser, home) {
     await state.page.evaluate(() => scrollTo(0, document.body.scrollHeight));
     const boxes = await Promise.all([state.page.locator('[data-fx=watermark]').boundingBox(), state.page.locator('[data-fx=footer]').boundingBox()]);
     check(boxes[0].y + boxes[0].height <= boxes[1].y || boxes[1].y + boxes[1].height <= boxes[0].y, 'watermark overlaps footer');
-    await state.page.locator('[data-piece=B1]').click(); const drawer = await state.page.locator('[data-fx=drawer]').boundingBox();
+    await state.page.locator('[data-part=B1] [data-fx=part-row]').click(); const drawer = await state.page.locator('[data-fx=drawer]').boundingBox();
     check(boxes[0].x + boxes[0].width <= drawer.x, 'watermark overlaps drawer'); await cleanupState(state);
   });
 
   await test('T-DB-63', async () => {
     const state = await openState(browser, home, 'xss', {seen: true}); await settleData(state.page);
-    await state.page.locator('[data-fx=picker]').click();
     await openCardFolds(state.page);
     for (const card of await state.page.locator('[data-piece]').all()) { await state.page.keyboard.press('Escape'); await card.click(); }
     if (await state.page.locator('[data-fx=tech-switch]').count()) await state.page.locator('[data-fx=tech-switch]').check();
+    await state.page.keyboard.press('Escape');
+    await state.page.locator('[data-fx=activity]').click();
+    for (const row of await state.page.locator('[data-fx=activity-row]').all()) await row.click();
+    await state.page.locator('[data-fx=activity-back]').click();
+    await state.page.locator('[data-fx=all-builds]').click();
     equal(await state.page.evaluate(() => window.__x), undefined); equal(await state.page.locator('img').count(), 0);
     check((await state.page.locator('body').innerText()).includes('<img src=x onerror=window.__x=1>'), 'hostile title not shown as text');
+    await state.page.locator('[data-fx=build-row][data-build="toy/xss"]').click();
     check((await state.page.title()).includes('<img'), 'hostile document title missing'); await finishGuards(state); await cleanupState(state);
   });
 
@@ -668,10 +754,13 @@ async function watermarkAndLiveCases(browser, home) {
 
   await test('T-DB-68', async () => {
     const state = await openState(browser, home, 'pg1', {seen: true}); await settleData(state.page); await state.page.evaluate(() => { window.__mark = 1; });
+    await state.page.locator('[data-part=B1] [data-fx=part-row]').focus();
     const result = runSync('/usr/bin/python3', [FACTORY, 'log', 'end', 'b2c1', '--build', 'toy/pg1', '--verdict', 'approved', '--plain', 'The checker approved the quiet option. This piece is finished.'], state.server.env);
     equal(result.status, 0, result.stderr); await state.page.clock.runFor(3100);
-    await state.page.locator('[data-piece=B2][data-state=done]').waitFor({state: 'attached', timeout: 3000});
-    equal(await state.page.locator('[data-piece=B2]').getAttribute('data-state'), 'done'); equal(await state.page.evaluate(() => window.__mark), 1); await cleanupState(state);
+    await state.page.locator('[data-part=B2][data-kind=done]').waitFor({state: 'attached', timeout: 3000});
+    equal(await state.page.locator('[data-piece=B2]').getAttribute('data-state'), 'done'); equal(await state.page.evaluate(() => window.__mark), 1);
+    check(await state.page.evaluate(() => document.activeElement && document.activeElement.closest('[data-part="B1"]') !== null), 'an update moved the focus');
+    await cleanupState(state);
   });
 }
 
@@ -681,18 +770,18 @@ async function screenshotCases(browser, home) {
       ['pg-needs', 'T-DB-70-1-needs.png'], ['pg1', 'T-DB-70-2-working.png'], ['pg-done', 'T-DB-70-3-done.png'],
       ['pg1', 'T-DB-70-4-drawer-off.png', 'drawer'], ['pg1', 'T-DB-70-5-drawer-on.png', 'tech'],
       ['pg1', 'T-DB-70-6-activity.png', 'activity'], ['pg1', 'T-DB-70-7-legend.png', 'legend'],
-      ['pg1', 'T-DB-70-8-picker.png', 'picker'], ['pg1', 'T-DB-70-9-empty.png', 'empty'],
+      ['pg1', 'T-DB-70-8-builds.png', 'builds'], ['pg1', 'T-DB-70-9-empty.png', 'empty'],
       ['pg1', 'T-DB-70-10-narrow.png', 'narrow'],
     ];
     for (const [build, name, action] of scenarios) {
       const state = await openState(browser, home, build, {seen: true, empty: action === 'empty', path: action === 'empty' ? '/' : undefined,
         context: action === 'narrow' ? {viewport: {width: 900, height: 900}} : undefined});
       await settleData(state.page);
-      if (action === 'drawer' || action === 'tech') await state.page.locator('[data-piece=B1]').click();
+      if (action === 'drawer' || action === 'tech') await state.page.locator('[data-part=B1] [data-fx=part-row]').click();
       if (action === 'tech') await state.page.locator('[data-fx=tech-switch]').check();
       if (action === 'activity') await state.page.locator('[data-fx=activity]').click();
-      if (action === 'legend') await state.page.getByText('What do these words mean?', {exact: true}).click();
-      if (action === 'picker') await state.page.locator('[data-fx=picker]').click();
+      if (action === 'legend') { await state.page.locator('details[data-fx=how-built] > summary').click(); await state.page.getByText('What do these words mean?', {exact: true}).click(); }
+      if (action === 'builds') await state.page.locator('[data-fx=all-builds]').click();
       if (action === 'narrow') check(await state.page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'narrow page overflows');
       await settleMotion(state.page);
       await state.page.screenshot({path: shot(name), fullPage: false}); await cleanupState(state);
@@ -701,14 +790,14 @@ async function screenshotCases(browser, home) {
   });
 }
 
-/* ---------- goals: what Factory checked itself (v3) ---------- */
-const GOAL_PARTS = [
-  '1 of 6 failed: the check did not see what the contract asks for.',
-  "1 of 6 couldn't tell: the model service was down.",
-  '1 of 6 not checked for real, by your choice: No test account for payments yet.',
-  '1 of 6 not checked yet.',
-  '1 of 6 still needs a security review: a pass does not cover that.',
-  "Sandboxed (macOS): the checks ran on this computer inside Factory's sandbox, as your own user.",
+/* ---------- goals: the things the owner asked for (simple dashboard) ---------- */
+const THINGS = [
+  ['G3.1', 'broken', 'Broken', 'Adding the same item twice gives a count of two'],
+  ['G2.1', 'untested', 'Not tested yet', 'The AI writes a short summary of the list'],
+  ['G3.2', 'untested', 'Not tested yet', 'Removing an item answers with the lower count'],
+  ['G2.2', 'choice', 'Not tested, your choice', 'Paying for a list takes the money only once'],
+  ['G1.1', 'works', 'Works', 'Adding a new item shows its name and a count of one'],
+  ['G1.2', 'works', 'Works', 'The AI writes the reply for a new item'],
 ];
 
 async function openGoals(browser, home, options) {
@@ -717,81 +806,87 @@ async function openGoals(browser, home, options) {
   return state;
 }
 
-async function collectMarked(page, where, into) {
+async function openThing(page, id, tech) {
+  await page.locator(`[data-fx=thing][data-thing="${id}"] [data-fx=thing-row]`).click();
+  if (tech) await page.locator(`[data-fx=thing][data-thing="${id}"] [data-fx=tech-toggle]`).click();
+}
+
+async function collectMarked(page, where, into, build) {
   const items = await page.locator('[data-plain="1"], [data-label="1"]').evaluateAll((nodes) => nodes.map((node) => ({
-    kind: node.getAttribute('data-plain') === '1' ? 'plain' : 'label', text: node.textContent})));
-  items.forEach((item) => into.push(Object.assign({build: 'toy/pg-goals', where}, item)));
+    kind: node.getAttribute('data-plain') === '1' ? 'plain' : 'label', text: node.textContent,
+    deep: !!node.closest('[data-deep]')})));
+  items.forEach((item) => into.push(Object.assign({build: build || 'toy/pg-goals', where}, item)));
 }
 
 async function goalCases(browser, home) {
   await test('T-DB-90', async () => {
-    // The honest line sits at the top: counts of each result, the reasons, and that nothing was sealed off.
+    // Level 1: the owner's words, one answer, a checklist with one word each, the next steps, one safety line.
     const state = await openGoals(browser, home);
-    const panel = state.page.locator('[data-fx=proof-summary]');
-    equal(await panel.count(), 1);
-    equal(await state.page.locator('[data-fx=proof-headline]').innerText(), '2 of 6 goals passed their checks.');
-    equal(await state.page.locator('[data-fx=proof-part]').allInnerTexts(), GOAL_PARTS);
-    equal(await state.page.locator('[data-fx=proof-part][data-kind=not_checked] [data-fx=owner-words]').getAttribute('data-exempt-kind'), 'owner-reason');
-    // sandboxed runs: the sandbox line reads as a plain fact, not in the warning colour of "Couldn't tell"
-    const sandboxColour = await state.page.locator('[data-fx=proof-part][data-kind=sandbox]').evaluate((n) => getComputedStyle(n).color);
-    const tellColour = await state.page.locator('[data-fx=proof-part][data-kind=couldnt_tell]').evaluate((n) => getComputedStyle(n).color);
-    check(sandboxColour !== tellColour, `the sandboxed line is shown as a warning: ${sandboxColour}`);
-    const order = await state.page.evaluate(() => ['calm', 'sentence', 'proof-summary', 'views'].map((name) =>
+    equal(await answerOf(state.page), '2 of 6 things you asked for work. 1 is broken. 3 are not tested.');
+    equal(await state.page.locator('[data-fx=build-word]').innerText(), 'Needs you');
+    equal(await state.page.locator('[data-fx=thing]').evaluateAll((nodes) => nodes.map((n) => [n.getAttribute('data-thing'), n.getAttribute('data-kind'),
+      n.querySelector('[data-fx=thing-word]').textContent, n.querySelector('[data-fx=thing-name]').textContent])), THINGS);
+    equal(await state.page.locator('[data-fx=thing][data-thing="G3.1"] [data-fx=thing-why]').innerText(), 'The test did not see what you agreed to. Ask Claude to fix it.');
+    equal(await state.page.locator('[data-fx=thing][data-thing="G2.1"] [data-fx=thing-why]').innerText(), 'Factory could not tell if this works: the AI service was down. Ask Claude to test it again.');
+    equal(await state.page.locator('[data-fx=thing][data-thing="G2.2"] [data-fx=owner-words]').innerText(), 'No test account for payments yet.');
+    equal(await state.page.locator('[data-fx=thing][data-thing="G2.2"] [data-fx=owner-words]').getAttribute('data-exempt-kind'), 'owner-reason');
+    equal(await state.page.locator('[data-fx=next-title]').allInnerTexts(), ['Fix the 1 broken thing.', 'Test the 2 things that are not tested yet.']);
+    equal(await state.page.locator('[data-fx=next-later]').innerText(), 'Paying for a list takes the money only once stays untested for now. That was your choice. After its test, a person must also check it (a security review).');
+    equal(await state.page.locator('[data-fx=safety]').getAttribute('data-tone'), 'boxed');
+    equal(await state.page.locator('[data-fx=safety] [data-plain]').innerText(), 'All tests ran in a closed space on your Mac, away from your private files.');
+    equal(await state.page.locator('[data-fx=now-idle]').innerText(), 'Nothing is running. Finished at 10:00 am.');
+    const [asked, answer, things, next, now, safety] = await state.page.evaluate(() => ['asked', 'answer', 'things', 'next', 'now', 'safety'].map((name) =>
       document.querySelector(`[data-fx="${name}"]`).getBoundingClientRect().top));
-    check(order[0] < order[1] && order[1] < order[2] && order[2] < order[3], `summary is not near the top: ${order}`);
+    check(asked < answer && answer < things && answer < next && next < now && things < safety && now < safety,
+      `first screen order: ${[asked, answer, things, next, now, safety]}`);
     const body = await state.page.locator('body').innerText();
     check(!/\bproven\b/i.test(body), 'the page says proven');
-    check(body.includes('1 goal has a badge on the record that its runs do not back, so that badge is not shown.'), 'unbacked badge warning missing');
+    for (const line of await levelOneTwoStrings(state.page)) check(!LEVEL3_WORDS.test(line), `Level 3 word on the first screen: ${line}`);
+    // the board's notes (a badge the runs do not back) are kept, behind one closed line
+    equal(await state.page.locator('[data-fx=warnings-title]').innerText(), 'Notes from Factory (1)');
+    check((await state.page.locator('[data-fx=warnings]').textContent()).includes('1 goal has a badge on the record that its runs do not back, so that badge is not shown.'), 'unbacked badge warning missing');
     await finishGuards(state);
     await cleanupState(state);
     const old = await openState(browser, home, 'pg-done', {seen: true}); await settleData(old.page);
-    equal(await old.page.locator('[data-fx=proof-summary]').count(), 0, 'a build without goals shows a goals summary');
-    equal(await old.page.locator('[data-fx=views]').count(), 0, 'a build without goals shows the view switch');
+    equal(await old.page.locator('[data-fx=things]').count(), 0, 'a build without goals shows a checklist of things');
+    equal(await old.page.locator('[data-fx=parts]').count(), 1, 'a build without goals lists its parts');
+    equal(await old.page.locator('[data-fx=safety]').getAttribute('data-tone'), 'none');
     await cleanupState(old);
   });
 
   await test('T-DB-91', async () => {
-    // The Goals view lists every goal with its result; it survives a reload and can be left again.
-    const state = await openGoals(browser, home);
-    await state.page.locator('[data-fx=proof-open]').click();
-    equal(await state.page.locator('[data-fx=goals-view]').count(), 1);
-    equal(await state.page.locator('[data-fx=goal]').evaluateAll((nodes) => nodes.map((n) => [n.getAttribute('data-goal'), n.getAttribute('data-result')])),
-      [['G1.1', 'passed'], ['G1.2', 'passed'], ['G2.1', 'couldnt_tell'], ['G2.2', 'not_checked'], ['G3.1', 'failed'], ['G3.2', 'not_yet']]);
-    equal(await state.page.locator('[data-fx=goal] [data-fx=goal-result]').allInnerTexts(),
-      ['Its check passed', 'Its check passed', "Couldn't tell", 'Not checked for real', 'Failed', 'Not checked yet']);
-    equal(await state.page.locator('[data-fx=goal][data-goal="G1.1"] [data-fx=goal-claim]').innerText(),
-      'Adding a fresh item to an empty list answers with that name and a count of one, saved.');
-    equal(await state.page.locator('[data-fx=pass-means]').innerText(), "A pass means Factory ran the goal's locked check itself, on this computer, and the check reported the expected results in every run. Factory does not judge the contract's words; the check does. It does not cover cases the check leaves out, and code made to fool the check could still do so.");
-    // red team 5, O-H1: pointing at a pass says what it means; other results carry no such tooltip
-    equal(await state.page.locator('[data-fx=goal][data-goal="G1.1"] [data-fx=goal-result]').getAttribute('title'),
-      "Its check passed: Factory ran the goal's locked check itself and it reported the expected results in every run. Factory does not judge the contract's words; the check does.");
-    equal(await state.page.locator('[data-fx=goal][data-goal="G3.1"] [data-fx=goal-result]').getAttribute('title'), null);
-    equal(await state.page.locator('[data-fx=goal][data-goal="G2.1"] [data-fx=goal-why]').innerText(), 'Why: the model service was down.');
-    equal(await state.page.locator('[data-fx=goal][data-goal="G2.2"] [data-fx=goal-waiver]').innerText(), 'Your reason: No test account for payments yet.');
-    equal(await state.page.locator('[data-fx=goal][data-goal="G3.1"] [data-fx=goal-text]').innerText(),
-      'Factory ran the check itself, and a run did not match the contract. The check did not see what the contract asks for.');
-    check((await state.page.locator('[data-fx=goal][data-goal="G1.2"] [data-fx=goal-note]').innerText()).startsWith("The record gives this goal the badge Caught Factory's code changes"), 'note missing');
-    equal(new URL(state.page.url()).search, '?build=toy%2Fpg-goals&view=goals');
-    equal(await state.page.locator('[data-fx=footer] .fx2-foot-msg').innerText(), 'Select any goal to see every run and its evidence.');
-    await state.page.reload({waitUntil: 'domcontentloaded', timeout: 3000}); await settleData(state.page);
-    equal(await state.page.locator('[data-fx=goals-view]').count(), 1, 'goals view did not survive a reload');
-    equal(await state.page.locator('[data-fx=view-goals]').getAttribute('aria-selected'), 'true');
-    await state.page.locator('[data-fx=view-pieces]').click();
-    equal(await state.page.locator('[data-fx=goals-view]').count(), 0);
-    equal(await state.page.locator('[data-piece=P1] [data-fx=piece-goals]').innerText(), 'Goals: 2 of 2 passed their checks');
-    equal(await state.page.locator('[data-piece=P2] [data-fx=piece-goals]').innerText(), 'Goals: 0 of 2 passed their checks');
+    // Level 2: one line opens to how Factory knows, what was asked, and (for a problem) the words to say.
+    const state = await openGoals(browser, home, {context: {permissions: ['clipboard-read', 'clipboard-write']}});
+    await openThing(state.page, 'G1.1');
+    const more = state.page.locator('[data-fx=thing][data-thing="G1.1"] [data-fx=thing-more]');
+    equal(await more.locator('[data-fx=fact]').allInnerTexts(), [
+      'Factory tested this 2 times. It worked both times.',
+      'Factory added 5 small mistakes to the code on purpose. The test found 4 of them.',
+      'Factory also made a harmless change. The test still passed, as it should.']);
+    equal(await more.locator('[data-fx=thing-asked]').innerText(), 'Adding a fresh item to an empty list answers with that name and a count of one, saved.');
+    equal(await more.locator('[data-fx=thing-agreed]').innerText(), 'You agreed to this test before it ran.');
+    equal(await more.locator('[data-fx=say]').count(), 0, 'a thing that works has nothing to say to Claude');
+    equal(await state.page.locator('[data-fx=thing][data-thing="G1.1"] [data-fx=thing-row]').getAttribute('aria-expanded'), 'true');
+    check(!(await more.innerText()).includes('G1.1'), 'an id is shown on Level 2');
+    await openThing(state.page, 'G3.1');
+    equal(await state.page.locator('[data-fx=thing-more]').count(), 1, 'two lines are open at once');
+    const say = state.page.locator('[data-fx=thing][data-thing="G3.1"] [data-fx=say]');
+    equal(await say.locator('[data-fx=say-words]').innerText(), '“Fix this: adding the same item twice gives a count of two. Then test it again.”');
+    await say.locator('[data-fx=copy]').click();
+    equal(await say.locator('[data-fx=copy]').innerText(), 'Copied');
+    equal(await state.page.evaluate(() => navigator.clipboard.readText()), 'Fix this: adding the same item twice gives a count of two. Then test it again.');
     await finishGuards(state);
     await cleanupState(state);
   });
 
   await test('T-DB-92', async () => {
-    // Each badge says in one line what stands behind it, on hover and on keyboard focus.
-    const state = await openGoals(browser, home, {path: '/?build=toy/pg-goals&view=goals'});
-    const card = state.page.locator('[data-fx=goal][data-goal="G1.2"]');
-    equal(await card.locator('[data-fx=badge] .fx2-badge-l').allInnerTexts(), ['Used the real service', 'Sandboxed (macOS)']);
-    equal(await state.page.locator('[data-fx=goal][data-goal="G1.1"] [data-fx=badge] .fx2-badge-l').allInnerTexts(), ["Caught Factory's code changes", 'Sandboxed (macOS)']);
-    equal(await state.page.locator('[data-fx=goal][data-goal="G2.2"] [data-fx=badge] .fx2-badge-l').allInnerTexts(), ['Needs review: security']);
-    const real = card.locator('[data-badge=real_service]');
+    // Level 3: the labels, each saying in one line what stands behind it, on hover and on keyboard focus.
+    const state = await openGoals(browser, home);
+    await openThing(state.page, 'G1.2', true);
+    const tech = state.page.locator('[data-fx=thing-tech][data-goal="G1.2"]');
+    equal(await tech.getAttribute('data-deep'), '1');
+    equal(await tech.locator('[data-fx=badge] .fx2-badge-l').allInnerTexts(), ['Used the real service', 'Sandboxed (macOS)']);
+    const real = tech.locator('[data-badge=real_service]');
     const tip = real.locator('[data-fx=badge-tip]');
     check(!(await tip.isVisible()), 'tip shown before hover');
     await real.hover();
@@ -799,43 +894,45 @@ async function goalCases(browser, home) {
     equal(await tip.innerText(), 'A real call to the service was recorded, and a wrong reply from it made the check fail.');
     equal(await real.getAttribute('title'), 'Used the real service: A real call to the service was recorded, and a wrong reply from it made the check fail.');
     await state.page.mouse.move(5, 5);
-    const sandbox = card.locator('[data-badge=sandboxed]');
+    const sandbox = tech.locator('[data-badge=sandboxed]');
     await sandbox.focus();
     check(await sandbox.locator('[data-fx=badge-tip]').isVisible(), 'tip not shown on focus');
     equal(await sandbox.locator('[data-fx=badge-tip]').innerText(), "The checks ran inside Factory's macOS sandbox. They could not read the build folder, key files or your private folders, could write only in their own copy, and could reach only this computer and the hosts you approved. They still ran as your own user.");
-    // the tip is drawn on top of the card next to it, not under it
     const onTop = await sandbox.locator('[data-fx=badge-tip]').evaluate((node) => {
       const box = node.getBoundingClientRect();
       const hit = document.elementFromPoint(box.right - 12, box.top + box.height / 2);
       return !!hit && (hit === node || node.contains(hit));
     });
-    check(onTop, 'the badge tip is hidden behind another card');
+    check(onTop, 'the badge tip is hidden behind another part of the page');
+    await openThing(state.page, 'G1.1', true);
+    equal(await state.page.locator('[data-fx=thing-tech][data-goal="G1.1"] [data-fx=badge] .fx2-badge-l').allInnerTexts(), ["Caught Factory's code changes", 'Sandboxed (macOS)']);
+    await openThing(state.page, 'G2.2', true);
+    equal(await state.page.locator('[data-fx=thing-tech][data-goal="G2.2"] [data-fx=badge] .fx2-badge-l').allInnerTexts(), ['Needs review: security']);
+    check((await state.page.locator('[data-fx=thing-tech][data-goal="G2.2"]').innerText()).includes('Not checked for real'), 'the old result word is missing from Level 3');
     await state.page.screenshot({path: shot('T-DB-92-badge-tip.png')});
     await cleanupState(state);
   });
 
   await test('T-DB-93', async () => {
-    // A goal opens to every run in plain words, with links to the evidence the dashboard serves read only.
-    const state = await openGoals(browser, home, {path: '/?build=toy/pg-goals&view=goals'});
-    await state.page.locator('[data-fx=goal][data-goal="G1.1"]').click();
-    const drawer = state.page.locator('[data-fx=drawer]');
-    equal(await drawer.getAttribute('aria-hidden'), 'false');
-    equal(await drawer.getAttribute('data-goal'), 'G1.1');
-    const runs = await drawer.locator('[data-fx=goal-run]').evaluateAll((nodes) => nodes.map((n) => [n.getAttribute('data-mode'), n.querySelector('[data-fx=run-short]').textContent]));
+    // Level 3 shows every run in order, with links to the evidence the dashboard serves read only.
+    const state = await openGoals(browser, home);
+    await openThing(state.page, 'G1.1');
+    check(!(await state.page.locator('[data-fx=thing][data-thing="G1.1"]').innerText()).includes('run-2026'), 'run ids shown before technical details');
+    equal(await state.page.locator('[data-fx=thing-tech]').count(), 0);
+    await state.page.locator('[data-fx=thing][data-thing="G1.1"] [data-fx=tech-toggle]').click();
+    equal(await state.page.locator('[data-fx=thing][data-thing="G1.1"] [data-fx=tech-toggle]').innerText(), 'Hide technical details ‹');
+    const tech = state.page.locator('[data-fx=thing-tech][data-goal="G1.1"]');
+    const runs = await tech.locator('[data-fx=goal-run]').evaluateAll((nodes) => nodes.map((n) => [n.getAttribute('data-mode'), n.querySelector('[data-fx=run-short]').textContent]));
     equal(runs.map((r) => r[0]), ['normal', 'normal', 'code_break', 'code_break', 'code_break', 'code_break', 'code_break', 'code_break', 'unrelated'],
       'runs are not in the order normal, breaks, control');
     const counts = {};
     runs.forEach((r) => { counts[r.join(':')] = (counts[r.join(':')] || 0) + 1; });
     equal(counts, {'normal:Passed': 2, 'code_break:Caught': 4, 'code_break:Survived': 1, 'code_break:Thrown out': 1, 'unrelated:Still passed': 1});
-    const behind = await drawer.locator('[data-fx=badge-behind]').allInnerTexts();
-    equal(behind, ['The check caught 4 of 5 breaks. 1 more was thrown out because the code did not build or start.']);
-    check((await drawer.locator('[data-fx=break-detail]').allInnerTexts()).some((t) => t.includes('answer 405 for an unknown address')), 'break detail missing');
-    let text = await drawer.innerText();
-    check(!text.includes('run-2026') && !text.includes('G1.1'), 'technical ids shown with details off');
-    await state.page.locator('[data-fx=tech-switch]').check();
-    text = await drawer.innerText();
+    equal(await tech.locator('[data-fx=badge-behind]').allInnerTexts(), ['The check caught 4 of 5 breaks. 1 more was thrown out because the code did not build or start.']);
+    check((await tech.locator('[data-fx=break-detail]').allInnerTexts()).some((t) => t.includes('answer 405 for an unknown address')), 'break detail missing');
+    const text = await tech.innerText();
     check(text.includes('goal: G1.1') && /run: run-\d{8}T/.test(text), 'technical details missing');
-    const link = drawer.locator('[data-fx=goal-run][data-mode=normal]').first().locator('[data-fx=evidence-link]').first();
+    const link = tech.locator('[data-fx=goal-run][data-mode=normal]').first().locator('[data-fx=evidence-link]').first();
     equal(await link.innerText(), 'Sealed record of this run');
     equal(await link.getAttribute('target'), '_blank');
     equal(await link.getAttribute('rel'), 'noopener noreferrer');
@@ -862,7 +959,7 @@ async function goalCases(browser, home) {
   });
 
   await test('T-DB-94', async () => {
-    // The piece drawer shows the goals that piece must meet, with the same runs and evidence.
+    // The piece drawer (behind "Show how it was built") shows the goals that piece must meet, with runs and evidence.
     const state = await openGoals(browser, home);
     await openCardFolds(state.page);
     await state.page.locator('[data-piece=P1]').click();
@@ -875,18 +972,18 @@ async function goalCases(browser, home) {
     equal(await wrong.locator('[data-fx=run-text]').innerText(), 'The service gave a wrong reply on purpose, and the check failed, as the contract asks.');
     await state.page.keyboard.press('Escape');
     await state.page.locator('[data-piece=P2]').click();
-    const why = await drawer.locator('[data-fx=piece-goal][data-goal="G2.1"] [data-fx=goal-why]').allInnerTexts();
-    equal(why, ['The model service was down.']);
+    equal(await drawer.locator('[data-fx=piece-goal][data-goal="G2.1"] [data-fx=goal-why]').allInnerTexts(), ['The model service was down.']);
     await cleanupState(state);
   });
 
   await test('T-DB-95', async () => {
-    // The word guide gains the goal words, only on a build that has goals.
+    // The word guide (Level 3) gains the goal words, only on a build that has goals.
     const state = await openGoals(browser, home);
+    await state.page.locator('details[data-fx=how-built] > summary').click();
     await state.page.getByText('What do these words mean?', {exact: true}).click();
     equal(await state.page.locator('[data-fx=legend-group]').allTextContents(), ['Words in the build list', 'Words about goals']);
     const titles = await state.page.locator('[data-fx=legend-title]').allInnerTexts();
-    equal(titles.length, 16 + 20);
+    equal(titles.length, 14 + 20);
     for (const word of ['Its check passed', 'Failed', "Couldn't tell", 'Not checked for real', 'Not checked yet', 'Used the real service',
       "Caught Factory's code changes", 'Sandboxed (macOS)', 'Not sandboxed', 'Same user', 'Needs review', 'Normal run', 'Break by Factory', 'Thrown out',
       'Wrong reply', 'Service down', 'Control run', 'Evidence', 'Contract', 'Goal']) check(titles.includes(word), `${word} missing from the word guide`);
@@ -896,23 +993,40 @@ async function goalCases(browser, home) {
   });
 
   await test('T-DB-96', async () => {
-    // Every marked string on the goals build passes the kit's own plain-words check.
+    // Every marked string on the goals builds passes the kit's own plain-words check, every text is marked,
+    // and Levels 1 and 2 never use the words that belong in the technical details.
     const dump = [];
-    const state = await openGoals(browser, home);
-    await collectMarked(state.page, 'page', dump);
-    await openCardFolds(state.page);
-    for (const card of await state.page.locator('[data-piece]').all()) {
-      await card.click(); await collectMarked(state.page, `piece:${await card.getAttribute('data-piece')}`, dump); await state.page.keyboard.press('Escape');
+    for (const build of ['pg-goals', 'pg-live']) {
+      const state = await openState(browser, home, build, {seen: true, goals: true}); await settleData(state.page);
+      await collectMarked(state.page, 'page', dump, `toy/${build}`);
+      equal(await unmarkedText(state.page), [], `unmarked text on toy/${build}`);
+      for (const [id] of THINGS) {
+        await openThing(state.page, id, true);
+        await collectMarked(state.page, `thing:${id}`, dump, `toy/${build}`);
+        equal(await unmarkedText(state.page), [], `unmarked text on ${id}`);
+        await state.page.locator(`[data-fx=thing][data-thing="${id}"] [data-fx=thing-row]`).click();
+      }
+      if (await state.page.locator('[data-fx=agent-row]').count()) {
+        await state.page.locator('[data-fx=agent-row]').first().click();
+        await collectMarked(state.page, 'agent', dump, `toy/${build}`);
+      }
+      await openCardFolds(state.page);
+      for (const card of await state.page.locator('[data-piece]').all()) {
+        await card.click(); await collectMarked(state.page, `piece:${await card.getAttribute('data-piece')}`, dump, `toy/${build}`); await state.page.keyboard.press('Escape');
+      }
+      await state.page.getByText('What do these words mean?', {exact: true}).click();
+      await collectMarked(state.page, 'legend', dump, `toy/${build}`);
+      await state.page.keyboard.press('Escape');
+      await state.page.locator('[data-fx=activity]').click();
+      for (const row of (await state.page.locator('[data-fx=activity-row]').all()).slice(0, 12)) await row.click();
+      await collectMarked(state.page, 'activity', dump, `toy/${build}`);
+      equal(await unmarkedText(state.page), [], `unmarked activity text on toy/${build}`);
+      await state.page.locator('[data-fx=activity-back]').click();
+      await state.page.locator('[data-fx=all-builds]').click();
+      await collectMarked(state.page, 'builds', dump, `toy/${build}`);
+      await cleanupState(state);
     }
-    await state.page.locator('[data-fx=view-goals]').click();
-    await collectMarked(state.page, 'goals', dump);
-    for (const card of await state.page.locator('[data-fx=goal]').all()) {
-      await card.click(); await collectMarked(state.page, `goal:${await card.getAttribute('data-goal')}`, dump); await state.page.keyboard.press('Escape');
-    }
-    await state.page.getByText('What do these words mean?', {exact: true}).click();
-    await collectMarked(state.page, 'legend', dump);
-    await cleanupState(state);
-    check(dump.length >= 300, `too few strings collected: ${dump.length}`);
+    check(dump.length >= 400, `too few strings collected: ${dump.length}`);
     const file = path.join(EVIDENCE, 'dashboard-text-goals.json');
     fs.writeFileSync(file, `${JSON.stringify(dump, null, 2)}\n`);
     const checker = [
@@ -927,26 +1041,133 @@ async function goalCases(browser, home) {
     equal(result.status, 0, result.stderr);
     equal(JSON.parse(result.stdout), [], 'strings that fail the plain-words check');
     dump.forEach((item) => check(!/\u2014/.test(item.text) && !/\bproven\b/i.test(item.text), `bad word in ${item.text}`));
+    dump.filter((item) => !item.deep).forEach((item) => check(!LEVEL3_WORDS.test(item.text), `Level 3 word on Level 1 or 2: ${item.text}`));
+  });
+}
+
+/* ---------- the new screens: agents at work, Activity, the build list (simple dashboard) ---------- */
+async function simpleCases(browser, home) {
+  await test('T-DB-100', async () => {
+    // Agents working: "Right now" lists who works on what, how long and with which model; a click shows its steps.
+    const state = await openState(browser, home, 'pg-live', {seen: true}); await settleData(state.page);
+    equal(await state.page.locator('[data-fx=build-word]').innerText(), 'Working');
+    equal(await state.page.locator('[data-fx=next-text]').innerText(), 'Nothing right now. Factory is working. This page updates by itself.');
+    equal(await state.page.locator('[data-fx=next-step]').count(), 0);
+    const agent = state.page.locator('[data-fx=agent]');
+    equal(await agent.count(), 1);
+    equal(await agent.locator('[data-fx=agent-who]').innerText(), 'Builder');
+    equal(await agent.locator('[data-fx=agent-doing]').innerText(), 'is making the fixes the checker asked for.');
+    equal(await agent.locator('[data-fx=agent-part]').innerText(), 'Counting again');
+    equal(await agent.locator('[data-fx=agent-model]').innerText(), 'Claude Opus 5.5');
+    equal(await agent.locator('[data-fx=agent-model]').getAttribute('data-exempt-kind'), 'model-name');
+    equal(await agent.locator('[data-fx=agent-took]').innerText(), '8 min');
+    equal(await state.page.locator('[data-fx=thing][data-thing="G3.1"] [data-fx=thing-live]').innerText(), 'The builder is working on this part now.');
+    equal(await state.page.locator('[data-fx=thing][data-thing="G1.2"] [data-fx=thing-live]').count(), 0);
+    await agent.locator('[data-fx=agent-row]').click();
+    const steps = agent.locator('[data-fx=agent-step]');
+    equal(await steps.count(), 6);
+    equal(await steps.nth(5).innerText().then((t) => t.replace(/\s+/g, ' ').trim()), '10:08 am Read ~/.ssh/config Refused');
+    check(await steps.nth(5).evaluate((n) => n.classList.contains('fs-refused')), 'the refused step is not marked');
+    equal(await agent.locator('[data-fx=agent-note]').innerText(), 'Factory recorded each step of this agent.');
+    equal(await agent.locator('[data-fx=not-recorded]').count(), 0);
+    await cleanupState(state);
+    // a build whose agent steps were not recorded says so, next to the one line it has
+    const old = await openState(browser, home, 'pg1', {seen: true}); await settleData(old.page);
+    await old.page.locator('[data-fx=agent-row]').first().click();
+    const open = old.page.locator('[data-fx=agent].fs-open');
+    equal(await open.locator('[data-fx=agent-step]').count(), 1);
+    check((await open.locator('[data-fx=agent-step]').innerText()).includes('Started. Model: Claude'), 'the start line is missing');
+    equal(await open.locator('[data-fx=not-recorded]').innerText(), 'not recorded');
+    equal(await open.locator('[data-fx=agent-note]').innerText(), 'Factory records when this agent started, its model and how long it runs. It did not record each step inside the agent for this build.');
+    await cleanupState(old);
   });
 
-  await test('T-DB-97', async () => {
-    // Screenshots of the goals parts, at the desktop size and a narrow one.
+  await test('T-DB-101', async () => {
+    // Activity, one click away: newest first, filters with counts, errors red, refusals orange, rows open.
+    const state = await openState(browser, home, 'pg-live', {seen: true}); await settleData(state.page);
+    await state.page.locator('[data-fx=activity]').click();
+    equal(new URL(state.page.url()).searchParams.get('view'), 'activity');
+    equal(await state.page.locator('[data-fx=activity-title]').innerText(), 'Activity');
+    const counts = await state.page.locator('[data-fx=filter]').evaluateAll((nodes) => nodes.map((n) => [n.getAttribute('data-filter'), Number(n.querySelector('[data-fx=filter-count]').textContent)]));
+    equal(counts.map((c) => c[0]), ['all', 'errors', 'tests', 'ai', 'tools']);
+    const all = counts[0][1];
+    equal(await state.page.locator('[data-fx=activity-row]').count(), all);
+    const times = await state.page.locator('[data-fx=activity-row]').evaluateAll((rows) => rows.map((r) => r.getAttribute('data-row')));
+    check(times[0] === 'r1', 'rows are not newest first');
+    for (const [key, word] of [['errors', null], ['tests', 'Test run'], ['ai', 'AI service call']]) {
+      await state.page.locator(`[data-fx=filter][data-filter=${key}]`).click();
+      const rows = state.page.locator('[data-fx=activity-row]');
+      equal(await rows.count(), counts.find((c) => c[0] === key)[1], `${key} count`);
+      const kinds = await rows.evaluateAll((nodes) => nodes.map((n) => [n.getAttribute('data-kind'), n.getAttribute('data-result')]));
+      if (word) kinds.forEach((k) => equal(k[0], word));
+      else kinds.forEach((k) => check(['failed', 'refused', 'noresult'].includes(k[1]), `not an error: ${k}`));
+    }
+    await state.page.locator('[data-fx=filter][data-filter=errors]').click();
+    const edge = (sel) => state.page.locator(sel).first().evaluate((r) => getComputedStyle(r.querySelector('td')).boxShadow);
+    check((await edge('[data-fx=activity-row][data-result=failed]')).includes('rgb(255, 107, 97)'), 'a failed row has no red edge');
+    check((await edge('[data-fx=activity-row][data-result=refused]')).includes('rgb(255, 140, 60)'), 'a refused row has no orange edge');
+    await state.page.locator('[data-fx=filter][data-filter=tools]').click();
+    equal(await state.page.locator('[data-fx=activity-row]').evaluateAll((rows) => rows.map((r) => [r.getAttribute('data-kind'), r.getAttribute('data-result')])), [
+      ['Refusal', 'refused'], ['Refusal', 'refused'], ['Tool call', 'refused'], ['Command', 'ok'], ['Tool call', 'ok'], ['Tool call', 'ok'], ['Tool call', 'ok']]);
+    const refused = state.page.locator('[data-fx=activity-row][data-kind="Tool call"][data-result=refused]');
+    await refused.click();
+    equal(await refused.getAttribute('aria-expanded'), 'true');
+    const detail = state.page.locator('[data-fx=activity-detail]');
+    equal(await detail.locator('[data-fx=activity-detail-text]').innerText(), 'The closed space or Factory said no to this step.');
+    check((await detail.locator('[data-fx=activity-log]').innerText()).includes('target: ~/.ssh/config'), 'log lines missing');
+    equal(await detail.locator('[data-fx=activity-source]').innerText(), "Saved by Factory: one step inside the agent's own session.");
+    equal(await state.page.locator('[data-fx=activity-missing]').count(), 0, 'a build with recorded steps says they are missing');
+    await state.page.reload({waitUntil: 'domcontentloaded', timeout: 3000}); await settleData(state.page);
+    equal(await state.page.locator('[data-fx=activity-title]').count(), 1, 'the Activity view did not survive a reload');
+    await state.page.locator('[data-fx=activity-back]').click();
+    check(/ things you asked for work\./.test(await answerOf(state.page)), 'back did not return to the first screen');
+    await finishGuards(state);
+    await cleanupState(state);
+    // without recorded steps, the view says so once, with the tag, and still lists what Factory saved
+    const goals = await openState(browser, home, 'pg-goals', {seen: true, path: '/?build=toy/pg-goals&view=activity'}); await settleData(goals.page);
+    equal(await goals.page.locator('[data-fx=activity-missing] [data-fx=not-recorded]').innerText(), 'not recorded');
+    check((await goals.page.locator('[data-fx=activity-missing]').innerText()).includes('Factory did not record each step of the agents in this build.'), 'missing note');
+    equal(await goals.page.locator('[data-fx=activity-row][data-kind="Test run"]').count(), 16, 'every sealed run: 9, 5, 1 and 1');
+    equal(await goals.page.locator('[data-fx=activity-row][data-kind="AI service call"]').count(), 4);
+    await cleanupState(goals);
+  });
+
+  await test('T-DB-102', async () => {
+    // The build list explains its four words in plain lines (Level 3, closed).
+    const state = await openState(browser, home, 'pg1', {seen: true, path: '/?view=builds'}); await settleData(state.page);
+    equal(await state.page.title(), 'Your builds · factory');
+    check(!(await state.page.locator('details[data-fx=build-words]').evaluate((d) => d.open)), 'the word guide is open');
+    await state.page.locator('details[data-fx=build-words] > summary').click();
+    equal(await state.page.locator('[data-fx=build-word-row] b').allInnerTexts(), ['Working', 'Needs you', 'Stuck', 'Done']);
+    await cleanupState(state);
+  });
+
+  await test('T-DB-103', async () => {
+    // Screenshots of the real dashboard, named to compare with the mockup's shots.
     const scenarios = [
-      ['T-DB-97-1-summary.png', null], ['T-DB-97-2-goals-view.png', 'goals'], ['T-DB-97-3-goal-drawer.png', 'goal'],
-      ['T-DB-97-4-goal-runs.png', 'runs'], ['T-DB-97-5-piece-drawer-goals.png', 'piece'], ['T-DB-97-6-couldnt-tell.png', 'couldnt'],
-      ['T-DB-97-7-narrow-goals.png', 'narrow'],
+      ['real-1-finished.png', 'pg-goals', null],
+      ['real-2-item-opened.png', 'pg-goals', async (p) => { await openThing(p, 'G1.1'); await p.locator('[data-thing="G1.1"]').scrollIntoViewIfNeeded(); }],
+      ['real-2b-broken-item-opened.png', 'pg-goals', async (p) => { await openThing(p, 'G3.1'); }],
+      ['real-3-technical-details.png', 'pg-goals', async (p) => { await openThing(p, 'G1.1', true); await p.locator('[data-fx=thing-tech]').scrollIntoViewIfNeeded(); }],
+      ['real-1b-agents-working.png', 'pg-live', null],
+      ['real-1c-agent-steps-opened.png', 'pg-live', async (p) => { await p.locator('[data-fx=agent-row]').click(); }],
+      ['real-4-stuck.png', 'pg-stop', null],
+      ['real-5-build-list.png', 'pg-stop', async (p) => { await p.locator('[data-fx=all-builds]').click(); }],
+      ['real-7-activity.png', 'pg-live', async (p) => { await p.locator('[data-fx=activity]').click(); }],
+      ['real-7b-activity-errors-only.png', 'pg-live', async (p) => { await p.locator('[data-fx=activity]').click(); await p.locator('[data-filter=errors]').click(); }],
+      ['real-7c-activity-row-opened.png', 'pg-live', async (p) => { await p.locator('[data-fx=activity]').click(); await p.locator('[data-filter=tools]').click(); await p.locator('[data-fx=activity-row][data-kind="Tool call"][data-result=refused]').click(); }],
+      ['real-7d-activity-agent-tool-calls.png', 'pg-live', async (p) => { await p.locator('[data-fx=activity]').click(); await p.locator('[data-filter=tools]').click(); }],
+      ['real-8-finished-no-goals.png', 'pg-done', null],
+      ['real-9-narrow.png', 'pg-goals', null, {viewport: {width: 900, height: 900}}],
     ];
-    for (const [name, action] of scenarios) {
-      const state = await openGoals(browser, home, {path: ['goals', 'goal', 'runs', 'couldnt', 'narrow'].includes(action) ? '/?build=toy/pg-goals&view=goals' : undefined,
-        context: action === 'narrow' ? {viewport: {width: 900, height: 900}} : undefined});
-      if (action === null) await state.page.locator('[data-fx=proof-summary]').scrollIntoViewIfNeeded();
-      if (action === 'goal' || action === 'runs') await state.page.locator('[data-fx=goal][data-goal="G1.1"]').click();
-      if (action === 'runs') await state.page.locator('[data-fx=drawer] [data-fx=goal-run]').nth(6).scrollIntoViewIfNeeded();
-      if (action === 'couldnt') await state.page.locator('[data-fx=goal][data-goal="G2.1"]').click();
-      if (action === 'piece') { await openCardFolds(state.page); await state.page.locator('[data-piece=P1]').click(); await state.page.locator('[data-fx=drawer] [data-fx=piece-goal]').first().scrollIntoViewIfNeeded(); }
-      if (action === 'narrow') check(await state.page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'narrow goals view overflows');
+    for (const [name, build, action, context] of scenarios) {
+      const state = await openState(browser, home, build, {seen: true, context});
+      await settleData(state.page);
+      if (action) await action(state.page);
+      if (context) check(await state.page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'narrow page overflows');
       await settleMotion(state.page);
       await state.page.screenshot({path: shot(name), fullPage: false});
+      await finishGuards(state);
       await cleanupState(state);
       check(fs.statSync(shot(name)).size >= 20000, `${name} is too small`);
     }
@@ -977,6 +1198,7 @@ async function main() {
     await watermarkAndLiveCases(browser, home);
     await screenshotCases(browser, home);
     await goalCases(browser, home);
+    await simpleCases(browser, home);
   } finally {
     for (const server of Array.from(liveServers)) await stopServer(server);
     await browser.close();

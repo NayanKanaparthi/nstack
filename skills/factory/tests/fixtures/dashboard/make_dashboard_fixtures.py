@@ -102,13 +102,65 @@ def goal_lines():
     return lines
 
 
+OWNER_REQUEST = ("A shared item list. People can add and remove items, see a count, pay once, and get a short "
+                 "AI summary.")
+
+
+def live_lines():
+    """The same build while agents work: P3 was sent back, and the builder is fixing it now."""
+    lines = [line for line in goal_lines() if not (line["span_id"] == "f1" and line.get("status") == "done")]
+    lines = [line for line in lines if not line["span_id"].startswith("p3")]
+    lines += _call("p3m1", "2026-01-10T14:15:00Z", "2026-01-10T14:25:00Z", "maker", "P3", "sonnet-5-5",
+                   "Built the counting. A checker reads it next.")
+    lines += _call("p3c1", "2026-01-10T14:25:00Z", "2026-01-10T14:35:00Z", "checker", "P3", "fable-5-2",
+                   "The checker asked for 1 fix: a second add must count two. The builder fixes it next.",
+                   verdict="rejected")
+    lines.append({"v": 1, "span_id": "p3m2", "ts": "2026-01-10T15:02:00Z", "start": "2026-01-10T15:02:00Z",
+                  "kind": "agent_call", "actor": "maker", "call": "P3.maker.2", "node": "P3",
+                  "model": "opus-5-5", "status": "running", "iteration": 2})
+    return lines
+
+
+def recorded_lines(live):
+    """New record kinds, written sealed through Factory's own locked append with fixed times: the owner's
+    request at the start, and (while agents work) each agent step and each refusal."""
+    lines = [{"v": 1, "span_id": "ask1", "ts": "2026-01-10T13:58:00Z", "kind": "owner_request",
+              "actor": "orchestrator", "text": OWNER_REQUEST}]
+    if not live:
+        return lines
+    steps = (("15:03:10", "Read", "app.py", "ok", 0.02), ("15:03:40", "Read", "checks/wrong_check.py", "ok", 0.01),
+             ("15:05:02", "Edit", "app.py", "ok", 0.1), ("15:07:15", "Bash", "python3 app.py --port 47231", "ok", 2.1),
+             ("15:08:41", "Read", "~/.ssh/config", "refused", 0.0))
+    for number, (clock, tool, target, result, took) in enumerate(steps, 1):
+        lines.append({"v": 1, "span_id": "st%d" % number, "ts": "2026-01-10T%sZ" % clock, "kind": "agent_step",
+                      "call": "P3.maker.2", "actor": "maker", "tool": tool, "target": target, "result": result,
+                      "duration_s": took})
+    lines.append({"v": 1, "span_id": "rf1", "ts": "2026-01-10T15:08:41Z", "kind": "refusal", "actor": "maker",
+                  "what": "Read a private folder", "target": "~/.ssh/config"})
+    lines.append({"v": 1, "span_id": "rf2", "ts": "2026-01-10T15:09:05Z", "kind": "refusal", "actor": "maker",
+                  "what": "Reach a host that is not allowed", "target": "example.org:443"})
+    return lines
+
+
+def add_sealed(lib, folder, lines):
+    with lib.transaction(folder) as tx:
+        tx._lines.extend(dict(line) for line in lines)
+
+
 def make_goals(home):
-    """A separate home with one build whose goals were checked by Factory for real (real runs)."""
+    """A separate home with builds whose goals were checked by Factory for real (real runs): pg-goals is
+    finished, pg-live is the same work while the builder fixes the broken thing."""
     support = load_goal_support()
     work = home.parent / (home.name + "-work")
     work.mkdir(exist_ok=True)
-    support.make_goal_build(work, home=home, project="toy", build_id="pg-goals", lines=goal_lines(),
-                            title="Item list with checked goals")
+    made = support.make_goal_build(work, home=home, project="toy", build_id="pg-goals", lines=goal_lines(),
+                                   title="Item list with checked goals")
+    add_sealed(support.lib, made["build"], recorded_lines(False))
+    live_work = home.parent / (home.name + "-work-live")
+    live_work.mkdir(exist_ok=True)
+    made = support.make_goal_build(live_work, home=home, project="toy", build_id="pg-live", lines=live_lines(),
+                                   title="Item list with checked goals, agents working")
+    add_sealed(support.lib, made["build"], recorded_lines(True))
 
 
 def main(argv):

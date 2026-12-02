@@ -26,6 +26,21 @@ class PlainWordsContractTests(FactoryTestCase):
                         "planned function missing: factorylib.plain_label_check")
         return lib.plain_check, lib.plain_label_check
 
+    def test_T_PG_01b_claude_the_assistant_passes_but_model_names_do_not(self):
+        """The approved simple dashboard names Claude as the assistant the owner talks to ("Ask Claude to fix
+        it."). That word passes; a model name is still refused."""
+        plain_check, label_check = self._plain_functions()
+        for text in ("Ask Claude to fix it.", "Say to Claude: try again.", "Go back to your Claude Code chat.",
+                     "The test did not see what you agreed to. Ask Claude to fix it."):
+            with self.subTest(text=text):
+                self.assertEqual(plain_check(text), [])
+        for text in ("Claude Opus 5.5 wrote it.", "The builder used claude-opus-5-5.", "Claude 3 wrote it.",
+                     "Claude Sonnet fixed it.", "Ask claude to fix it.", "The writer (Claude) ran out of usage.",
+                     "Claude wrote the words."):
+            with self.subTest(text=text):
+                self.assertTrue([r for r in plain_check(text) if "names a model or tool" in r], text)
+        self.assertTrue(label_check("Claude Opus 5.5"))
+
     def test_T_PG_01_probe_file_is_the_complete_round_3_contract(self):
         """T-PG-01: pass, fail, exact, labels, allowed words, and secret-safe reasons."""
         plain_check, label_check = self._plain_functions()

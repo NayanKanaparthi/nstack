@@ -11,6 +11,7 @@ evidence reader the dashboard serves from, `factory status` and `factory finish`
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -330,6 +331,197 @@ class GoalBoard(unittest.TestCase):
         self.assertIn(self.goals["summary"]["text"], done.stdout)
         last = sup.record_lines(build)[-1]
         self.assertEqual(last.get("goals_summary"), self.goals["summary"]["text"])
+
+
+# Level 1 and Level 2 of the simple dashboard avoid these words; they live in the technical details only.
+LEVEL3_WORDS = re.compile(r"\\b(?:goals?|contracts?|badges?|sandbox(?:ed)?|mutations?|gateway|proxy|seals?|sealed|"
+                          r"manifests?|verdicts?|pieces?|checker|span|node)\\b", re.I)
+
+
+class SimpleBoard(unittest.TestCase):
+    """The simple dashboard (board["simple"]): plain words built only from what the goals board recomputed
+    from the sealed record, and from trusted record lines."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory(prefix="fx-s-simple-", dir="/tmp")
+        cls.root = Path(cls._tmp.name)
+        cls.made = boards.make_goal_build(cls.root)
+        cls.build = cls.made["build"]
+        cls.board = lib.board(cls.build)
+        cls.simple = cls.board["simple"]
+        cls.items = {i["id"]: i for i in cls.simple["list"]["items"]}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    copy_build = GoalBoard.copy_build
+
+    def test_each_thing_gets_one_word_problems_first(self):
+        listing = self.simple["list"]
+        self.assertEqual(listing["kind"], "goals")
+        self.assertEqual(listing["title"], "The things you asked for")
+        self.assertEqual([(i["id"], i["word"]) for i in listing["items"]], [
+            ("G3.1", "Broken"), ("G2.1", "Not tested yet"), ("G3.2", "Not tested yet"),
+            ("G2.2", "Not tested, your choice"), ("G1.1", "Works"), ("G1.2", "Works")])
+        self.assertEqual(self.items["G3.1"]["name"], boards.PLAIN_NAMES["G3.1"])
+        self.assertEqual(self.items["G3.1"]["name_from"], "plain_name")
+        # no plain name in the contract: the claim, without its period
+        self.assertEqual(self.items["G3.2"]["name"], boards.CLAIMS["G3.2"].rstrip("."))
+        self.assertEqual(self.items["G3.2"]["name_from"], "claim")
+        self.assertEqual(self.items["G2.2"]["owner_words"], "No test account for payments yet.")
+        self.assertEqual(self.items["G2.1"]["why"], "Factory could not tell if this works: the AI service was down. "
+                                                    "Ask Claude to test it again.")
+        self.assertEqual(self.items["G3.1"]["why"], "The test did not see what you agreed to. Ask Claude to fix it.")
+        self.assertEqual(self.simple["answer"]["text"],
+                         "2 of 6 things you asked for work. 1 is broken. 3 are not tested.")
+        self.assertEqual(self.simple["word"], "Needs you")
+        self.assertEqual(self.simple["line"], "1 thing is broken. 3 are not tested.")
+
+    def test_a_pass_that_needs_a_person_is_never_called_works(self):
+        item = dict(self.board["goals"]["items"][0], result="passed", review="security")
+        view = lib._goal_item(item, {})
+        self.assertEqual((view["kind"], view["word"]), ("person", "Needs a person to check"))
+        self.assertIn("a security review", view["why"])
+
+    def test_how_factory_knows_comes_from_the_recomputed_counts(self):
+        self.assertEqual(self.items["G1.1"]["facts"], [
+            "Factory tested this 2 times. It worked both times.",
+            "Factory added 5 small mistakes to the code on purpose. The test found 4 of them.",
+            "Factory also made a harmless change. The test still passed, as it should."])
+        self.assertEqual(self.items["G1.2"]["facts"], [
+            "Factory tested this 2 times. It worked both times. The real AI service wrote the reply.",
+            "Factory gave a wrong answer from the AI service on purpose. The test noticed.",
+            "Factory also turned the AI service off on purpose. The test noticed.",
+            "Factory also made a harmless change. The test still passed, as it should."])
+        self.assertEqual(self.items["G3.1"]["facts"],
+                         ["Factory tested this 1 time. The test did not see what you agreed to."])
+        self.assertIn("A person must also check this (a security review). A passed test does not replace that.",
+                      self.items["G2.2"]["facts"])
+        self.assertEqual(self.items["G1.1"]["agreed"], "You agreed to this test before it ran.")
+        self.assertEqual(self.items["G2.2"]["agreed"], "You chose to skip this test for now.")
+
+    def test_next_steps_fix_the_broken_thing_first_then_test(self):
+        nxt = self.simple["next"]
+        self.assertEqual([a["title"] for a in nxt["actions"]],
+                         ["Fix the 1 broken thing.", "Test the 2 things that are not tested yet."])
+        self.assertEqual(nxt["actions"][0]["say"],
+                         "Fix this: adding the same item twice gives a count of two. Then test it again.")
+        self.assertEqual(nxt["later"], "Paying for a list takes the money only once stays untested for now. That "
+                                       "was your choice. After its test, a person must also check it (a security "
+                                       "review).")
+        self.assertIsNone(nxt["text"])
+
+    def test_the_safety_line_follows_the_sandbox_and_never_claims_more(self):
+        self.assertEqual(self.simple["safety"], {"text": lib.SAFETY_BOXED, "tone": "boxed"})
+        ran = {"items": [{"runs": [1]}], "summary": {"parts": [{"kind": "sandbox", "text": "Not sandboxed."}]},
+               "sandbox": {"label": "Not sandboxed"}}
+        self.assertEqual(lib._safety(ran)["tone"], "open")
+        self.assertEqual(lib._safety({"items": [{"runs": [], "earlier_runs": 0}]})["tone"], "none")
+
+    def simple_strings(self, simple):
+        plain, level12 = [], []
+        level12 += [simple["answer"]["text"], simple["line"], simple["now"]["idle"] or "", simple["safety"]["text"]]
+        if simple["asked"]["missing"]:
+            level12.append(simple["asked"]["missing"])
+        for item in simple["list"]["items"]:
+            level12 += [t for t in [item["why"], item["live"], item["agreed"]] + item.get("facts", []) if t]
+        nxt = simple["next"]
+        level12 += [t for t in [nxt["later"], nxt["text"]] + [a["title"] for a in nxt["actions"]] if t]
+        plain += level12
+        act = simple["activity"]
+        for row in act["rows"]:
+            plain.append(row["source"])
+            if not row["detail_exempt"]:
+                plain.append(row["detail"])
+            if row["what_plain"]:
+                plain.append(row["what"])
+        if act["missing"]:
+            plain.append(act["missing"])
+        return plain, level12
+
+    def test_every_simple_string_is_plain_and_levels_one_and_two_avoid_technical_words(self):
+        plain, level12 = self.simple_strings(self.simple)
+        self.assertGreater(len(plain), 40)
+        for text in plain:
+            with self.subTest(text=text):
+                self.assertEqual(lib.plain_check(text), [])
+                self.assertNotIn("\u2014", text)
+        for text in level12:
+            with self.subTest(level12=text):
+                self.assertIsNone(LEVEL3_WORDS.search(text))
+        for row in self.simple["activity"]["rows"]:
+            for word in (row["kind"], row["who"], row["took"]):
+                if word:
+                    self.assertEqual(lib.plain_label_check(word), [], word)
+
+    def test_activity_lists_every_sealed_run_and_ai_service_call(self):
+        act = self.simple["activity"]
+        runs = sum(len(i["runs"]) for i in self.board["goals"]["items"])
+        tests = [r for r in act["rows"] if r["kind"] == "Test run"]
+        self.assertEqual(len(tests), runs)
+        calls = [r for r in act["rows"] if r["kind"] == "AI service call"]
+        self.assertEqual(len(calls), 4, "G1.2: two normal runs, a wrong reply and the service down, one call each")
+        self.assertEqual(sorted(r["what"] for r in calls), ["Asked the AI service", "Asked the AI service",
+                                                             "Gave a wrong AI answer on purpose",
+                                                             "Turned the AI service off on purpose"])
+        broken = [r for r in tests if r["for"] == boards.PLAIN_NAMES["G3.1"]]
+        self.assertEqual([r["result"] for r in broken], ["failed"])
+        breaks = [r for r in tests if r["what"] == "Tested it with a small mistake added on purpose"]
+        self.assertEqual(sorted(r["result"] for r in breaks), ["failed", "noresult", "ok", "ok", "ok", "ok"])
+        whens = [lib.to_epoch(r["when"]) or 0 for r in act["rows"]]
+        self.assertEqual(whens, sorted(whens, reverse=True), "newest first")
+        self.assertEqual(act["missing"], lib.STEPS_MISSING)
+        self.assertFalse(act["steps_recorded"])
+        self.assertEqual(self.simple["asked"]["missing"], lib.ASKED_MISSING)
+
+    def test_new_record_kinds_show_when_sealed_and_never_when_typed_by_hand(self):
+        build = self.copy_build()
+        lib.append(build, {"kind": "owner_request", "actor": "orchestrator", "text": "A shared item list."})
+        lib.append(build, {"kind": "agent_call", "actor": "maker", "node": "P3", "call": "P3.maker.9",
+                           "status": "running", "start": lib.now(), "model": "opus-5-5"})
+        lib.append(build, {"kind": "agent_step", "call": "P3.maker.9", "actor": "maker", "tool": "Read",
+                           "target": "app.py", "result": "ok", "duration_s": 0.02})
+        lib.append(build, {"kind": "agent_step", "call": "P3.maker.9", "actor": "maker", "tool": "Bash",
+                           "target": "python3 app.py", "result": "error", "duration_s": 1.5})
+        lib.append(build, {"kind": "refusal", "actor": "maker", "what": "Read a private folder",
+                           "target": "~/.ssh/config"})
+        simple = lib.board(build)["simple"]
+        self.assertEqual(simple["asked"]["text"], "A shared item list.")
+        self.assertEqual(simple["word"], "Working")
+        self.assertEqual(simple["next"]["text"], lib.BUSY_TEXT)
+        agent = simple["now"]["agents"][0]
+        self.assertEqual((agent["who"], agent["part"], agent["model"]), ("Builder", "Counting again", "Claude Opus 5.5"))
+        self.assertTrue(agent["steps_recorded"])
+        self.assertEqual([(x["text"], x["result"]) for x in agent["steps"][1:]],
+                         [("Read app.py", ""), ("Ran: python3 app.py", "Failed")])
+        by_id = {i["id"]: i for i in simple["list"]["items"]}
+        self.assertEqual(by_id["G3.1"]["live"], "The builder is working on this part now.")
+        self.assertIsNone(by_id["G1.1"]["live"], "a thing that works shows no live line")
+        rows = simple["activity"]["rows"]
+        self.assertEqual([(r["kind"], r["what"], r["result"]) for r in rows if r["group"] == "tools"], [
+            ("Refusal", "Read a private folder: ~/.ssh/config", "refused"),
+            ("Command", "Ran: python3 app.py", "failed"), ("Tool call", "Read app.py", "ok")])
+        self.assertIsNone(simple["activity"]["missing"])
+        # a line typed into the record by hand (no seal): the record is in doubt, so nothing from it is shown
+        with open(str(build / "trace.jsonl"), "a") as out:
+            out.write(json.dumps({"v": 1, "span_id": "x1", "ts": lib.now(), "kind": "owner_request",
+                                  "text": "Typed by hand."}) + "\n")
+        doubt = lib.board(build)["simple"]
+        self.assertIsNone(doubt["asked"]["text"])
+        self.assertEqual(doubt["asked"]["missing"], lib.ASKED_DOUBT)
+        self.assertIsNotNone(doubt["alert"])
+        self.assertEqual(doubt["list"]["kind"], "parts", "no goal results from a record in doubt")
+        self.assertFalse([r for r in doubt["activity"]["rows"] if r["group"] in ("tools", "tests", "ai")])
+        self.assertNotIn("Typed by hand", json.dumps(doubt))
+
+    def test_the_build_list_gives_one_word_and_one_line(self):
+        rows = lib.list_builds(self.made["home"])
+        row = [r for r in rows if r["id"] == self.build.name][0]
+        self.assertEqual((row["simple_word"], row["simple_key"]), ("Needs you", "needs"))
+        self.assertEqual(row["simple_line"], "1 thing is broken. 3 are not tested.")
+        self.assertIn(row["simple_word"], lib.SIMPLE_BUILD_WORDS.values())
 
 
 class OldBuilds(unittest.TestCase):

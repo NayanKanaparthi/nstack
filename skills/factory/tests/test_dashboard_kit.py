@@ -673,7 +673,11 @@ class DashboardFileTests(DashboardTestCase):
                     "To answer, go back to your Claude Code chat and say what you want.",
                     "Built, not reviewed yet",
                     "No builds yet. In Claude Code, say: Use the factory to build <what you want>.",
-                    "This page shows one build: what needs you, how far along it is, and every piece the AI is building.")
+                    # the simple dashboard: its screens, its levels and its copy buttons
+                    "'You asked: '", "'How Factory knows'", "'Show technical details \u203a'",
+                    "'Show how it was built'", "'Right now'", "'See all activity \u203a'",
+                    "'Errors only'", "'AI service calls'", "'Agent tool calls'", "'Your builds'",
+                    "navigator.clipboard.writeText", "'view=' + st.view")
         for item in required:
             self.assertIn(item, text)
 

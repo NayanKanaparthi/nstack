@@ -172,15 +172,27 @@ class AnswerHowIsText(_Case):
                          "To answer, go back to your Claude Code chat and say what you want.")
 
     def test_page_draws_text_not_a_pill(self):
+        """The simple dashboard's stuck screen keeps how to answer as a sentence (fx2-answer fs-how)."""
         app = (DASHBOARD / "app.js").read_text()
         css = (DASHBOARD / "style.css").read_text()
         self.assertNotIn("Reply in your Claude Code session", app)
         self.assertNotIn("'fx2-cta'", app)
-        self.assertIn("h('p', 'fx2-answer'", app)
-        rule = re.search(r"\.fx2-answer\{([^}]*)\}", css)
-        self.assertIsNotNone(rule, "the answer sentence has no style")
-        for button_look in ("cursor:pointer", "border-radius:999px", "background:var(--fx2-blue)"):
-            self.assertNotIn(button_look, rule.group(1))
+        self.assertIn("h('p', 'fx2-answer fs-how'", app)
+        for selector in (r"\.fx2-answer\{([^}]*)\}", r"\.fs-how\{([^}]*)\}"):
+            rule = re.search(selector, css)
+            self.assertIsNotNone(rule, "the answer sentence has no style")
+            for button_look in ("cursor:pointer", "border-radius:999px", "background:var(--fx2-blue)"):
+                self.assertNotIn(button_look, rule.group(1))
+
+    def test_stuck_screen_says_how_to_answer_and_offers_no_answer_button(self):
+        board = self.lib.board(self.make("stuck", stuck_lines()), _at(5))
+        stuck = board["simple"]["stuck"]
+        self.assertEqual(stuck["kind"], "stuck")
+        self.assertEqual(stuck["how"], self.STUCK_HOW)
+        self.assertEqual(stuck["question"], "Shout helper stopped because it used all its attempts.")
+        self.assertTrue(stuck["question_exempt"], "the question is Factory's own words, shown as given")
+        self.assertEqual(stuck["suggested"]["answer"], "Give it more rounds or stop it.")
+        self.assertEqual(board["simple"]["word"], "Stuck")
 
 
 class StalledBuild(_Case):
@@ -327,12 +339,18 @@ class PlainerWords(_Case):
 class ProgressDatesAndPhase(_Case):
     """6. The bar counts done pieces only, old dates carry a year, the phase reads true."""
 
-    def test_bar_fills_with_done_pieces_only(self):
+    def test_answer_counts_done_parts_only(self):
+        """The simple dashboard has no bar: the big answer counts done parts only (0 of 2 while one is built)."""
+        lines = stuck_lines()[:3] + [
+            {"v": 1, "span_id": "s020", "ts": _at(2), "project": "toy", "feature": "b", "phase": "intake",
+             "kind": "agent_call", "actor": "maker", "status": "running", "start": _at(2), "node": "A",
+             "call": "A.maker.s020", "model": "claude-sonnet-5-5"}]
+        board = self.lib.board(self.make("building", lines), _at(3))
+        self.assertEqual(board["simple"]["answer"]["text"], "0 of 2 parts are done. 1 is being worked on now.")
+        self.assertEqual(self.lib.plain_check(board["simple"]["answer"]["text"]), [])
+        self.assertEqual(board["simple"]["word"], "Working")
         app = (DASHBOARD / "app.js").read_text()
-        block = app[app.index("function statusBlock"):app.index("/* ---------- the plan")]
-        self.assertNotIn("fx2-bar-a", block)
-        self.assertNotIn("flight", block)
-        self.assertIn("Math.min(done, total) / total * 100", block)
+        self.assertNotIn("fx2-bar", app)
 
     def test_year_shows_when_not_this_year(self):
         lib = self.lib
@@ -368,12 +386,25 @@ class ProgressDatesAndPhase(_Case):
 class PageExplainsItself(_Case):
     """7. One line says what the page is, and the empty page says what to tell Claude."""
 
-    def test_about_and_empty_words(self):
+    def test_asked_and_empty_words(self):
+        """The simple dashboard opens with what the owner asked; when Factory did not save it, it says so."""
         app = (DASHBOARD / "app.js").read_text()
-        self.assertIn("'This page shows one build: what needs you, how far along it is, "
-                      "and every piece the AI is building.'", app)
         self.assertIn("'No builds yet. In Claude Code, say: Use the factory to build <what you want>.'", app)
-        self.assertIn("fx(plain(h('p', 'fx2-about', ABOUT)), 'about')", app)
+        self.assertIn("label(h('b', '', 'You asked: '))", app)
+        self.assertIn("exempt(fx(h('span', '', a.text), 'asked-text'), 'owner-request')", app)
+        board = self.lib.board(self.make("plain", stuck_lines()), _at(5))
+        asked = board["simple"]["asked"]
+        self.assertIsNone(asked["text"])
+        self.assertEqual(asked["missing"], "Factory did not save your own words for this build.")
+        self.assertEqual(self.lib.plain_check(asked["missing"]), [])
+
+    def test_a_request_typed_into_an_unsealed_record_is_not_shown(self):
+        """Only trusted (sealed, anchored) lines feed the board: a hand-written owner_request line is ignored."""
+        lines = stuck_lines() + [{"v": 1, "span_id": "s099", "ts": _at(2), "project": "toy", "feature": "b",
+                                  "kind": "owner_request", "text": "Typed by hand, not by Factory."}]
+        board = self.lib.board(self.make("typed", lines), _at(5))
+        self.assertIsNone(board["simple"]["asked"]["text"])
+        self.assertNotIn("Typed by hand", json.dumps(board["simple"]))
 
 
 if __name__ == "__main__":

@@ -553,6 +553,8 @@ def _label_rules(t, allowed=()):
             reasons.append('It contains a version number ("%s").' % _quote(m.group(0)))
             break
     for m in _MODEL_RE.finditer(t):
+        if _assistant_name(m, t):
+            continue
         if not _allowed_skip(m.group(0), allowed):
             reasons.append('It names a model or tool ("%s").' % _quote(m.group(0)))
             break
@@ -566,6 +568,27 @@ def _label_rules(t, allowed=()):
             reasons.append('It writes a number as a fraction ("%s").' % _quote(m.group(0)))
             break
     return reasons
+
+
+_ASSISTANT_NEXT_RE = re.compile(r"\s*(?:opus|sonnet|haiku|fable|instant|\d)", re.I)
+_ASSISTANT_BEFORE_RE = re.compile(r"\b(?:ask|tell|to|your)\s+$", re.I)
+
+
+def _assistant_name(match, t):
+    """True for "Claude" naming the assistant the owner talks to, as the approved simple dashboard does: after
+    ask, tell, to or your ("Ask Claude to fix it.", "Say to Claude", "your Claude Code chat"), or as "Claude
+    Code". Claude as the model that did some work ("the writer (Claude) ran out") and model names ("Claude Opus
+    5.5", "Claude 3", "claude-opus-5-5") are still flagged."""
+    bare = match.group(0).rstrip(".")
+    if bare != "Claude":
+        return False
+    rest = t[match.start() + len(bare):]
+    code = rest.startswith(" Code")
+    if code:
+        rest = rest[len(" Code"):]
+    if _ASSISTANT_NEXT_RE.match(rest):
+        return False
+    return code or bool(_ASSISTANT_BEFORE_RE.search(t[:match.start()]))
 
 
 def _count_without_whole(t):
@@ -4613,7 +4636,7 @@ def _run_view(line, manifest, problem, faults, services, now_e):
         "evidence_ok": problem is None, "evidence": [], "break_detail": None, "calls": 0,
         "service": line.get("service") if isinstance(line.get("service"), str) else None,
         "changed_reply": False, "gateway_503": False, "calls_by": {}, "changed_services": [],
-        "down_services": [],
+        "down_services": [], "service_calls": [],
     }
     if manifest is not None:
         for call in manifest.get("gateway_lines") or []:
@@ -4629,6 +4652,10 @@ def _run_view(line, manifest, problem, faults, services, now_e):
                 view["gateway_503"] = True
                 if name and name not in view["down_services"]:
                     view["down_services"].append(name)
+        # each AI service call of this sealed run, small and redacted, for the Activity view
+        for call in manifest.get("gateway_lines") or []:
+            if isinstance(call, dict) and len(view["service_calls"]) < 20:
+                view["service_calls"].append(_service_call_view(call))
         mutation = manifest.get("mutation") if isinstance(manifest.get("mutation"), dict) else None
         if mode in ("code_break", "unrelated") and mutation and isinstance(mutation.get("description"), str):
             view["break_detail"] = redact_plain(mutation["description"])[:200]
@@ -4639,6 +4666,21 @@ def _run_view(line, manifest, problem, faults, services, now_e):
                     view["calls_by"][call["service"]] = view["calls_by"].get(call["service"], 0) + 1
         view["evidence"] = _evidence_list(manifest, line["manifest"])
     return view
+
+
+def _service_call_view(call):
+    """One AI service call from a sealed run's gateway lines: only short, redacted fields."""
+    def text(key, limit=80):
+        value = call.get(key)
+        return redact_plain(clean_display(value) or "")[:limit] if isinstance(value, str) and value else None
+    status = call.get("status") if _is_number(call.get("status")) else None
+    took = call.get("duration_ms") if _is_number(call.get("duration_ms")) else None
+    return {"when": call.get("ts") if to_epoch(call.get("ts")) is not None else None,
+            "service": text("service", 40), "method": text("method", 10), "path": text("path"),
+            "status": int(status) if status is not None else None, "mode": text("mode", 20),
+            "outcome": text("outcome", 20), "changed": call.get("changed") is True,
+            "upstream_called": call.get("upstream_called") is True, "request_id": text("request_id", 60),
+            "duration_ms": int(took) if took is not None else None}
 
 
 _STEP_WORDS = {"check": "the check", "confirm": "the separate confirmation", "start": "the app",
@@ -4983,8 +5025,11 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
     if claim is None and latest and isinstance(latest.get("claim"), str):
         claim = latest["claim"]
     not_claimed = contract.get("not_claimed") if isinstance(contract, dict) else None
+    plain_name = contract.get("plain_name") if isinstance(contract, dict) else None
     return {
         "id": goal, "claim": redact_plain(claim)[:400] if claim else None,
+        "plain_name": redact_plain(plain_name.strip())[:120] if isinstance(plain_name, str) and plain_name.strip()
+        else None,
         "not_claimed": redact_plain(not_claimed)[:400] if isinstance(not_claimed, str) else None,
         "claim_from": contract_from, "piece": piece,
         "result": result, "result_label": GOAL_RESULT_LABELS[result], "result_text": text,
@@ -5227,6 +5272,849 @@ def _first_sentence_lower(item):
         text = "a run did not match the contract."
     text = text.rstrip(".") + "."
     return text[0].lower() + text[1:]
+
+
+# ---------------------------------------------------------------------------
+# the simple board: the owner's first screen in plain words (simple dashboard, v4)
+# ---------------------------------------------------------------------------
+# Everything here is built from what the board above already worked out (the goals with their recomputed
+# results, the plan of pieces, the agents, the owner's questions) and from trusted record lines only (sealed,
+# anchored). It never claims more than the board does: a word per thing is a plain name for a result the
+# board computed, and technical words stay in the technical details (Level 3).
+
+SIMPLE_WORDS = {"works": "Works", "broken": "Broken", "untested": "Not tested yet",
+                "choice": "Not tested, your choice", "person": "Needs a person to check"}
+SIMPLE_ORDER = ("broken", "untested", "choice", "person", "works")
+SIMPLE_BUILD_WORDS = {"working": "Working", "needs": "Needs you", "stuck": "Stuck", "done": "Done"}
+PART_WORDS = {"done": "Done", "working": "Working", "stopped": "Stopped", "waiting": "Waits",
+              "needs": "Needs you", "fixing": "Being fixed", "review": "Waits for a test"}
+OWNER_REQUEST_KIND = "owner_request"
+AGENT_STEP_KIND = "agent_step"
+REFUSAL_KIND = "refusal"
+NOT_RECORDED_TAG = "not recorded"
+ASKED_MISSING = "Factory did not save your own words for this build."
+ASKED_DOUBT = "Factory cannot show your words, because what was saved for this build was changed outside Factory."
+STEPS_MISSING = ("Factory did not record each step of the agents in this build. You see the agent calls, the "
+                 "tests and the AI service calls.")
+AGENT_STEPS_MISSING = ("Factory records when this agent started, its model and how long it runs. It did not "
+                       "record each step inside the agent for this build.")
+AGENT_STEPS_SHOWN = "Factory recorded each step of this agent."
+SAY_STOP = "Stop this build for now."
+NEXT_TITLE = "What should I do next?"
+BUSY_TEXT = "Nothing right now. Factory is working. This page updates by itself."
+NOTHING_LEFT_TEXT = "Nothing. Everything you asked for works, and the build is closed."
+SAFETY_BOXED = "All tests ran in a closed space on your Mac, away from your private files."
+SAFETY_OPEN = "These tests ran on this computer as your own user, so they could reach your files."
+SAFETY_NONE = "Factory has not run any tests of its own in this build yet."
+_TOOL_WORDS = {"read": "Read", "edit": "Changed", "write": "Wrote", "multiedit": "Changed", "notebookedit": "Changed",
+               "file_change": "Changed", "glob": "Looked for files", "grep": "Searched", "ls": "Listed",
+               "webfetch": "Read a web page", "websearch": "Searched the web", "todowrite": "Wrote its to-do list",
+               "task": "Started a helper"}
+_COMMAND_TOOLS = ("bash", "shell", "command", "command_execution", "exec", "local_shell")
+_OK_RESULTS = ("ok", "done", "success", "succeeded", "passed", "pass", "completed", "finished", "allowed")
+_BAD_RESULTS = ("error", "failed", "fail", "failure", "is_error", "timeout", "timed_out", "crashed")
+_REFUSED_RESULTS = ("refused", "denied", "blocked", "not_permitted", "forbidden", "refusal")
+ACTIVITY_LIMIT = 300
+_REASON_WORDS = {
+    ADDS_UP_REASON: "Factory's own sums did not match what was saved",
+    STALE_REASON: "what you agreed to changed after the test ran",
+    "the recorded result does not match the recorded runs": "the saved result does not match the saved test runs",
+}
+
+
+def _cap(text):
+    return text[:1].upper() + text[1:] if text else text
+
+
+def _simple_reason(reason):
+    """A couldn't-tell reason in the simple words (the model service is the AI service)."""
+    text = _REASON_WORDS.get(reason, reason or "Factory did not write down why")
+    text = text.replace("the model service", "the AI service")
+    return text.replace("the check ", "the test ").replace("the contract", "what you agreed to")
+
+
+def _thing_name(item):
+    """The short name of a thing the owner asked for: its plain name, else the claim, else its number."""
+    if item.get("plain_name"):
+        return item["plain_name"], "plain_name"
+    claim = item.get("claim")
+    if isinstance(claim, str) and claim.strip():
+        text = claim.strip()
+        return (text[:-1] if text.endswith(".") else text)[:160], "claim"
+    return "A thing you asked for (no name was saved)", "none"
+
+
+def _in_sentence(name):
+    """A name inside a sentence: its first letter small, unless the word is all capitals (AI)."""
+    first = name.split(" ", 1)[0]
+    if len(first) > 1 and first.isupper():
+        return name
+    return name[:1].lower() + name[1:]
+
+
+def _times(count):
+    return "1 time" if count == 1 else "%d times" % count
+
+
+def _how_known(item):
+    """Level 2: two to four short sentences from the counts the board recomputed from the sealed runs."""
+    counts = item.get("counts") or {}
+    normal = counts.get("normal") or {}
+    total, passed = normal.get("total") or 0, normal.get("passed") or 0
+    breaks = counts.get("breaks") or {}
+    caught, survived = breaks.get("caught") or 0, breaks.get("survived") or 0
+    result = item["result"]
+    runs = item.get("runs") or []
+    real = any(b.get("key") == "real_service" for b in item.get("badges") or [])
+    facts = []
+    if result == "not_checked":
+        facts.append("Factory did not test this. You chose to skip it for now.")
+        facts.append("Factory never counts a skipped thing as working.")
+    elif result == "not_yet":
+        facts.append("Factory did not test this yet.")
+    elif result == "undecided":
+        facts.append("Factory ran the test %s, but it has not written a result yet." % _times(len(runs)))
+    elif result == "couldnt_tell":
+        facts.append("Factory tried to test this %s." % _times(max(total, 1)))
+        reasons = item.get("reasons") or []
+        facts.append("Factory could not tell if it works: %s." % _simple_reason(reasons[0] if reasons else None))
+        facts.append("So Factory does not know yet if this works. This is not a failure.")
+    elif total:
+        if passed == total:
+            first = ("Factory tested this 1 time. It worked." if total == 1 else
+                     "Factory tested this 2 times. It worked both times." if total == 2 else
+                     "Factory tested this %d times. It worked every time." % total)
+        elif passed == 0:
+            first = "Factory tested this %s. The test did not see what you agreed to." % _times(total)
+        else:
+            first = "Factory tested this %d times. It worked %d of %d times." % (total, passed, total)
+        if real and result == "passed":
+            first += " The real AI service wrote the reply."
+        facts.append(first)
+    valid = caught + survived
+    if valid and result in ("passed", "failed"):
+        facts.append("Factory added %d small %s to the code on purpose. The test found %d of them." % (
+            valid, "mistake" if valid == 1 else "mistakes", caught))
+    for mode, what in (("wrong_reply", "Factory gave a wrong answer from the AI service on purpose."),
+                       ("unavailable", "Factory also turned the AI service off on purpose.")):
+        found = [r for r in runs if r.get("mode") == mode and r.get("tone") in ("ok", "bad")]
+        if found and result in ("passed", "failed"):
+            run = found[-1]
+            if run["tone"] == "ok" and run.get("outcome") == "fail":
+                facts.append(what + " The test noticed.")
+            elif run["tone"] == "ok":
+                facts.append(what + " The test still passed, as you agreed.")
+            else:
+                facts.append(what + " The test did not react the way you agreed.")
+    control = [r for r in runs if r.get("mode") == "unrelated" and r.get("tone") in ("ok", "bad")]
+    if control and result in ("passed", "failed"):
+        facts.append("Factory also made a harmless change. The test still passed, as it should."
+                     if control[-1]["tone"] == "ok" else
+                     "Factory also made a harmless change. The test did not pass on it, so its other results "
+                     "do not show much.")
+    review = item.get("review")
+    if review:
+        facts.append("A person must also check this (%s). A passed test does not replace that." % (
+            REVIEW_WORDS.get(review, "a person")))
+    return facts[:5]
+
+
+def _agreed_line(item):
+    state = (item.get("approval") or {}).get("state")
+    if state == "approved":
+        return ("You agreed to this test before it ran." if item.get("runs") else
+                "You agreed to this test. It is ready to run.")
+    if state == "waived":
+        return "You chose to skip this test for now."
+    if state == "changed":
+        return "The test that ran is not the one you agreed to."
+    return "You have not agreed to this test yet."
+
+
+def _goal_item(item, live_pieces):
+    result = item["result"]
+    name, name_from = _thing_name(item)
+    if result == "passed":
+        kind = "person" if item.get("review") else "works"
+    elif result == "failed":
+        kind = "broken"
+    elif result == "not_checked":
+        kind = "choice"
+    else:
+        kind = "untested"
+    why, owner_words, say = None, None, None
+    said = _in_sentence(name)
+    if kind == "broken":
+        why = "The test did not see what you agreed to. Ask Claude to fix it."
+        say = "Fix this: %s. Then test it again." % said
+    elif kind == "untested" and result == "couldnt_tell":
+        reasons = item.get("reasons") or []
+        why = "Factory could not tell if this works: %s. Ask Claude to test it again." % (
+            _simple_reason(reasons[0] if reasons else None))
+        say = "Test this again: %s." % said
+    elif kind == "untested" and result == "undecided":
+        why = "Factory ran the test, but it has not written a result yet. Ask Claude about it."
+        say = "Finish the test of this: %s." % said
+    elif kind == "untested":
+        why = "Factory did not test this yet. Ask Claude to test it."
+        say = "Test this: %s." % said
+    elif kind == "choice":
+        reason = (item.get("waiver") or {}).get("reason")
+        if reason:
+            owner_words = reason
+        else:
+            why = "You chose to skip this test. You did not say why."
+    elif kind == "person":
+        why = "The test passed. A person must still check it (%s)." % REVIEW_WORDS.get(item.get("review"), "a person")
+    live = None
+    who = live_pieces.get(item.get("piece")) if kind != "works" else None
+    if who:
+        live = "The %s is working on this part now." % who.lower()
+    return {"id": item["id"], "kind": kind, "word": SIMPLE_WORDS[kind], "result": result, "name": name,
+            "name_from": name_from, "why": why, "owner_words": owner_words, "live": live,
+            "facts": _how_known(item), "asked": item.get("claim"), "agreed": _agreed_line(item), "say": say,
+            "piece": item.get("piece")}
+
+
+def _plural_things(count):
+    return "1 thing" if count == 1 else "%d things" % count
+
+
+def _goal_answer(items):
+    total = len(items)
+    by = {k: sum(1 for i in items if i["kind"] == k) for k in SIMPLE_ORDER}
+    untested = by["untested"] + by["choice"]
+    parts = []
+    if by["works"] == total:
+        parts.append({"text": "All %s you asked for work." % _plural_things(total) if total > 1 else
+                      "The 1 thing you asked for works.", "tone": "works"})
+    else:
+        parts.append({"text": "%d of %d" % (by["works"], total), "tone": "works"})
+        parts.append({"text": " thing you asked for works." if total == 1 else
+                      " things you asked for work.", "tone": ""})
+    tail = []
+    if by["broken"]:
+        tail.append({"text": "1 is broken." if by["broken"] == 1 else "%d are broken." % by["broken"],
+                     "tone": "broken"})
+    if untested:
+        tail.append({"text": "1 is not tested." if untested == 1 else "%d are not tested." % untested,
+                     "tone": "untested"})
+    if by["person"]:
+        tail.append({"text": "1 needs a person to check." if by["person"] == 1 else
+                     "%d need a person to check." % by["person"], "tone": "person"})
+    for index, part in enumerate(tail):
+        part["text"] = (" " if index else "") + part["text"]
+        part["break"] = index == 0
+    parts.extend(tail)
+    text = "".join(p["text"] for p in parts[:2]) + (" " if tail else "") + "".join(p["text"] for p in tail)
+    # the build list line: the same counts, with the noun on the first one
+    said = []
+    for count, one, many in ((by["broken"], "%s is broken.", "%s are broken."),
+                             (untested, "%s is not tested.", "%s are not tested."),
+                             (by["person"], "%s needs a person to check.", "%s need a person to check.")):
+        if count:
+            subject = _plural_things(count) if not said else str(count)
+            said.append((one if count == 1 else many) % subject)
+    return {"parts": parts, "text": text.strip()}, (" ".join(said) or None)
+
+
+def _part_kind(piece):
+    state = piece.get("state")
+    if state == "done":
+        return "done"
+    if state in ("building", "checking"):
+        return "working"
+    if state == "stopped":
+        return "stopped"
+    if state == "needs_you":
+        return "needs"
+    if state == "sent_back":
+        return "fixing"
+    if state == "built":
+        return "review"
+    return "waiting"
+
+
+def _part_item(piece, live_pieces):
+    kind = _part_kind(piece)
+    why = piece.get("now") or None
+    if kind == "done":
+        why = None
+    word = PART_WORDS[kind]
+    if kind == "waiting" and piece.get("waits_for_names"):
+        count = len(piece["waits_for_names"])
+        word = "Waits for 1 part" if count == 1 else "Waits for the %d parts" % count
+    who = live_pieces.get(piece.get("id"))
+    return {"id": piece.get("id"), "kind": kind, "word": word, "name": piece.get("name") or NO_PLAIN_NAME,
+            "why": why, "live": ("The %s is working on this part now." % who.lower()) if who and kind == "working"
+            else None}
+
+
+def _parts_answer(counts, closed, running, stopped):
+    total, done = counts.get("total") or 0, counts.get("done") or 0
+    if not total:
+        return {"parts": [{"text": "Nothing has been built yet.", "tone": ""}],
+                "text": "Nothing has been built yet."}
+    if closed and done == total:
+        head = "All %d parts are done. The build is closed." % total if total > 1 else \
+            "The 1 part is done. The build is closed."
+        return {"parts": [{"text": head, "tone": "works"}], "text": head}
+    parts = [{"text": "%d of %d" % (done, total), "tone": "works" if done == total else ""},
+             {"text": " parts are done." if total > 1 else " part is done.", "tone": ""}]
+    tail = []
+    working = (counts.get("building") or 0) + (counts.get("checking") or 0)
+    if stopped:
+        tail.append({"text": "%d stopped before the end." % stopped, "tone": "broken"})
+    if working:
+        tail.append({"text": ("1 is being worked on now." if working == 1 else
+                              "%d are being worked on now." % working), "tone": "live"})
+    if not running and not stopped and done < total:
+        tail.append({"text": "Nothing is running right now.", "tone": ""})
+    if done == total and not closed:
+        tail.append({"text": "The build is not closed yet.", "tone": ""})
+    for index, part in enumerate(tail):
+        part["text"] = (" " if index else "") + part["text"]
+        part["break"] = index == 0
+    parts.extend(tail)
+    text = "".join(p["text"] for p in parts[:2]) + (" " if tail else "") + "".join(p["text"] for p in tail)
+    return {"parts": parts, "text": text.strip()}
+
+
+def _result_word(value):
+    text = str(value or "").strip().lower().replace(" ", "_")
+    if text in _OK_RESULTS:
+        return "ok"
+    if text in _REFUSED_RESULTS:
+        return "refused"
+    if text in _BAD_RESULTS:
+        return "failed"
+    if text in ("running", "started", "in_progress"):
+        return "running"
+    return "noresult"
+
+
+def _short(value, limit=160):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return redact_plain(clean_display(value) or "")[:limit] or None
+
+
+def _step_text(line):
+    """`Read app.py`, `Ran: python3 app.py`: one agent step in short words (the target is shown as given)."""
+    tool = _short(line.get("tool"), 40) or "a tool"
+    target = _short(line.get("target"), 160)
+    key = tool.lower().replace(" ", "")
+    if key in _COMMAND_TOOLS:
+        return ("Ran: %s" % target) if target else "Ran a command", "Command"
+    word = _TOOL_WORDS.get(key)
+    if word:
+        return ("%s %s" % (word, target)) if target else word, "Tool call"
+    return ("%s: %s" % (tool, target)) if target else "Used %s" % tool, "Tool call"
+
+
+def _duration_label_s(value):
+    if not _is_number(value) or value < 0:
+        return None
+    if value < 1:
+        return "%.1f s" % value
+    if value < 60:
+        return "%d s" % int(round(value))
+    return plain_duration(value)
+
+
+def _new_kind_lines(build_dir):
+    """(owner request text, agent steps, refusals, in_doubt) from trusted record lines only."""
+    try:
+        trusted, findings = trusted_record(build_dir, readonly=True)
+    except Exception:
+        trusted, findings = [], ["unreadable"]
+    if findings:
+        return None, [], [], True
+    asked = None
+    steps, refusals = [], []
+    for line in trusted:
+        kind = line.get("kind")
+        if kind == OWNER_REQUEST_KIND and isinstance(line.get("text"), str) and line["text"].strip():
+            asked = redact_plain(clean_display(line["text"]) or "")[:800] or None
+        elif kind == AGENT_STEP_KIND:
+            steps.append(line)
+        elif kind == REFUSAL_KIND:
+            refusals.append(line)
+    return asked, steps, refusals, False
+
+
+def _activity_rows(spans, states, plan_out, goal_items, names, steps, refusals, now_e):
+    rows = []
+    call_rows = {}
+    for piece in plan_out.get("pieces") or []:
+        for row in piece.get("calls") or []:
+            call_rows[row.get("key")] = (row, piece)
+    node_of_call = {}
+    for span in spans:
+        kind = span.get("kind")
+        if kind not in ("agent_call", "command"):
+            continue
+        state = states.get(span["span_id"])
+        node = span.get("node") if isinstance(span.get("node"), str) else None
+        if isinstance(span.get("call"), str):
+            node_of_call[span["call"]] = node
+        part = names.get(node) if node else None
+        start_e, end_e = to_epoch(span.get("start")), to_epoch(span.get("end"))
+        if state == "running":
+            result = "running"
+            took = ("%s so far" % plain_duration(now_e - start_e)) if start_e is not None else ""
+        elif state == "done":
+            result = "ok"
+            took = plain_duration(end_e - start_e) if start_e is not None and end_e is not None and end_e >= start_e else ""
+        elif state == "stopped" and span.get("stop_reason") == "on_purpose":
+            result = "noresult"
+            took = plain_duration(end_e - start_e) if start_e is not None and end_e is not None and end_e >= start_e else ""
+        elif state in ("unfinished", "other"):
+            result = "noresult"
+            took = ""
+        else:
+            result = "failed"
+            took = plain_duration(end_e - start_e) if start_e is not None and end_e is not None and end_e >= start_e else ""
+        when = span.get("start") or span.get("event")
+        if kind == "agent_call":
+            who = role_name(span.get("actor"))
+            found = call_rows.get(span["span_id"])
+            verdict = span.get("verdict") if isinstance(span.get("verdict"), str) else None
+            if result == "running":
+                what = "Started the %s on this part" % who.lower()
+            elif result == "failed":
+                what = "The %s ended early" % who.lower()
+            elif result == "noresult":
+                what = "The %s did not finish" % who.lower()
+            elif verdict == "approved":
+                what = "The %s approved this part" % who.lower()
+            elif verdict == "rejected":
+                what = "The %s sent this part back for fixes" % who.lower()
+            else:
+                what = "The %s finished its work" % who.lower()
+            model = step_model_name(span.get("model"), span.get("runner"))
+            detail = ("Model: %s." % model) if result != "failed" else (
+                "Model: %s. It ended early. Open the part to read why." % model)
+            log = ["role: %s" % (span.get("actor") or "(none)"), "model: %s" % (span.get("model") or "(none)"),
+                   "call: %s" % (span.get("call") or "(none)"), "state: %s" % (state or "(none)")]
+            if span.get("stop_reason"):
+                log.append("stop reason: %s" % span["stop_reason"])
+            if found and found[0].get("plain"):
+                log.append("its own summary: %s" % found[0]["plain"])
+            rows.append({"when": when, "who": who, "kind": "Agent call", "what": what, "what_plain": True,
+                         "for": part or "", "result": result, "took": took, "detail": detail, "detail_exempt": True,
+                         "log": log, "source": "Saved by Factory: an agent call (who, model, start and end).",
+                         "group": "agent"})
+        else:
+            plain = span.get("plain") if isinstance(span.get("plain"), str) and span.get("plain") else None
+            what = plain or AUTO_COMMAND_PLAIN
+            code = span.get("exit_code")
+            log = [clean_display(span.get("notes"))[:200]] if isinstance(span.get("notes"), str) and span.get("notes") else []
+            if _is_number(code):
+                log.append("exit code: %d" % int(code))
+            rows.append({"when": when, "who": "Factory", "kind": "Command", "what": what, "what_plain": bool(plain),
+                         "for": part or "", "result": result, "took": took,
+                         "detail": "Factory ran this step itself." if result != "failed" else
+                         "Factory ran this step itself, and it ended with a problem. Read the lines below.",
+                         "detail_exempt": False, "log": log, "source": "Saved by Factory: a command.",
+                         "group": "command"})
+    mode_words = {"normal": "Tested it", "code_break": "Tested it with a small mistake added on purpose",
+                  "wrong_reply": "Tested it with a wrong AI answer on purpose",
+                  "unavailable": "Tested it with the AI service off on purpose",
+                  "unrelated": "Tested it with a harmless change"}
+    for item in goal_items:
+        name, _from = _thing_name(item)
+        for run in item.get("runs") or []:
+            tone = run.get("tone")
+            result = {"ok": "ok", "bad": "failed"}.get(tone, "noresult")
+            mode = run.get("mode")
+            if mode == "normal":
+                detail = ("The test saw what you agreed to." if tone == "ok" else
+                          "The test did not see what you agreed to." if tone == "bad" else
+                          "Factory could not tell if this works.")
+            elif mode == "code_break":
+                detail = ("Factory added a small mistake on purpose. The test found it." if tone == "ok" else
+                          "Factory added a small mistake on purpose. The test did not find it." if tone == "bad" else
+                          "The small mistake kept the code from building or starting, so Factory did not count "
+                          "this test.")
+            elif mode == "unrelated":
+                detail = ("Factory made a harmless change. The test still passed, as it should." if tone == "ok"
+                          else "Factory made a harmless change. The test did not pass on it." if tone == "bad"
+                          else "Factory could not tell if this works.")
+            else:
+                detail = ("The test reacted the way you agreed." if tone == "ok" else
+                          "The test did not react the way you agreed." if tone == "bad" else
+                          "Factory could not tell if this works.")
+            log = ["%s: %s" % (run.get("mode_label"), run.get("short"))]
+            if run.get("break_detail"):
+                log.append("change: %s" % run["break_detail"])
+            if run.get("raw_reason"):
+                log.append("reason: %s" % run["raw_reason"])
+            log.append("run: %s (sealed record)" % (run.get("run_id") or "(none)"))
+            rows.append({"when": run.get("when"), "who": "Factory", "kind": "Test run",
+                         "what": mode_words.get(mode, "Tested it"), "what_plain": True, "for": name,
+                         "for_exempt": True, "result": result, "took": run.get("duration_label") or "",
+                         "detail": detail, "detail_exempt": False, "log": log,
+                         "source": "Saved by Factory: a test run, with its evidence.", "group": "tests"})
+            for call in run.get("service_calls") or []:
+                on_purpose = call.get("mode") in ("wrong", "unavailable")
+                status = call.get("status")
+                if call.get("mode") == "wrong" and call.get("changed"):
+                    what, detail = ("Gave a wrong AI answer on purpose",
+                                    "Factory changed the AI answer on purpose to see if the test notices.")
+                elif call.get("mode") == "unavailable":
+                    what, detail = ("Turned the AI service off on purpose",
+                                    "Factory answered for the AI service on purpose, as if it were down.")
+                else:
+                    what, detail = ("Asked the AI service", "A real call. The AI service answered."
+                                    if status is not None and status < 400 else
+                                    "The AI service did not answer as it should. Read the lines below.")
+                ok = on_purpose or (status is not None and status < 400)
+                log = ["%s %s  %s" % (call.get("method") or "", call.get("path") or "", status if status is not None
+                                      else "no answer")]
+                if call.get("request_id"):
+                    log.append("request id: %s" % call["request_id"])
+                if call.get("service"):
+                    log.append("service: %s" % call["service"])
+                took = ("%.1f s" % (call["duration_ms"] / 1000.0)) if call.get("duration_ms") is not None else ""
+                rows.append({"when": call.get("when") or run.get("when"), "who": "Factory", "kind": "AI service call",
+                             "what": what, "what_plain": True, "for": name, "for_exempt": True,
+                             "result": "ok" if ok else "failed", "took": took, "detail": detail,
+                             "detail_exempt": False, "log": log,
+                             "source": "Saved by Factory with the test run: an AI service call.",
+                             "group": "ai"})
+    for line in steps:
+        what, kind = _step_text(line)
+        call = line.get("call") if isinstance(line.get("call"), str) else None
+        node = node_of_call.get(call)
+        result = _result_word(line.get("result"))
+        log = ["tool: %s" % (_short(line.get("tool"), 40) or "(none)")]
+        if _short(line.get("target")):
+            log.append("target: %s" % _short(line.get("target"), 300))
+        log.append("result: %s" % (_short(str(line.get("result")), 40) if line.get("result") is not None else "(none)"))
+        if call:
+            log.append("call: %s" % call)
+        rows.append({"when": line.get("ts"), "who": role_name(line.get("actor")), "kind": kind, "what": what,
+                     "what_plain": False, "for": names.get(node) or "" if node else "", "result": result,
+                     "took": _duration_label_s(line.get("duration_s")) or "",
+                     "detail": ("The closed space or Factory said no to this step." if result == "refused" else
+                                "This step ended with a problem. Read the lines below." if result == "failed" else
+                                "One step the agent took."),
+                     "detail_exempt": False, "log": log,
+                     "source": "Saved by Factory: one step inside the agent's own session.", "group": "tools"})
+    for line in refusals:
+        what = _short(line.get("what"), 120) or "Something the agent tried"
+        target = _short(line.get("target"), 160)
+        log = ["what: %s" % what]
+        if target:
+            log.append("target: %s" % target)
+        rows.append({"when": line.get("ts"), "who": role_name(line.get("actor")) if line.get("actor") else "Factory",
+                     "kind": "Refusal", "what": ("%s: %s" % (what, target)) if target else what,
+                     "what_plain": False, "for": "", "result": "refused", "took": "",
+                     "detail": "Factory said no to this on purpose. It is not allowed in the closed space.",
+                     "detail_exempt": False, "log": log,
+                     "source": "Saved by Factory: a refusal by the closed space or the internet door.",
+                     "group": "tools"})
+    # newest first; at the same second, the line written later comes first
+    order = {id(row): index for index, row in enumerate(rows)}
+    rows.sort(key=lambda r: (to_epoch(r.get("when")) or 0, order[id(r)]), reverse=True)
+    for index, row in enumerate(rows[:ACTIVITY_LIMIT]):
+        row["id"] = "r%d" % (index + 1)
+        row["log"] = [redact_plain(clean_display(text) or "")[:300] for text in row["log"] if text]
+    return rows[:ACTIVITY_LIMIT]
+
+
+def _now_panel(board_out, spans, states, names, steps, now_e, in_doubt):
+    agents = []
+    by_call = {}
+    for line in steps:
+        if isinstance(line.get("call"), str):
+            by_call.setdefault(line["call"], []).append(line)
+    pieces = {p.get("id"): p for p in (board_out.get("plan") or {}).get("pieces") or []}
+    for span in spans:
+        if span.get("kind") not in ("agent_call", "command") or states.get(span["span_id"]) != "running":
+            continue
+        if is_helper_call(span):
+            continue  # the summary writer never makes a build look busy (the board's own rule)
+        node = span.get("node") if isinstance(span.get("node"), str) else None
+        start_e = to_epoch(span.get("start"))
+        took = plain_duration(now_e - start_e) if start_e is not None else ""
+        if span.get("kind") == "command":
+            agents.append({"key": span["span_id"], "who": "Factory", "doing": "Factory is running a step itself.",
+                           "part": names.get(node) if node else None,
+                           "model": "No AI model. Factory runs this itself.", "took": took,
+                           "steps": [], "steps_recorded": True, "note": None})
+            continue
+        who = role_name(span.get("actor"))
+        piece = pieces.get(node) or {}
+        doing = "is working on this part."
+        now_text = piece.get("now") if piece.get("state") in ("building", "checking") else None
+        lead = "The %s " % who.lower()
+        if isinstance(now_text, str) and now_text.startswith(lead) and " " in now_text[len(lead):]:
+            doing = now_text[len(lead):]
+        model = step_model_name(span.get("model"), span.get("runner"))
+        mine = by_call.get(span.get("call")) if isinstance(span.get("call"), str) else None
+        shown = [{"when": span.get("start"), "text": "Started. Model: %s." % model, "result": "", "recorded": True,
+                  "plain": False}]
+        for line in (mine or [])[-8:]:
+            text, _kind = _step_text(line)
+            result = _result_word(line.get("result"))
+            shown.append({"when": line.get("ts"), "text": text, "result": "Refused" if result == "refused" else
+                          "Failed" if result == "failed" else "", "recorded": True, "plain": False})
+        agents.append({"key": span["span_id"], "who": who, "doing": doing,
+                       "part": names.get(node) if node else None, "model": model, "took": took,
+                       "steps": shown, "steps_recorded": bool(mine),
+                       "note": AGENT_STEPS_SHOWN if mine else AGENT_STEPS_MISSING})
+    build = board_out.get("build") or {}
+    idle = None
+    if not agents:
+        finished = to_epoch(build.get("finished_at")) if build.get("state") == "done" else None
+        last = to_epoch(build.get("last_activity"))
+        if finished is not None:
+            idle = "Nothing is running. Finished at %s." % _clock_or_day(finished, now_e)
+        elif last is not None:
+            idle = "Nothing is running. Last activity at %s." % _clock_or_day(last, now_e)
+        else:
+            idle = "Nothing is running yet."
+    return {"running": bool(agents), "idle": idle, "agents": agents}
+
+
+def _stuck_view(owner, plan_out, now_e):
+    """The stuck screen: what happened, one plain question, a suggested answer and what to say to Claude."""
+    items = owner.get("items") or []
+    if not owner.get("needs_you") or not items:
+        return None
+    first = items[0]
+    pieces = [p for p in plan_out.get("pieces") or [] if p.get("planned", True)]
+    stopped = [p for p in pieces if p.get("state") == "stopped"]
+    if first.get("kind") == "question":
+        return {"kind": "question", "happened": "Factory needs your answer before it goes on.",
+                "question": first.get("question"), "question_exempt": True,
+                "suggested": ({"answer": first["recommend"], "reason": None, "exempt": True}
+                              if first.get("recommend") else None),
+                "say": None, "how": first.get("how") or ANSWER_HOW, "stop_say": None,
+                "when": (("Asked at %s." % first["asked_label"]) if first.get("asked_label") else None),
+                "note": None}
+    names = [p.get("name") or NO_PLAIN_NAME for p in stopped] or ["the stopped part"]
+    count = len(stopped) or 1
+    reasons = []
+    limit = 0
+    limit_roles = []
+    for piece in stopped:
+        calls = piece.get("calls") or []
+        last = calls[-1] if calls else {}
+        if last.get("stop_reason") == "usage_limit":
+            limit += 1
+            limit_roles.append(last.get("role"))
+        info = piece.get("stop") or {}
+        if info.get("recorded") and info.get("text") and info["text"] not in reasons:
+            reasons.append(info["text"])
+    joined = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+    if limit:
+        checker = bool(limit_roles) and all(r in CHECKER_ROLES for r in limit_roles)
+        builder = bool(limit_roles) and all(r not in CHECKER_ROLES for r in limit_roles)
+        others = count - limit
+        stopped_words = "1 part stopped" if limit == 1 else "%d parts stopped" % limit
+        if not others and (checker or builder):
+            happened = ("Factory uses one AI to build each part and a second AI to test it. The %s AI used up its "
+                        "usage limit. So %s before the end." % ("second" if checker else "first", stopped_words))
+        else:
+            who = ("The second AI, the one that tests the work," if checker else
+                   "The first AI, the one that builds the work," if builder else "An AI that Factory uses")
+            happened = "%s used up its usage limit. So %s before the end." % (who, stopped_words)
+            if others:
+                happened += (" 1 more part stopped too, and the reason was not written down." if others == 1 else
+                             " %d more parts stopped too, and the reason was not written down." % others)
+        question = ("Should Factory wait for the limit to reset, and then try the part again?" if count == 1 else
+                    "Should Factory wait for the limit to reset, and then try the %d parts again?" % count)
+        suggested = {"answer": "Yes, wait.", "reason": "The limit resets later. The work that is done stays done.",
+                     "exempt": False}
+        say = "Wait for the limit to reset. Then try %s again." % joined
+    else:
+        happened = ("1 part stopped before the end." if count == 1 else "%d parts stopped before the end." % count)
+        if reasons:
+            happened += " " + reasons[0]
+        elif first.get("kind") != "stuck":
+            happened += " The reason was not written down."
+        question = ("Should Factory try the part again?" if count == 1 else
+                    "Should Factory try the %d parts again?" % count)
+        if reasons:
+            # a recorded cause (a launch that failed, a setting, an error) is fixed first, then tried again
+            suggested = {"answer": "Yes, once the cause is fixed.",
+                         "reason": "Fix what it says first. The work that is done stays done.", "exempt": False}
+            say = "Fix what stopped %s. Then try it again." % joined if count == 1 else \
+                "Fix what stopped %s. Then try them again." % joined
+        else:
+            suggested = {"answer": "Yes, try again.", "reason": "The work that is done stays done.", "exempt": False}
+            say = "Try %s again." % joined
+    out = {"kind": first.get("kind") or "stopped", "happened": happened, "question": question,
+           "question_exempt": False, "suggested": suggested, "say": say, "how": None, "stop_say": SAY_STOP,
+           "when": first.get("when_text"), "note": first.get("note")}
+    if first.get("kind") == "stuck":
+        # a question Factory opened because a piece is stuck: its own words come first
+        out.update({"question": first.get("question"), "question_exempt": True,
+                    "suggested": ({"answer": first["recommend"], "reason": None, "exempt": True}
+                                  if first.get("recommend") else suggested),
+                    "how": first.get("how") or ANSWER_HOW_STUCK})
+    return out
+
+
+def _safety(goals):
+    summary = goals.get("summary") or {}
+    sandbox = goals.get("sandbox") or {}
+    if not goals.get("items") or not any(i.get("runs") or i.get("earlier_runs") for i in goals["items"]):
+        return {"text": SAFETY_NONE, "tone": "none"}
+    if sandbox.get("label") == SANDBOX_LABEL:
+        parts = [p for p in summary.get("parts") or [] if p.get("kind") == "sandbox"]
+        if not parts or parts[0]["text"].startswith(SANDBOX_LABEL):
+            return {"text": SAFETY_BOXED, "tone": "boxed"}
+    return {"text": SAFETY_OPEN, "tone": "open"}
+
+
+def simple_board(board_out, build_dir, spans, states, now_e):
+    """The plain first screen (simple dashboard): see the section comment above. Never raises on content."""
+    goals = board_out.get("goals") or {}
+    owner = board_out.get("owner") or {}
+    plan_out = board_out.get("plan") or {}
+    build = board_out.get("build") or {}
+    names = {p.get("id"): p.get("name") for p in plan_out.get("pieces") or []}
+    asked, steps, refusals, in_doubt = _new_kind_lines(build_dir)
+    running = build.get("state") == "running"
+    live_pieces = {}
+    for span in spans:
+        if span.get("kind") == "agent_call" and states.get(span["span_id"]) == "running" \
+                and isinstance(span.get("node"), str) and not is_helper_call(span):
+            live_pieces[span["node"]] = role_name(span.get("actor"))
+    goal_items = goals.get("items") or []
+    counts = owner.get("counts") or {}
+    closed = build.get("state") == "done"
+    stopped = counts.get("stopped") or 0
+    if goal_items:
+        items = [_goal_item(i, live_pieces) for i in goal_items]
+        items.sort(key=lambda i: SIMPLE_ORDER.index(i["kind"]))
+        answer, goal_line = _goal_answer(items)
+        listing = {"kind": "goals", "title": "The things you asked for",
+                   "hint": "Click a line to see how Factory knows.", "items": items}
+    else:
+        items = []
+        answer = _parts_answer(counts, closed, running, stopped)
+        goal_line = None
+        parts = [_part_item(p, live_pieces) for p in plan_out.get("pieces") or [] if p.get("planned", True)]
+        listing = {"kind": "parts", "title": "The parts of this build",
+                   "hint": "Click a part to see what each try did.", "items": parts}
+    stuck = _stuck_view(owner, plan_out, now_e)
+    # the one word for this build, and its one line for the build list
+    open_items = [i for i in owner.get("items") or []]
+    total, done = counts.get("total") or 0, counts.get("done") or 0
+    if any(i.get("kind") in ("stuck", "stopped") for i in open_items) or owner.get("stalled"):
+        word = "stuck"
+        if stopped:
+            line = "1 part stopped." if stopped == 1 else "%d parts stopped." % stopped
+            infos = [p.get("stop") or {} for p in plan_out.get("pieces") or [] if p.get("state") == "stopped"]
+            texts = [i["text"] for i in infos if i.get("recorded") and i.get("text")]
+            if texts:
+                line += " " + texts[0]
+        else:
+            line = "Nothing has run for a long time. Ask Claude to run the build again."
+    elif open_items:
+        word = "needs"
+        asked_for = (open_items[0].get("gate_label") or "a decision").lower()
+        line = ("%d of %d parts are done. Factory needs your answer: %s." % (done, total, asked_for)) if total \
+            else "Factory needs your answer: %s." % asked_for
+    elif running:
+        word = "working"
+        line = ("%d of %d parts done. The AI is building the rest now." % (done, total)) if total else \
+            "The AI is working on this build now."
+    elif goal_items:
+        word = "needs" if goal_line or not closed else "done"
+        line = goal_line or ("Everything you asked for works. The build is closed." if closed else
+                             "Everything you asked for works. Ask Claude to close the build.")
+    elif closed:
+        word = "done"
+        line = "Everything is finished. Nothing is left to do."
+    elif total and done == total:
+        word = "needs"
+        line = ("All %d parts are done. Ask Claude to close the build." % total) if total > 1 else \
+            "The part is done. Ask Claude to close the build."
+    else:
+        word = "working"
+        line = ("%d of %d parts done. Nothing is running right now." % (done, total)) if total else \
+            "Nothing has been built yet."
+    # what to do next: at most 2 actions, broken things first, then untested ones
+    actions, later, busy = [], None, None
+    if running:
+        busy = BUSY_TEXT
+    elif stuck:
+        busy = None
+    elif goal_items:
+        broken = [i for i in items if i["kind"] == "broken"]
+        untested = [i for i in items if i["kind"] == "untested"]
+        if broken:
+            actions.append({"title": "Fix the 1 broken thing." if len(broken) == 1 else
+                            "Fix the %d broken things." % len(broken),
+                            "say": broken[0]["say"] if len(broken) == 1 else
+                            "Fix these: %s. Then test them again." % "; ".join(_in_sentence(b["name"]) for b in broken)})
+        if untested:
+            actions.append({"title": "Test the 1 thing that is not tested yet." if len(untested) == 1 else
+                            "Test the %d things that are not tested yet." % len(untested),
+                            "say": untested[0]["say"] if len(untested) == 1 else
+                            "Test these: %s." % "; ".join(_in_sentence(u["name"]) for u in untested)})
+        notes = []
+        choice = [i for i in items if i["kind"] == "choice"]
+        if choice:
+            notes.append("%s stays untested for now. That was your choice." % _cap(_in_sentence(choice[0]["name"]))
+                         if len(choice) == 1 else "%d things stay untested for now. That was your choice." % len(choice))
+        reviews = [i for i in goal_items if i.get("review")]
+        if reviews:
+            kinds_of = []
+            for item in reviews:
+                word_of = REVIEW_WORDS.get(item["review"], "a person")
+                if word_of not in kinds_of:
+                    kinds_of.append(word_of)
+            skipped = {i["id"] for i in choice}
+            if len(reviews) == 1 and reviews[0]["id"] in skipped:
+                notes.append("After its test, a person must also check it (%s)." % kinds_of[0])
+            else:
+                notes.append("A person must also check %s (%s)." % (
+                    "1 thing" if len(reviews) == 1 else "%d things" % len(reviews), " or ".join(kinds_of)))
+        later = " ".join(notes) or None
+        if not actions and not closed:
+            actions.append({"title": "Close the build.", "say": "Close the build."})
+        if not actions and closed:
+            busy = NOTHING_LEFT_TEXT if not later else None
+    else:
+        if owner.get("stalled"):
+            actions.append({"title": "Start the build again.", "say": "Run the build again."})
+        elif total and done == total and not closed:
+            actions.append({"title": "Close the build.", "say": "Close the build."})
+        elif closed:
+            busy = "Nothing. This build is done."
+        else:
+            actions.append({"title": "Ask Claude what comes next.", "say": "What happens next in this build?"})
+    rows = _activity_rows(spans, states, plan_out, goal_items, names, steps, refusals, now_e)
+    if in_doubt:
+        missing = ("What was saved for this build was changed outside Factory, so the agent steps and the test "
+                   "runs are not shown.")
+    elif not steps:
+        missing = STEPS_MISSING
+    else:
+        missing = None
+    alert = None
+    if RECORD_DOUBT_WARNING in (goals.get("warnings") or []):
+        alert = ("Factory cannot show any test results, because what was saved for this build was changed "
+                 "outside Factory.")
+    return {
+        "word": SIMPLE_BUILD_WORDS[word], "word_key": word, "line": line, "alert": alert,
+        "asked": {"text": asked, "recorded": asked is not None,
+                  "missing": None if asked is not None else (ASKED_DOUBT if in_doubt else ASKED_MISSING)},
+        "answer": answer, "list": listing,
+        "next": {"title": NEXT_TITLE, "actions": actions[:2], "later": later, "text": busy},
+        "now": _now_panel(board_out, spans, states, names, steps, now_e, in_doubt),
+        "stuck": stuck, "safety": _safety(goals),
+        "activity": {"rows": rows, "missing": missing, "steps_recorded": bool(steps), "in_doubt": in_doubt,
+                     "tag": NOT_RECORDED_TAG},
+        "not_recorded_tag": NOT_RECORDED_TAG,
+    }
 
 
 def board(build_dir, now_value=None, cfg=None):
@@ -5553,7 +6441,7 @@ def board(build_dir, now_value=None, cfg=None):
         by_piece.setdefault(row.get("piece"), []).append(row)
     for piece in plan_out.get("pieces") or []:
         piece["goal_results"] = by_piece.get(piece.get("id"), [])
-    return {
+    out = {
         "goal_results": goal_rows["goals"],
         "goal_results_summary": goal_rows["summary"],
         "build": {
@@ -5580,6 +6468,8 @@ def board(build_dir, now_value=None, cfg=None):
         "goals": goals,
         "generated": now_text,
     }
+    out["simple"] = simple_board(out, build_dir, spans, states, now_e)
+    return out
 
 
 def _goal_board(build_dir):
@@ -5617,7 +6507,8 @@ def list_builds(factory_home=None, now_value=None, cfg=None):
                 found.append({"project": project, "id": build, "state": "idle",
                               "state_label": "Log could not be read", "last_activity": None, "waiting": 0,
                               "title": None, "title_plain": title_plain_of(project, build, None),
-                              "state_word": "Quiet"})
+                              "state_word": "Quiet", "simple_word": "Stuck", "simple_key": "stuck",
+                              "simple_line": "Factory could not read this build's log."})
                 continue
             meta = load_meta(path)
             title = meta.get("title") if isinstance(meta.get("title"), str) and meta.get("title") else None
@@ -5632,7 +6523,9 @@ def list_builds(factory_home=None, now_value=None, cfg=None):
                           "state_label": data["build"]["state_label"],
                           "last_activity": data["build"]["last_activity"],
                           "waiting": waiting, "title": title,
-                          "title_plain": title_plain_of(project, build, title), "state_word": word})
+                          "title_plain": title_plain_of(project, build, title), "state_word": word,
+                          "simple_word": data["simple"]["word"], "simple_key": data["simple"]["word_key"],
+                          "simple_line": data["simple"]["line"]})
     found.sort(key=lambda item: (item["last_activity"] or "", item["project"], item["id"]), reverse=True)
     return found
 

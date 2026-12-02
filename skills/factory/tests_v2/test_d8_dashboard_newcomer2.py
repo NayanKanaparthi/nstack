@@ -182,12 +182,23 @@ class AllDoneTopCard(_Case):
         self.assertEqual(board["owner"]["calm"]["text"], "This build is finished. Nothing is left to decide.")
         self.assertEqual(self.row("closed")["state_word"], "Finished")
 
-    def test_page_draws_the_hint_outside_the_plain_check(self):
+    def test_simple_page_says_the_next_step_is_to_close_the_build(self):
+        """The simple dashboard turns the all-done card into one next step with words to say to Claude."""
+        board = self.lib.board(self.make("toy3", all_done_lines()), _at(5))
+        simple = board["simple"]
+        self.assertEqual(simple["next"]["actions"], [{"title": "Close the build.", "say": "Close the build."}])
+        self.assertEqual(simple["word"], "Needs you")
+        self.assertEqual(simple["line"], "All 2 parts are done. Ask Claude to close the build.")
+        self.assertEqual(simple["answer"]["text"], "2 of 2 parts are done. The build is not closed yet.")
+        self.assertFalse(simple["now"]["running"], "the summary writer alone does not make the build busy")
+        lines = all_done_lines(summary_running=False) + [
+            _line("s001", _at(6), status="done", end=_at(6), leftovers=[])]
+        closed = self.lib.board(self.make("closed2", lines), _at(7))["simple"]
+        self.assertEqual(closed["word"], "Done")
+        self.assertEqual(closed["next"]["text"], "Nothing. This build is done.")
+        self.assertEqual(closed["answer"]["text"], "All 2 parts are done. The build is closed.")
         app = (DASHBOARD / "app.js").read_text()
-        self.assertIn("if (str(calm.hint, '')) body.appendChild(exempt(fx(h('div', 'fx2-calm-p fx2-calm-hint'", app)
-        # the clock has stopped, so the page says how long it took, not "so far"
-        block = app[app.index("function statusBlock"):app.index("/* ---------- the plan")]
-        self.assertIn("obj(owner.calm).tone === 'all_done'", block)
+        self.assertIn("exempt(fx(h('span', '', '\u201c' + a.say + '\u201d'), 'say-words'), 'say-to-claude')", app)
 
 
 class StoppedPieceNeedsYou(_Case):
@@ -255,10 +266,38 @@ class StoppedPieceNeedsYou(_Case):
         self.assertFalse(board["owner"]["needs_you"])
 
     def test_page_draws_the_note_and_when(self):
+        """The stuck screen shows the note as given and when it stopped."""
         app = (DASHBOARD / "app.js").read_text()
         self.assertIn("'The note it left'", app)
-        self.assertIn("exempt(fx(h('div', 'fx2-sug-a', it.note), 'stop-note'), 'stop-note')", app)
-        self.assertIn("var when = str(it.when_text, '');", app)
+        self.assertIn("exempt(fx(h('div', 'fs-r', k.note), 'stop-note'), 'stop-note')", app)
+        self.assertIn("if (str(k.when, '')) card.appendChild(label(fx(h('div', 'fs-when', k.when), 'stuck-when')));", app)
+
+    def test_stuck_screen_asks_one_plain_question(self):
+        board = self.lib.board(self.make("toy", launch_failed_lines()), _at(3))
+        stuck = board["simple"]["stuck"]
+        self.assertEqual(stuck["kind"], "stopped")
+        self.assertEqual(stuck["happened"], "1 part stopped before the end. It stopped because it could not start. "
+                                            "The test writer has no effort setting in the settings file.")
+        self.assertEqual(stuck["question"], "Should Factory try the part again?")
+        self.assertEqual(stuck["suggested"]["answer"], "Yes, once the cause is fixed.")
+        self.assertEqual(stuck["say"], "Fix what stopped Math helpers. Then try it again.")
+        self.assertEqual(stuck["stop_say"], "Stop this build for now.")
+        self.assertEqual(stuck["when"], "Stopped at 3:30 pm.")
+        self.assertEqual(stuck["note"], "role test-writer has no effort in the settings. Set roles.test-writer.effort.")
+        for text in (stuck["happened"], stuck["question"], stuck["suggested"]["reason"]):
+            self.assertEqual(self.lib.plain_check(text), [], text)
+        self.assertEqual(self.lib.plain_label_check(stuck["when"]), [])
+        self.assertEqual(self.row("toy")["simple_word"], "Stuck")
+
+    def test_usage_limit_never_claims_more_parts_than_it_stopped(self):
+        lines = _feature() + _call("s002", "A", "checker", "claude-haiku-5-5", _at(0, 10), _at(0, 40),
+                                   status="stopped", stop_reason="usage_limit")
+        stuck = self.lib.board(self.make("limit1", lines), _at(2))["simple"]["stuck"]
+        self.assertEqual(stuck["happened"], "Factory uses one AI to build each part and a second AI to test it. "
+                                            "The second AI used up its usage limit. So 1 part stopped before the end.")
+        self.assertEqual(stuck["question"], "Should Factory wait for the limit to reset, and then try the part again?")
+        self.assertEqual(stuck["say"], "Wait for the limit to reset. Then try Math helpers again.")
+        self.assertEqual(self.lib.plain_check(stuck["happened"]), [])
 
 
 class DrawerShowsTheReason(_Case):
@@ -348,33 +387,36 @@ class SummaryWriterIsNotWork(_Case):
 class PlanOpenByDefault(_Case):
     """5. The finished plan starts open, so the page's hint to select a piece is true."""
 
-    def test_finished_plan_is_open_and_can_fold(self):
+    def test_plan_sits_behind_how_it_was_built_and_keeps_its_fold(self):
+        """The simple dashboard lists the parts on the first screen (each opens its tries); the plan of
+        stages moves behind "Show how it was built" (Level 3) and stays open across updates once opened."""
         app = (DASHBOARD / "app.js").read_text()
-        block = app[app.index("function planBlock"):app.index("/* ---------- a piece card")]
-        self.assertIn("d.open = st.folds.plan !== false;", block)
-        self.assertIn("st.folds.plan = d.open;", block)
-        self.assertIn("sumd.textContent = d.open ? 'Hide' : 'Show';", block)
-        self.assertIn("'Select any piece to see what each try did and why.'", app)
+        block = app[app.index("function howBuiltBlock"):app.index("function buildView")]
+        self.assertIn("d.open = !!st.folds.howBuilt;", block)
+        self.assertIn("st.folds.howBuilt = d.open;", block)
+        self.assertIn("var HOW_BUILT = 'Show how it was built';", app)
+        self.assertIn("row.addEventListener('click', function () { openDrawer('piece', it.id); });", app)
 
 
 class BuildListWordsExplained(_Case):
     """6. The word guide explains every word the build list uses, one plain line each."""
 
     def test_every_list_word_has_one_plain_line(self):
+        """The simple build list uses four words (Working, Needs you, Stuck, Done), each explained."""
         app = (DASHBOARD / "app.js").read_text()
         block = app[app.index("var BUILD_WORDS = ["):app.index("var MEANING")]
         rows = re.findall(r"\['([^']+)', '([^']+)'\]", block)
-        self.assertEqual([r[0] for r in rows], ["Working", "Quiet", "Stalled", "Needs you", "All done", "Finished"])
+        self.assertEqual([r[0] for r in rows], ["Working", "Needs you", "Stuck", "Done"])
         for word, line in rows:
             with self.subTest(word=word):
                 self.assertEqual(self.lib.plain_label_check(word), [])
                 self.assertEqual(self.lib.plain_check(line), [])
                 self.assertEqual(len(self.lib.plain_sentences(line)) <= 2, True)
         self.assertIn("rows(BUILD_WORDS);", app)
-        # every word the board can give a build is explained
-        source = (SCRIPTS / "factorylib.py").read_text()
-        given = set(re.findall(r'"(Needs you|Working|Finished|Stalled|All done|Quiet)"', source))
-        self.assertTrue(given <= {r[0] for r in rows}, given)
+        self.assertIn("BUILD_WORDS.forEach(function (row) {", app)
+        # every word the board can give a build in the list is explained
+        self.assertEqual(set(self.lib.SIMPLE_BUILD_WORDS.values()), {r[0] for r in rows})
+        self.assertIn("pill(b.simple_key, b.simple_word)", app)
 
 
 class TerminalCodesRemoved(_Case):
