@@ -1308,6 +1308,17 @@ class HostProxy(object):
         self.refused = []
         self.opened = []  # the tunnels it opened (host:port), so a test can see what went through it
         self.unauthorized = 0
+        # called with (host:port, plain reason) for each destination it refuses: an agent call's recorder writes a
+        # refusal line for it (steps.Recorder.relay); it must never stop the proxy
+        self.on_refuse = None
+
+    def _tell_refused(self, destination, why):
+        if self.on_refuse is None:
+            return
+        try:
+            self.on_refuse(destination, why)
+        except Exception:
+            pass
 
     def url(self):
         if self.token is None:
@@ -1386,6 +1397,7 @@ class HostProxy(object):
             if not self.allowed(host.strip("[]"), port):
                 self.refused.append(line[1])
                 client.sendall(b"HTTP/1.1 403 Not an approved host\r\nContent-Length: 0\r\n\r\n")
+                self._tell_refused(line[1], "not an approved host")
                 return
             upstream, why, refused = self.connect_out(host.strip("[]"), port)
             if upstream is None:
@@ -1393,6 +1405,8 @@ class HostProxy(object):
                 self.refused.append("%s (%s)" % (line[1], why))
                 client.sendall(b"HTTP/1.1 403 Not a public address\r\nContent-Length: 0\r\n\r\n" if refused
                                else b"HTTP/1.1 502 No connection\r\nContent-Length: 0\r\n\r\n")
+                if refused:
+                    self._tell_refused(line[1], why)
                 return
             self.opened.append(line[1])
             client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")

@@ -410,10 +410,27 @@ def _seed_expected(build_dir, pieces):
                                            "added": stamp, "added_by": "graph"})
 
 
+def _save_request(build_dir, request):
+    """The owner's request, once per build, on the sealed record (kind owner_request). A build that already has one
+    keeps it: the first words stand."""
+    with lib.transaction(build_dir) as tx:
+        if any(line.get("kind") == "owner_request" for line in lib.raw_lines(build_dir)):
+            print("factory: this build already has the owner's request; it was kept as it is", file=sys.stderr)
+            return False
+        tx.add({"kind": "owner_request", "actor": "owner", "text": request})
+    return True
+
+
+def owner_request(build_dir):
+    """The owner's request from the sealed record, or None (a record with any finding shows none)."""
+    return importlib.import_module("steps").owner_request_of(lib.trusted_record(build_dir, readonly=True)[0])
+
+
 def cmd_new(argv):
     p = _parser("new", "Start a build, or adopt an existing log with --adopt.")
     p.add_argument("build_id")
     p.add_argument("--title")
+    p.add_argument("--request", help="the owner's request in his own words, saved once on the sealed record")
     p.add_argument("--project")
     p.add_argument("--repo")
     p.add_argument("--stop", action="append", default=[], metavar="LABEL=HH:MM")
@@ -439,6 +456,11 @@ def cmd_new(argv):
         _fail(lib.EXIT.USAGE, 'the build id "%s" can\'t be used (letters, digits, dot, dash, '
               'underscore only)' % args.build_id, "build id can't be used")
     stops = [_parse_stop(item) for item in args.stop]
+    request = None
+    if args.request is not None:
+        request = importlib.import_module("steps").request_text(args.request)
+        if request is None:
+            _fail(lib.EXIT.USAGE, "--request is empty. Give the owner's request in his own words.", "empty --request")
     allowed = lib.plain_words_of(lib.lenient_config(cwd))
     _apply_stop_plain(stops, args.stop_plain, allowed)
     if args.adopt and (not args.title or not stops):
@@ -481,6 +503,8 @@ def cmd_new(argv):
         except lib.FactoryError:
             pass
         lib.append_current(project, args.build_id, phase)
+        if request is not None:
+            _save_request(build_dir, request)
         if pieces:
             _seed_expected(build_dir, pieces)
         _store_plan(build_dir, plan)
@@ -500,6 +524,8 @@ def cmd_new(argv):
     write_meta()
     lib.append(build_dir, {"kind": "feature", "actor": "orchestrator", "status": "running",
                            "start": lib.now(), "phase": "intake"})
+    if request is not None:
+        _save_request(build_dir, request)
     lib.append_current(project, args.build_id, "intake")
     if pieces:
         _seed_expected(build_dir, pieces)
@@ -1042,7 +1068,10 @@ def cmd_status(argv):
         return lib.EXIT.OK
     build = lib.select_build(args)
     data = lib.board(build.dir, None, cfg)
+    asked = owner_request(build.dir)
     if args.json:
+        if asked:  # only when there is one, so a build without it gives exactly the board
+            data.setdefault("owner_request", asked)
         if args.raw_lines:
             data["raw_lines"] = lib.raw_lines(build.dir)
         print(json.dumps(data, indent=2))
@@ -1052,7 +1081,11 @@ def cmd_status(argv):
         for warning in data["warnings"]:
             print("WARNING " + warning)
         return lib.EXIT.OK
-    print(render_status(data))
+    text = render_status(data)
+    if asked:
+        head, _sep, rest = text.partition("\n")
+        text = head + "\nYOU ASKED  " + " ".join(asked.split()) + (("\n" + rest) if rest else "")
+    print(text)
     missing = len(lib.spans_needing_plain(lib.read_build(build.dir)["spans"]))
     if missing:
         print("%d step%s no plain summary yet. Run: factory plain" % (

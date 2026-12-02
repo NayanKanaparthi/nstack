@@ -29,8 +29,10 @@ Once per day, before any build: `factory preflight` (the owner adds `--release -
 ## 2. Start a build
 
 ```
-factory new <build-id> --title "Short title" --stop "GATE B=17:30"
+factory new <build-id> --title "Short title" --stop "GATE B=17:30" --request "<the owner's request, in his own words>"
 ```
+
+Pass the owner's request with `--request` exactly as he said or wrote it, not your summary of it: the dashboard shows it to him at the top of the build as "You asked". Factory keeps it once, on the sealed record, with keys and hex strings redacted; a later `--request` on the same build keeps the first words.
 
 The build starts at intake, before a plan exists. Once the plan is approved, seed the expected first try of every piece with `factory new <build-id> --adopt --title "Short title" --stop "GATE B=17:30" --from-graph <plan folder>/GRAPH.yaml`. A plain `factory new` on a build that already has a log exits 1 and changes nothing. Pieces seeded this way must not be added again with `factory check --add`, which exits 1 on a duplicate. `factory log start` and `factory gate open` print the id that later commands need. To work with more than one build, add `--build <project>/<build-id>` to a command.
 

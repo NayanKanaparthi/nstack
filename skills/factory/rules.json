@@ -1574,6 +1574,33 @@
         "When a leftover could not be found or stopped, the closing line says so (`builder_left_running.clean` false, with `why`), and the driver does not merge that piece's copy: before each merge it looks again, by process id, and stops what that call left; it merges once nothing is left, and otherwise waits and tells you why.",
         "A builder may start the app it builds on its `FACTORY_BUILDER_PORTS` to try it (on 127.0.0.1), and Factory stops everything it started when its call ends."
       ]
+    },
+    {
+      "id": "agent-steps-recorded",
+      "status": "enforced",
+      "text": "Each agent call that can use tools records one sealed agent_step line per tool use (tool, short redacted target, result, time taken), read from the agent's own event stream, and the agent's plain answer still reaches Factory as before.",
+      "tests": [
+        "test_a_fake_claude_that_prints_tool_events_gets_one_sealed_step_line_per_tool_use",
+        "test_a_fake_codex_that_prints_json_events_gets_its_steps_and_its_answer",
+        "test_a_real_claude_stream_json_gives_one_step_per_tool_use_and_its_plain_answer",
+        "test_a_real_codex_exec_json_stream_gives_one_step_per_item_and_its_last_message"
+      ],
+      "claims": [
+        "Each agent call that can use tools records one sealed step line per tool use: Factory starts Claude agents with `--output-format stream-json --verbose` and Codex agents with `codex exec --json`, reads each event as it streams, and writes the agent's plain answer to its output as before."
+      ]
+    },
+    {
+      "id": "agent-refusals-recorded",
+      "status": "enforced",
+      "text": "Each refusal of Factory's agent relay, and each agent tool step that failed with Operation not permitted, is a sealed refusal line (what: relay or sandbox).",
+      "tests": [
+        "test_the_relay_refusing_a_private_address_writes_a_refusal_line",
+        "test_the_agent_relay_tells_its_recorder_each_refusal",
+        "test_a_fake_claude_that_prints_tool_events_gets_one_sealed_step_line_per_tool_use"
+      ],
+      "claims": [
+        "Each refusal of Factory's agent relay, and each tool step that failed with \"Operation not permitted\", is a sealed refusal line."
+      ]
     }
   ]
 }

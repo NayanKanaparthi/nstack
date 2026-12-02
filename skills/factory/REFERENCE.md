@@ -199,6 +199,18 @@ Flags: `factory dashboard --port 7878` picks the first port to try (7878 is the 
 
 What stays out, on purpose: answering a question or approving a gate from the page, reaching it from another computer (no sign-in, no sharing link), instant push updates (it asks for changes every few seconds), charts, search, filters, history across builds, settings, running it as a background service, and any model call, network call or tracking.
 
+### What Factory records while agents work
+
+Factory writes three more kinds of line on the build's record, always through its own sealed append and never by an agent:
+
+- `owner_request` (`text`): the owner's request in his own words, saved once when the build starts with `factory new <id> --request "..."`, redacted like other owner text. `factory status` shows it under the first line as `YOU ASKED`, and `factory status --json` gives it as `owner_request` (left out when the build has none). A request line that is not sealed is not shown.
+- `agent_step` (`call`, `actor`, `tool`, `target`, `result`, `duration_s`, `ts`): one line for each tool an agent used, written when that tool finished. `tool` is read, edit, write, shell, search, fetch or other; `result` is ok, failed or refused; `target` is short and redacted: a file path relative to the agent's copy (`~/...` under your home folder), the first word of a command, or the host of a web address. Never the tool's input or output.
+- `refusal` (`actor`, `call`, `what`, `target`, `ts`): `what` is `relay` when Factory's agent relay refused a destination (with the relay's reason in `why`), or `sandbox` when a tool step failed with "Operation not permitted" (marked `likely`: those words alone cannot prove the sandbox said no).
+
+Each agent call that can use tools records one sealed step line per tool use: Factory starts Claude agents with `--output-format stream-json --verbose` and Codex agents with `codex exec --json`, reads each event as it streams, and writes the agent's plain answer to its output as before. [enforced by code] Each refusal of Factory's agent relay, and each tool step that failed with "Operation not permitted", is a sealed refusal line. [enforced by code]
+
+Limits: at most 200 step lines and 50 refusal lines per call (the closing line of the call counts what was left out, in `steps_left_out`); a tool that never reports its end, for example when the call was stopped, is written as failed; an event line longer than 8 MB is read only at its start and end. A call whose command already chose its own output (the researcher) keeps its raw output, and its steps are still recorded. Text-only calls (reviewers that get only the prompt) are not changed. The steps are what the agent program reports about itself; Factory does not watch the tools from outside.
+
 ## Evals
 
 An eval is a small quiz for your program: a list of inputs with the answer you expect, and a score for how many it got right. Evals are optional and only matter when the build changes what a program picks, ranks or says.
@@ -593,6 +605,8 @@ These rules are marked `[enforced by code]` in the docs. Each test is in `tests_
 
 | Rule | Named tests |
 |---|---|
+| Each agent call that can use tools records one sealed step line per tool use, and the agent's plain answer still reaches Factory. | `test_a_fake_claude_that_prints_tool_events_gets_one_sealed_step_line_per_tool_use`, `test_a_fake_codex_that_prints_json_events_gets_its_steps_and_its_answer`, `test_a_real_claude_stream_json_gives_one_step_per_tool_use_and_its_plain_answer`, `test_a_real_codex_exec_json_stream_gives_one_step_per_item_and_its_last_message` |
+| Each refusal of the agent relay, and each tool step that failed with "Operation not permitted", is a sealed refusal line. | `test_the_relay_refusing_a_private_address_writes_a_refusal_line`, `test_the_agent_relay_tells_its_recorder_each_refusal` |
 | A fourth live helper is refused by `factory run`, and one driver never runs more than three at once. | `test_G2_7_fourth_live_agent_across_builds_is_refused`, `test_G2_3_driver_caps_three_calls_and_fills_slot_within_two_polls` |
 | A piece starts only after its dependencies are approved. Starting early needs a reason and writes a departure. | `test_G2_5_dependency_approval_precedes_first_dependent_start`, `test_G2_6_out_of_order_and_hand_launch_require_reason_and_deviation` |
 | A piece builds in its own copy and a change outside its files fails the round. | `test_G2_8_piece_gets_own_worktree_and_foreign_change_fails_OWN` |
