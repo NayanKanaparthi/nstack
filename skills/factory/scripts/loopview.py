@@ -171,11 +171,14 @@ def main(argv):
         sys.stderr.write(exc.message + "\n")
         return exc.code
     rows = collect(_read(chosen.dir / "trace.jsonl"))
+    import design  # the look of each web piece (design.py): Factory never marks it as passed
     if want_json:
+        lines, owner_lines = design.record_view(chosen.dir)
+        looks = {p: design.piece_state(lines, p, owner_lines)["label"] for p in design.design_pieces(lines)}
         sys.stdout.write(json.dumps({"build": "%s/%s" % (chosen.project, chosen.id),
-                                     "rounds": rows}, indent=2, sort_keys=True) + "\n")
+                                     "rounds": rows, "looks": looks}, indent=2, sort_keys=True) + "\n")
     else:
-        sys.stdout.write(_render(rows))
+        sys.stdout.write(_render(rows) + design.loop_lines(chosen.dir))
     return lib.EXIT.OK
 
 

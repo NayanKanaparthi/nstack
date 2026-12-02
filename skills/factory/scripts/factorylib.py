@@ -1889,6 +1889,7 @@ KNOWN_KEYS += ("install_cmd", "run_as")  # the clean runner (runner.py)
 KNOWN_KEYS += ("services",)
 KNOWN_KEYS += ("research",)  # the researcher (research.py): in_build, stack, timeout_s
 KNOWN_KEYS += ("sandbox",)  # Factory's sandbox (sandbox.py): machine settings file only
+KNOWN_KEYS += ("design",)  # the design step (design.py): references_mcp, pages, screenshot_cmd, on
 # red team 7, C4: release commands (release.preflight, release.steps, release.smoke) run outside the sandbox with
 # the owner's keys, so only the owner's machine settings file defines them, per project folder:
 # "release": {"/path/to/project": {"preflight": [...], "steps": [...], "smoke": [...]}}

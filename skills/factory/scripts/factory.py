@@ -64,6 +64,7 @@ COMMAND_HELP = (
     ("breaks", "preview the small deliberate breaks Factory makes to test a check"),
     ("research", "look up how others solve a problem: options with sources and one recommendation"),
     ("report", "the facts for the owner, and a check of a draft message against them"),
+    ("design", "the look of web pieces: status, approve (owner only), fix"),
 )
 # One fixed table from command to file. A part that is not built yet says so, and a file added
 # later is found without changing this file (G0.2).
@@ -77,6 +78,7 @@ SEAMS = {
 SEAMS["services"] = "gateway"
 SEAMS["research"] = "research"
 SEAMS["report"] = "report"
+SEAMS["design"] = "design"
 # Help for the engine commands, printed by factory itself: asking for help never runs a command.
 SEAM_HELP = {
     "graph": ("factory graph check [plan folder or GRAPH.yaml] [--json]",
@@ -137,6 +139,14 @@ SEAM_HELP["report"] = (
     "this way go there. --check-message checks a draft and never saves it: each number must match the field it "
     "names, model names must be in the facts, and claim words such as independent, all tests pass, proven, "
     "verified, done, ready to ship or secure, and their synonyms, need their flag.")
+SEAM_HELP["design"] = (
+    "factory design status [--json] | approve <piece> --note \"...\" [--by owner] | fix <piece> [--note \"...\"] "
+    "[--build project/id]",
+    "The design step for web pieces. Before the builder starts, a designer writes a brief (DESIGN.md) from real "
+    "references it finds in one design reference library; after the piece's goals pass, a design reviewer from "
+    "another model looks at screenshots of the real app and answers a fixed checklist. Its answer is a finding, never "
+    "a pass. A web piece shows Needs a person to check: the look until the owner approves it with design approve "
+    "(owner only). design fix sends the findings back to the builder as a new round.")
 SEAM_HELP["services"] = (
     "factory services check [--connect] [--json]",
     "List each outside service in the settings: whether the gateway can carry it (anything it cannot carry "

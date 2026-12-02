@@ -1574,6 +1574,101 @@
         "When a leftover could not be found or stopped, the closing line says so (`builder_left_running.clean` false, with `why`), and the driver does not merge that piece's copy: before each merge it looks again, by process id, and stops what that call left; it merges once nothing is left, and otherwise waits and tells you why.",
         "A builder may start the app it builds on its `FACTORY_BUILDER_PORTS` to try it (on 127.0.0.1), and Factory stops everything it started when its call ends."
       ]
+    },
+    {
+      "id": "design-one-reference-server",
+      "status": "enforced",
+      "text": "The designer gets exactly one design reference server, through a per-call strict MCP setting that holds only that server, an allowed-tools list of that server's tools only and no built-in tools, in an empty folder inside Factory's agent sandbox; a server Factory would start as a program, or one not reached over https, is refused.",
+      "tests": [
+        "test_the_designer_gets_only_the_reference_server_and_its_tools",
+        "test_mobbin_is_selectable_and_gets_only_its_own_tools",
+        "test_a_reference_server_factory_would_start_as_a_program_is_refused"
+      ],
+      "claims": [
+        "The designer gets exactly one design reference server, through a per-call `--strict-mcp-config` and `--mcp-config` that hold only that server, an allowed-tools list of that server's tools only and no built-in tools, in an empty folder inside Factory's agent sandbox.",
+        "A reference server Factory would have to start as a program, or one not reached over https, is refused."
+      ]
+    },
+    {
+      "id": "design-brief-to-builder",
+      "status": "enforced",
+      "text": "Factory writes the designer's brief into the piece's copy, never over a file the project already has, includes it in every builder prompt of the piece, and never counts it as the piece's change or merges it.",
+      "tests": [
+        "test_the_brief_reaches_the_builder_prompt_in_every_round",
+        "test_the_designer_writes_the_brief_into_the_copy_and_it_is_not_the_pieces_change",
+        "test_a_project_design_file_is_never_overwritten"
+      ],
+      "claims": [
+        "Factory writes the brief as `DESIGN.md` in the piece's copy (as `DESIGN.factory.md` when the project already has a `DESIGN.md`, which is never overwritten), and every builder prompt of the piece includes it.",
+        "The brief is Factory's file: it never counts as the piece's own change and is never merged."
+      ]
+    },
+    {
+      "id": "design-screens-private-port",
+      "status": "enforced",
+      "text": "The design review's screenshots come from the piece's real app, started from its copy on a private port inside the project sandbox, taken by a headless browser in a second sandbox that may reach only that port; the app is stopped by its process group.",
+      "tests": [
+        "test_screenshots_are_taken_on_a_private_port_inside_the_sandbox",
+        "test_a_real_headless_playwright_screenshot_of_the_running_app"
+      ],
+      "claims": [
+        "After the piece's goals pass (its approved verdict is on the record), Factory starts the piece's real app from its copy on a private port inside the project sandbox, takes the screenshots with headless Playwright inside a second sandbox that may reach only that port, and stops the app by its process group."
+      ]
+    },
+    {
+      "id": "design-review-is-a-finding",
+      "status": "enforced",
+      "text": "The design reviewer is never the builder's model, and its answer is a recorded finding with the screenshots, never a pass or a fail; nothing it says or does changes a goal result.",
+      "tests": [
+        "test_the_review_is_recorded_with_its_screenshots_and_changes_no_goal_result",
+        "test_a_failing_design_review_never_changes_the_approved_verdict",
+        "test_the_reviewer_is_never_the_builders_model"
+      ],
+      "claims": [
+        "The design reviewer is never the builder's model.",
+        "The design reviewer's answer is recorded with the screenshots as a finding, never a pass or a fail, and nothing it says or does changes a goal result."
+      ]
+    },
+    {
+      "id": "design-owner-approves-look",
+      "status": "enforced",
+      "text": "Factory never marks the look as passed: a web piece needs a person to check the look until the owner approves it with factory design approve (the same refusals as contract approval); only the owner sends the findings back as a new round, and a hand-typed line counts for nothing.",
+      "tests": [
+        "test_approve_is_owner_only",
+        "test_a_hand_typed_approval_never_approves_the_look",
+        "test_fix_sends_the_findings_back_as_a_new_round"
+      ],
+      "claims": [
+        "Factory never marks the look as passed: a web piece shows \"Needs a person to check: the look\" until the owner approves it with `factory design approve`, which has the same refusals as contract approval.",
+        "`factory design fix` (owner only) sends the latest findings back to the builder as a new round."
+      ]
+    },
+    {
+      "id": "design-web-only",
+      "status": "enforced",
+      "text": "Only a piece with a web goal (or a goal whose contract says design true) takes the design step, and only while the design setting is on.",
+      "tests": [
+        "test_a_non_web_piece_skips_design"
+      ],
+      "claims": [
+        "A piece takes the design step only when one of its goals' contracts has `subject.kind` web or `\"design\": true`, and the setting `design.on` is true."
+      ]
+    },
+    {
+      "id": "design-general-search-words",
+      "status": "on trust",
+      "text": "The designer searches the reference library with general words only and never sends the project's own names, text or data there. Factory records every query it sent, but cannot stop a model from putting project words in one.",
+      "claims": [
+        "The designer searches the reference library with general words only and never sends the project's own names, text or data there."
+      ]
+    },
+    {
+      "id": "design-reviewer-other-company",
+      "status": "on trust",
+      "text": "The design reviewer is from another company than the builder when the settings list one; Factory only notes on the record when it is not.",
+      "claims": [
+        "The design reviewer is from another company than the builder when the settings list one; Factory only notes on the record when it is not."
+      ]
     }
   ]
 }

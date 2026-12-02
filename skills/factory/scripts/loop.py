@@ -460,6 +460,7 @@ class _Loop(object):
         self.last_no_change = False
         self.changed_any = False
         self.history = list(spec.get("existing_records") or [])
+        self.design_brief = None  # the design step's brief (hooks.design_brief), in every builder prompt
         self._restore(self.history)
         self.locks, self.lock_violation = lockpolicy.preflight(
             self.history, self.node, lambda path: file_sha256(self.repo, path))
@@ -600,6 +601,8 @@ class _Loop(object):
             lines += ["", self.note]
         if self.research_notes:
             lines += ["", self.research_notes]
+        if self.design_brief:
+            lines += ["", self.design_brief.rstrip()]
         lines += ["", "Change only these files: %s" % ", ".join(self.owned),
                   "Do not edit any test file."]
         lines += ["", BUILDER_PORTS_NOTE]
@@ -1231,6 +1234,7 @@ class _Loop(object):
             shown = list(getattr(self, "baseline_failed", []))
             if not self.decide(reason, shown):
                 return self._end(reason, shown)
+        self.design_brief = self._design_brief()
         failed_ids = list(self.criteria)
         while True:
             reason = self.stop_rule()
@@ -1243,6 +1247,7 @@ class _Loop(object):
                 if self.stop == "contract_not_approved":
                     return self._contract_wait(getattr(self, "gate_question", None))
                 if outcome == "approved":
+                    self._design_review()
                     return self._end(None, [])
                 latest = [r for r in self.records if r["kind"] == "verdict"]
                 failed_ids = [c for c in (latest[-1]["rubric_fail"] if latest else [])
@@ -1251,6 +1256,25 @@ class _Loop(object):
             if not self.decide(reason, failed_ids):
                 return self._end(reason, failed_ids)
             failed_ids = [c for c in failed_ids if c in self.criteria] or list(self.criteria)
+
+    def _design_brief(self):
+        """Optional hook (design.py): for a web piece, the designer's brief before the first builder round. Every
+        builder prompt of the piece carries it. None for any other piece."""
+        fn = getattr(self.hooks, "design_brief", None)
+        text = fn(self.node) if callable(fn) else None
+        return text if isinstance(text, str) and text.strip() else None
+
+    def _design_review(self):
+        """Optional hook (design.py): after the goals passed, screenshots of the real app and the design reviewer's
+        findings go on the record. It is never a pass or a fail: nothing it says, and nothing that goes wrong in it,
+        changes the approved verdict already recorded."""
+        fn = getattr(self.hooks, "design_review", None)
+        if not callable(fn):
+            return
+        try:
+            fn(self.node, self.round)
+        except Exception:  # noqa: BLE001  a design review can never change a goal result
+            pass
 
     def _end(self, reason, failed_ids):
         result = {"records": self.records, "rounds": self.round,

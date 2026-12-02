@@ -120,6 +120,16 @@ To watch it work, ask: "open the factory dashboard". You see what needs you, whe
 
 You rarely type a command. Claude runs them for you. They are all listed in [REFERENCE.md](REFERENCE.md) if you want to run them by hand.
 
+## Screens that do not look AI-made
+
+Pages built by AI agents often look the same: dark backgrounds with glows, see-through panels, gradients, everything in rounded pills, card after card. When a piece of your build is a web page, Factory adds a design step around the builder:
+
+1. **Before building**, a designer agent looks up real product screens in one free design reference library (Screenrove by default; Mobbin if you have a paid Mobbin plan). It gets that one library and nothing else. It writes a short design brief: 3 to 6 real references with links and what to take from each, the layout, text sizes, spacing, colours, the empty, loading and error states, and what to avoid. It keeps your app's existing look where there is one. The builder gets the brief with every try.
+2. **After the piece works** (its goals passed Factory's own checks), Factory starts the real app on your computer, takes screenshots of its pages in a hidden browser, and asks a reviewer on a different model to go through a fixed checklist: is the main action clear, is the spacing even, are the text sizes consistent, is colour used only where it means something, are the empty, error and loading states there, and are there the usual signs of an AI-made screen.
+3. **You decide.** The reviewer's answer is saved with the screenshots as notes for you, never as a pass or a fail, and it never changes whether the piece's goals passed. The piece shows "Needs a person to check: the look" until you approve it with `factory design approve <piece> --note "..."`, from your own terminal. If you do not like it, `factory design fix <piece>` sends the reviewer's notes back to the builder for another try.
+
+Details are in [REFERENCE.md](REFERENCE.md), under "The design step (web pieces)".
+
 ## Your first ten minutes
 
 1. **Install** nstack in a Claude Code session (two commands, see [Part of nstack](#part-of-nstack)).

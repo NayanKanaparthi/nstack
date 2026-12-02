@@ -28,6 +28,11 @@ DRIVER_RULE = "pieces are started by the driver"
 TESTS_TAIL = 40
 
 
+def _design():
+    import design
+    return design
+
+
 def _loop():
     return importlib.import_module("loop")
 
@@ -223,7 +228,10 @@ class _Driver(object):
 
     def is_approved(self, piece):
         verdict = self.latest_verdict(piece)
-        return bool(verdict and verdict.get("verdict") == "approved")
+        if not (verdict and verdict.get("verdict") == "approved"):
+            return False
+        # the owner sent the look back (factory design fix, design.py): the piece is built again as a new round
+        return not _design().sent_back_after_approval(self.lines, piece)
 
     def merge_state(self, piece):
         """What an approved piece still lacks: "merge", "tests", or None when merged and tested."""

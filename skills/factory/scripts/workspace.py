@@ -234,6 +234,14 @@ class _LoopHooks(object):
         """Factory runs every goal this piece owns against its approved contract (proof.run_gate)."""
         return self.owner.contract_gate(self.piece, round_number, content_hash)
 
+    def design_brief(self, node):
+        """The design step (design.py): a web piece's brief from the designer, before its first builder round."""
+        return self.owner.design_brief(self.piece)
+
+    def design_review(self, node, round_number):
+        """The design step (design.py): after the goals passed, screenshots and the design reviewer's findings."""
+        return self.owner.design_review(self.piece, round_number)
+
 
 def open_gate(build_name, piece, question, recommend, name=None):
     """Open one owner question on a stopped piece through `factory gate open` (the one gate path)."""
@@ -263,6 +271,7 @@ class RealHooks(object):
         self.counts = {}
         self.own_passing = {}
         self.installed, self.install_made = {}, {}  # per piece: install inputs, what the install added
+        self.design_files = {}  # per piece: the design brief file Factory wrote in its copy (design.py)
         self.stopping = False
         self.lock = threading.RLock()
         self.started_at = time.time()
@@ -311,11 +320,74 @@ class RealHooks(object):
 
     def install_output(self, piece):
         """What the install step added in the piece's copy that still counts as install output: never
-        tested as the piece's files and never merged (red team 4, item 1)."""
+        tested as the piece's files and never merged (red team 4, item 1). The design brief Factory put in the
+        copy (design.py) is left out the same way: it is Factory's file, not the piece's work."""
         worktree = self.worktrees.get(piece)
         if not worktree:
             return []
-        return importlib.import_module("copies").install_output(self.install_made.get(piece), worktree)
+        made = importlib.import_module("copies").install_output(self.install_made.get(piece), worktree)
+        return list(made) + [n for n in self.design_names(piece) if n not in made]
+
+    # -- the design step (design.py): web pieces only ----------------------------------------------
+
+    def design_names(self, piece):
+        """The design brief file Factory wrote in the piece's copy (DESIGN.md, or DESIGN.factory.md), if any."""
+        names = getattr(self, "design_files", None)
+        if names is None:
+            names = self.design_files = {}
+        if piece not in names:
+            lib = importlib.import_module("factorylib")
+            found = [l.get("copy_file") for l in lib.raw_lines(self.build_dir)
+                     if l.get("kind") == "design_brief" and l.get("node") == piece and l.get("copy_file")]
+            names[piece] = sorted(set(found))
+        return list(names[piece])
+
+    def design_ctx(self, piece):
+        """What design.make_brief and design.run_review need for one piece; contracts: its web goals only."""
+        design = importlib.import_module("design")
+        contracts = importlib.import_module("contracts")
+        plan = (self.spec.get("loop_specs") or {}).get(piece) or {}
+        try:
+            items = contracts.contract_list(contracts.load_contracts(self.plan_folder()))
+        except Exception:
+            items = []
+        return {"build_dir": str(self.build_dir), "build_name": self.build_name, "settings_dir": self.repo,
+                "cfg": self.cfg, "piece": piece, "plain_name": plan.get("plain_name") or piece,
+                "purpose": plan.get("purpose"), "criteria": plan.get("criteria") or {},
+                "copy": self.worktrees.get(piece), "contracts": design.design_contracts(self._goals(piece), items),
+                "started_by": "drive"}
+
+    def design_brief(self, piece):
+        """The designer's brief for a web piece (None for any other piece, or when the design step is off)."""
+        design = importlib.import_module("design")
+        if not design.settings(self.cfg).get("on"):
+            return None
+        ctx = self.design_ctx(piece)
+        if not ctx["contracts"] or not ctx["copy"]:
+            return None
+        if self.stopping:
+            raise _Stopped()
+        result = design.make_brief(ctx)
+        if result.get("copy_file"):
+            self.design_files[piece] = sorted(set(self.design_names(piece)) | {result["copy_file"]})
+        return "\n".join(design.builder_lines(result.get("brief"))) or None
+
+    def design_review(self, piece, round_number):
+        """Screenshots of the piece's real app and the design reviewer's findings (a record, never a verdict)."""
+        design = importlib.import_module("design")
+        if self.stopping or not design.settings(self.cfg).get("on"):
+            return None
+        ctx = self.design_ctx(piece)
+        if not ctx["contracts"] or not ctx["copy"]:
+            return None
+        ctx["round"] = round_number
+        try:
+            return design.run_review(ctx)
+        except Exception as exc:  # noqa: BLE001  the review never changes the piece's result
+            self.record({"kind": "design_review", "node": piece, "round": round_number, "result": "failed",
+                         "verdict": None, "note": "the design review could not run (%s: %s)"
+                         % (type(exc).__name__, str(exc)[:200])})
+            return None
 
     def proof_problem(self, piece, content_hash):
         """The merge guard: None when every goal of the piece has a current result (passed for the contract
@@ -581,7 +653,8 @@ class RealHooks(object):
         if made:  # what the install step added (node_modules/, .venv/) is never the piece's work
             copies = importlib.import_module("copies")
             names = set(n for n in names if not copies.made_by_install(made, worktree, n))
-        return sorted(n for n in names if not JUNK_RE.search(n))
+        brief = set(self.design_names(piece))  # the design brief Factory wrote there (design.py)
+        return sorted(n for n in names if not JUNK_RE.search(n) and n not in brief)
 
     def _candidate_mark(self):
         return Path(self.build_dir) / "candidate.json"
