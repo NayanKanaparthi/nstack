@@ -723,6 +723,17 @@ def run_driver(spec, hooks):
     return _Driver(spec, hooks).run()
 
 
+def strengthen_lines(records):
+    """One plain line for every time Factory sent weak tests back to the test writer (loop.STRENGTHEN_KIND
+    lines on the record), in order, so the owner sees each strengthening round."""
+    kind = getattr(_loop(), "STRENGTHEN_KIND", "tests_strengthened")
+    out = []
+    for item in records or []:
+        if isinstance(item, dict) and item.get("kind") == kind and isinstance(item.get("plain"), str):
+            out.append(" ".join(item["plain"].split())[:300])
+    return out
+
+
 def run_tests(spec, hooks, times=1):
     """`factory tests --times N`: run the fast tests N times and record each run (G2.9)."""
     records, worst = [], 0
@@ -977,6 +988,8 @@ def _drive_cmd(args):
     finally:
         os.close(lock)
     print("factory: " + result["message"])
+    for line in strengthen_lines(result.get("records")):
+        print("factory: tests made stronger: " + line)
     return result["exit_code"]
 
 
