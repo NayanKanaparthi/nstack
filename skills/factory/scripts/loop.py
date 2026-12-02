@@ -47,6 +47,12 @@ import lock as lockpolicy
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 TAIL_LINES = 40
+# Told to every builder (sandbox.reserve_builder_ports): it may run its app on its own private ports to try it.
+BUILDER_PORTS_NOTE = (
+    "You may start the app you are building and try it: run its own commands in your copy (for example npm run dev "
+    "or python app.py) on the ports listed in the environment variable FACTORY_BUILDER_PORTS (comma separated; "
+    "use 127.0.0.1). Only you can listen on or reach those ports; no other port can be used. Factory stops everything "
+    "you started when your call ends. What you see there is not proof: Factory's own contract runs decide.")
 RESULT_RE = re.compile(r"\.\.\.\s*(ok|FAIL|ERROR|skipped)\b.*$")
 FAILED_NAME_RE = re.compile(r"^(?:FAIL|ERROR): (\S+)")
 
@@ -596,6 +602,7 @@ class _Loop(object):
             lines += ["", self.research_notes]
         lines += ["", "Change only these files: %s" % ", ".join(self.owned),
                   "Do not edit any test file."]
+        lines += ["", BUILDER_PORTS_NOTE]
         return "\n".join(lines) + "\n"
 
     def checker_prompt(self, passed, failed, output, contract_summary=None):

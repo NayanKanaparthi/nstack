@@ -389,7 +389,8 @@ def _git(repo, *args, timeout=120):
 
 
 def free_port(avoid=()):
-    """A free port on 127.0.0.1 (never 4242 or 7878, nor one in `avoid`)."""
+    """A free port on 127.0.0.1 (never 4242 or 7878, a builder's private port, nor one in `avoid`)."""
+    from sandbox import in_builder_range
     for _ in range(100):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -397,7 +398,7 @@ def free_port(avoid=()):
             port = sock.getsockname()[1]
         finally:
             sock.close()
-        if port not in NEVER_PORTS and port not in (avoid or ()):
+        if port not in NEVER_PORTS and port not in (avoid or ()) and not in_builder_range(port):
             return port
     raise RunProblem("no free port was found on this computer")
 

@@ -560,7 +560,29 @@ def _execute(build, spec, finalize=None):
         start_fields["round"] = int(os.environ["FACTORY_ROUND"])  # set by the driver: the round of this launch
     start_fields.update(spec.get("extra") or {})
     input_text = spec.get("input_text")
+    # A builder call gets its own private ports (sandbox.reserve_builder_ports, FACTORY_BUILDER_PORTS) to start the
+    # app it builds and try it; only its own sandbox may listen on them or reach them. Nothing seen there is
+    # evidence: Factory's own contract runs stay the only proof. Recorded on the call's start line.
+    builder_ports = []
+    is_builder = (kind == "agent_call" and spec.get("actor") in sandbox.BUILDER_ACTORS
+                  and not (spec.get("extra") or {}).get("text_only") and not (spec.get("extra") or {}).get("research"))
+    if is_builder:
+        try:
+            builder_ports = sandbox.reserve_builder_ports(lib.runs_root(), spec.get("call") or spec["actor"])
+        except sandbox.SandboxError as exc:
+            _fail(lib.EXIT.NO, str(exc), "no private ports for the builder")
+        start_fields["builder_ports"] = builder_ports
 
+    try:
+        return _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fields, input_text, sandbox,
+                                 builder_ports, is_builder)
+    finally:
+        if builder_ports:
+            sandbox.release_builder_ports(lib.runs_root(), builder_ports)
+
+
+def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fields, input_text, sandbox,
+                      builder_ports, is_builder):
     with lib.transaction(build.dir) as tx:
         gate = spec.get("release_gate")
         if gate:
@@ -606,6 +628,8 @@ def _execute(build, spec, finalize=None):
             pass
 
     process = None
+    stopped = None
+    launched_at = time.time()
     capture = None
     timed_out = False
     interrupted = None
@@ -644,7 +668,8 @@ def _execute(build, spec, finalize=None):
                 agent_tmp = tempfile.mkdtemp(prefix="factory-agent-")
                 program = sandbox.program_name(argv, spec.get("runner"))
                 box = sandbox.for_agent(cfg, build.dir, os.path.realpath(spec.get("cwd") or os.getcwd()),
-                                        agent_tmp, program, "the agent %s" % (spec.get("call") or spec["actor"]))
+                                        agent_tmp, program, "the agent %s" % (spec.get("call") or spec["actor"]),
+                                        builder_ports=builder_ports)
                 if not shell:
                     command, had = sandbox.codex_own_sandbox(command)
                     if had:
@@ -655,6 +680,10 @@ def _execute(build, spec, finalize=None):
                 # red team 6, H5: a scrubbed environment, never the owner's keys or agent sockets
                 # red team 8, H2: and only the proxy its sandbox lets it reach (Factory's agent proxy, or the owner's)
                 env = sandbox.agent_env(cfg, program, agent_tmp, box=box)
+            elif builder_ports:
+                # the sandbox is off: the ports are only held for this call, not private to it
+                env = dict(os.environ, FACTORY_BUILDER_PORTS=",".join(str(p) for p in builder_ports))
+            launched_at = time.time()
             process = subprocess.Popen(
                 command, shell=shell, cwd=spec.get("cwd"), env=env,
                 stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
@@ -693,6 +722,12 @@ def _execute(build, spec, finalize=None):
                 capture.finish(process)
     finally:
         state["armed"] = False
+        if is_builder and process is not None:
+            # whatever the builder started (its app on its private ports, a watcher) is stopped now, by process id:
+            # its process group, then the processes working in its copy or its temporary folder
+            stopped = sandbox.stop_builder_leftovers(
+                process.pid, [os.path.realpath(spec.get("cwd") or os.getcwd()), agent_tmp], launched_at,
+                sandboxed_only=box is not None)
         if box is not None:
             box.close()
         if folders is not None:
@@ -752,6 +787,14 @@ def _execute(build, spec, finalize=None):
         fields["span_id"] = span_id
         if kind == "agent_call":
             fields["pid"] = os.getpid()  # every call line carries the process to stop
+            if builder_ports:
+                fields["builder_ports"] = builder_ports
+            if stopped is not None:
+                fields["builder_left_running"] = {"stopped": stopped["found"], "left": stopped["left"],
+                                                  "problem": stopped["problem"]}
+                if stopped["problem"] or stopped["left"]:
+                    _stderr("factory: what the builder left running could not all be stopped (%s)"
+                            % (stopped["problem"] or "still running: %s" % ", ".join(str(p) for p in stopped["left"])))
             for name, value in (("node", spec.get("node")), ("started_by", start_fields.get("started_by"))):
                 if value is not None:
                     fields[name] = value

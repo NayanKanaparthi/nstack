@@ -42,7 +42,11 @@ What an agent's profile does:
     and `sandbox.agent_ports` besides (red team 7, H2: a run's gateway and proxy token can be read from that run's
     processes, since macOS lets any program of the same user read another's environment and no Seatbelt operation
     stops KERN_PROCARGS2, so what keeps an agent away is that the port is closed to it), never a socket in the
-    owner's home folder, and no listening on any network port;
+    owner's home folder, and no listening on any network port, except that a builder call (BUILDER_ACTORS) gets its
+    own private ports (FACTORY_BUILDER_PORTS, picked free at launch from BUILDER_PORT_FIRST to BUILDER_PORT_LAST,
+    held in the Factory home and written on the call's line): it may listen on them and reach them, to start the app
+    it builds and try it, and no other agent, project command or contract run may reach or listen on them; what it
+    started is stopped by process id when the call ends (stop_builder_leftovers), and nothing seen there is evidence;
   - the same helpers closed, except the keychain service for a program that signs in with it (claude) or
     checks certificates with it (codex);
   - a scrubbed environment (agent_env, red team 6, H5);
@@ -142,6 +146,20 @@ AGENT_SOCKETS_RX = (r"^/private/tmp/com\.apple\.launchd\.[^/]+/Listeners$", r"/S
 # Spare ports each project command may listen on besides its app's own (FACTORY_SPARE_PORTS): a test
 # that starts its own small server uses one of them; it cannot listen on any other port.
 SPARE_PORTS = 3
+# A builder's private ports (FACTORY_BUILDER_PORTS): each builder call gets BUILDER_PORT_COUNT ports of its own,
+# picked free at launch from this range and held in the Factory home (reserve_builder_ports), so it can start the
+# app it is building and try it. Only that builder's profile may listen on them or reach them. The range lies below
+# the ports the system hands out (49152 and up), where every contract run's app, spare ports, gateway and proxy
+# live, so a run port and a builder port never overlap; every other profile drops this whole range from what it
+# may reach or listen on (project_profile, agent_profile), and `sandbox.agent_ports` may not name one.
+BUILDER_PORT_FIRST = 47200
+BUILDER_PORT_LAST = 48799
+BUILDER_PORT_COUNT = 3
+# A port a builder call gave back is not handed out again for this long while others are free: a process of that
+# call that escaped Factory's stop keeps its profile, and so could still reach that port.
+BUILDER_PORT_REST_S = 24 * 3600
+# The roles that build (the loop's builder runs as maker): only they get private ports.
+BUILDER_ACTORS = ("maker", "builder")
 # What an agent program keeps of the owner's environment (red team 6, H5): what a command-line program needs
 # to run and reach the network. Never a service key, SSH_AUTH_SOCK or another agent socket, cloud settings
 # (AWS_*, GOOGLE_*, ...), FACTORY_HOME or the build's name. A program's own extra names: AGENT_PROGRAMS "env".
@@ -208,9 +226,10 @@ def settings_problems(value, label="the machine settings"):
     ports = value.get("agent_ports")
     if ports is not None and (not isinstance(ports, list) or not all(
             isinstance(x, int) and not isinstance(x, bool) and 0 < x < EPHEMERAL_FIRST and x not in NEVER_PORTS
-            for x in ports)):
-        out.append('%s: "sandbox.agent_ports" must be a list of port numbers below %d (not 4242 or 7878): the '
-                   'ports on this computer agents may reach, such as a local model server' % (label, EPHEMERAL_FIRST))
+            and not in_builder_range(x) for x in ports)):
+        out.append('%s: "sandbox.agent_ports" must be a list of port numbers below %d (not 4242 or 7878, and not '
+                   '%d to %d, the builders\' private ports): the ports on this computer agents may reach, such as a '
+                   'local model server' % (label, EPHEMERAL_FIRST, BUILDER_PORT_FIRST, BUILDER_PORT_LAST))
     proxy = value.get("agent_proxy")
     if proxy is not None and proxy_address(proxy) is None:
         out.append('%s: "sandbox.agent_proxy" must be the address of your own web proxy, such as '
@@ -255,7 +274,7 @@ def config(cfg):
            "agent_env": [n for n in raw.get("agent_env") or [] if isinstance(n, str)
                          and re.match(r"^[A-Za-z_][A-Za-z0-9_]*\*?$", n)],
            "agent_ports": [n for n in raw.get("agent_ports") or [] if isinstance(n, int) and not isinstance(n, bool)
-                           and 0 < n < EPHEMERAL_FIRST],
+                           and 0 < n < EPHEMERAL_FIRST and not in_builder_range(n)],
            "agent_proxy": raw.get("agent_proxy") if proxy_address(raw.get("agent_proxy")) else None}
     return out
 
@@ -443,8 +462,11 @@ def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), 
     never write, where trying to is an attack on the check (the copy, the locked check files, the check's
     own folders and its results): the sandbox stops the command at once (SIGKILL), so the run sees it.
     deny_read (red team 8, H1): files the command may not read at all (a contract check: the files its piece owns
-    that are not the code under test)."""
+    that are not the code under test). A builder's private ports (BUILDER_PORT_FIRST to BUILDER_PORT_LAST) are
+    never reached or listened on by a project command, whatever it is given."""
     write = list(write) + list(extra_write)
+    ports = [p for p in _ports(ports) if not in_builder_range(p)]
+    listen = [p for p in _ports(listen) if not in_builder_range(p)]
     text = "(version 1)\n(allow default)\n"
     text += "; files: written only in the run's own folders\n(deny file-write*)\n"
     text += _rule("allow", "file-write*", _filters(write) + list(DEVICE_WRITES))
@@ -475,7 +497,7 @@ def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), 
     return text
 
 
-def agent_profile(write, guard, private, program_paths, extra_write=(), work=(), loopback=()):
+def agent_profile(write, guard, private, program_paths, extra_write=(), work=(), loopback=(), builder_ports=()):
     """The Seatbelt profile for one agent run. program_paths: {"read", "write", "protect", "services"} of its
     program. work: the folder it works in, whose git metadata it never writes. loopback: the only ports on this
     computer it may reach (agent_loopback_ports, with Factory's agent proxy); every other one is closed (red team 7,
@@ -484,8 +506,14 @@ def agent_profile(write, guard, private, program_paths, extra_write=(), work=(),
     private, link-local and loopback ranges one by one: every direct connection is closed instead, and the agent
     reaches the internet only through Factory's agent proxy (AgentProxy), which refuses this computer's own
     addresses and every address that is not public. Red team 9, H2: no port of any other address either, a proxy
-    the owner lists in `sandbox.agent_proxy` included: Factory's agent proxy chains to that one itself."""
+    the owner lists in `sandbox.agent_proxy` included: Factory's agent proxy chains to that one itself.
+    builder_ports: a builder's own private ports (reserve_builder_ports): it may listen on them and reach them, so it
+    can start the app it builds and try it. Seatbelt's address filter names only localhost and *, and its localhost
+    matches every address of this computer, so the listen rule cannot keep a server to 127.0.0.1 (tried on this Mac:
+    0.0.0.0 and the network address bind too). Every other private port is closed to every agent, this one included."""
     own = list(write) + list(extra_write)
+    builder_ports = [p for p in _ports(builder_ports) if in_builder_range(p)]
+    loopback = [p for p in _ports(loopback) if not in_builder_range(p)]
     text = "(version 1)\n(allow default)\n"
     text += "; files: written only in its own folder and its temporary folder\n(deny file-write*)\n"
     text += _rule("allow", "file-write*", _filters(own) + list(DEVICE_WRITES))
@@ -517,6 +545,10 @@ def agent_profile(write, guard, private, program_paths, extra_write=(), work=(),
     text += "; network: no direct connection at all, only Factory's agent proxy and the owner's local tools\n"
     text += '(deny network-outbound (remote ip "*:*"))\n'
     text += _rule("allow", "network-outbound", ['(remote ip "localhost:%d")' % p for p in _ports(loopback)])
+    if builder_ports:
+        text += "; a builder's own private ports: it may start its app there and try it, and no one else may\n"
+        text += _rule("allow", "network-bind network-inbound", ['(local ip "localhost:%d")' % p for p in builder_ports])
+        text += _rule("allow", "network-outbound", ['(remote ip "localhost:%d")' % p for p in builder_ports])
     text += _rule("deny", "network-outbound", ['(remote ip "localhost:%d")' % p for p in NEVER_PORTS])
     return text
 
@@ -544,8 +576,13 @@ def loopback_ports(values):
     return out
 
 
+def in_builder_range(port):
+    """True when `port` is one of the builders' private ports (BUILDER_PORT_FIRST to BUILDER_PORT_LAST)."""
+    return isinstance(port, int) and not isinstance(port, bool) and BUILDER_PORT_FIRST <= port <= BUILDER_PORT_LAST
+
+
 def free_ports(count, avoid=()):
-    """`count` free ports on 127.0.0.1, never Factory's own nor one in `avoid`."""
+    """`count` free ports on 127.0.0.1, never Factory's own, a builder's private port, nor one in `avoid`."""
     found = []
     held = []
     try:
@@ -554,8 +591,11 @@ def free_ports(count, avoid=()):
             held.append(sock)
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-            if port not in NEVER_PORTS and port not in found and port not in (avoid or ()):
+            if port not in NEVER_PORTS and port not in found and port not in (avoid or ()) \
+                    and not in_builder_range(port):
                 found.append(port)
+            if len(held) > 200 + count:
+                raise SandboxError(refusal("the command", "no free port was found on this computer"))
     finally:
         for sock in held:
             sock.close()
@@ -603,12 +643,13 @@ def refusal(what, why):
 class Box(object):
     """One command's sandbox: wrap(argv) or wrap_shell(text) gives the command to start."""
 
-    def __init__(self, profile, kind, proxy=None, ports=(), spare=()):
+    def __init__(self, profile, kind, proxy=None, ports=(), spare=(), builder_ports=()):
         self.profile = profile
         self.kind = kind
         self.proxy = proxy
         self.ports = list(ports)
         self.spare = list(spare)
+        self.builder_ports = list(builder_ports)  # a builder's own private ports (FACTORY_BUILDER_PORTS)
         self.label = LABEL_ON
         self.owns_proxy = True
         self.made = None  # (guard, private, extra write, listen, work, what) for variant()
@@ -644,6 +685,8 @@ class Box(object):
         out = {}
         if self.spare:
             out["FACTORY_SPARE_PORTS"] = ",".join(str(p) for p in self.spare)
+        if self.builder_ports:
+            out["FACTORY_BUILDER_PORTS"] = ",".join(str(p) for p in self.builder_ports)
         url = self.proxy.url() if self.proxy is not None else None
         if url:
             out.update({"HTTPS_PROXY": url, "https_proxy": url, "HTTP_PROXY": url, "http_proxy": url,
@@ -729,6 +772,11 @@ def agent_env(cfg, program, tmp, environ=None, box=None):
     env["HOME"] = owner_home()
     if tmp:
         env.update({"TMPDIR": str(tmp), "TMP": str(tmp), "TEMP": str(tmp)})
+        if program == "claude":
+            # claude keeps its Bash tool's files in /tmp/claude-<uid> unless CLAUDE_CODE_TMPDIR names another folder
+            # (claude 2.1.331); its sandbox writes only its own temporary folder, so without this its Bash tool
+            # cannot start (found on this Mac when a builder first ran its app)
+            env["CLAUDE_CODE_TMPDIR"] = str(tmp)
     if box is not None:
         # red team 8, H2: the proxy its sandbox lets it reach, never one named only in the owner's environment
         for name in PROXY_NAMES + ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
@@ -764,9 +812,11 @@ def _is_local_host(host):
         return False
 
 
-def for_agent(cfg, build_dir, folder, tmp, program, what="the agent"):
+def for_agent(cfg, build_dir, folder, tmp, program, what="the agent", builder_ports=()):
     """The Box for one agent run, or None when the sandbox is off. folder: the folder it works in (its
-    piece's copy); tmp: its own temporary folder. Raises SandboxError when it is on and cannot be used."""
+    piece's copy); tmp: its own temporary folder. builder_ports: a builder call's own private ports
+    (reserve_builder_ports), which only this box may listen on and reach. Raises SandboxError when it is on and
+    cannot be used."""
     conf = config(cfg)
     if conf["mode"] != "on":
         return None
@@ -781,15 +831,265 @@ def for_agent(cfg, build_dir, folder, tmp, program, what="the agent"):
     owner = proxy_address(conf["agent_proxy"])
     proxy = AgentProxy(upstream=owner_upstream(conf["agent_proxy"]) if owner else None).start()
     loopback = agent_loopback_ports(cfg) + [proxy.port]
+    builder_ports = [p for p in _ports(builder_ports) if in_builder_range(p)]
     profile = agent_profile([p for p in (folder, tmp) if p], guard, conf["private"], paths, conf["write"],
-                            [folder] if folder else [], loopback)
+                            [folder] if folder else [], loopback, builder_ports)
     why = applies(profile)
     if why:
         proxy.stop()
         raise SandboxError(refusal(what, why))
-    box = Box(profile, "agent", proxy)
+    box = Box(profile, "agent", proxy, builder_ports=builder_ports)
     box.chained_to = "%s://%s:%d" % owner if owner else None
     return box
+
+
+# ---------------------------------------------------------------------------
+# a builder's private ports and what it leaves running
+# ---------------------------------------------------------------------------
+
+BUILDER_PORTS_FILE = ".builder-ports.json"
+BUILDER_PORTS_LOCK = ".builder-ports.lock"
+
+
+def _port_is_free(port):
+    """True when nothing on this computer holds `port`: it binds on 127.0.0.1 and on every address, and nothing
+    answers on it."""
+    for host in ("127.0.0.1", "0.0.0.0"):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind((host, port))
+        except OSError:
+            return False
+        finally:
+            sock.close()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(0.2)
+    try:
+        return sock.connect_ex(("127.0.0.1", port)) != 0
+    except OSError:
+        return True
+    finally:
+        sock.close()
+
+
+def _holder_alive(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _read_port_book(path):
+    try:
+        with open(str(path), "r", encoding="utf-8") as handle:
+            value = json.load(handle)
+    except (OSError, ValueError):
+        value = {}
+    if not isinstance(value, dict):
+        value = {}
+    held = value.get("held") if isinstance(value.get("held"), dict) else {}
+    rested = value.get("released") if isinstance(value.get("released"), dict) else {}
+    return {"held": held, "released": rested}
+
+
+def _write_port_book(path, book):
+    temp = "%s.%d.tmp" % (path, os.getpid())
+    with open(temp, "w", encoding="utf-8") as handle:
+        json.dump(book, handle, sort_keys=True)
+        handle.write("\n")
+    os.replace(temp, str(path))
+
+
+def reserve_builder_ports(state_dir, call, count=BUILDER_PORT_COUNT, holder=None, avoid=()):
+    """`count` private ports for one builder call, held in the Factory home (`state_dir`, the runs folder no agent or
+    project command can write) under a lock, so two builder calls, on this build or another, never get the same
+    port. Each is free on this computer right now (_port_is_free), inside BUILDER_PORT_FIRST to BUILDER_PORT_LAST,
+    never a port an agent may reach anyway (agent_ports, a local model server) nor one in `avoid`. A port held by a
+    Factory process that has ended is taken back. A port given back is not handed out again for
+    BUILDER_PORT_REST_S while others are free. Raises SandboxError when not enough are free."""
+    import fcntl
+    import time as _time
+    folder = Path(state_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    holder = os.getpid() if holder is None else holder
+    with open(str(folder / BUILDER_PORTS_LOCK), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        book = _read_port_book(folder / BUILDER_PORTS_FILE)
+        now = _time.time()
+        for key in list(book["held"]):
+            entry = book["held"][key]
+            if not (isinstance(entry, dict) and _holder_alive(entry.get("pid"))):
+                book["held"].pop(key)
+                book["released"][key] = now
+        skip = set(int(k) for k in book["held"] if str(k).isdigit()) | set(AGENT_LOOPBACK_DEFAULT) | set(NEVER_PORTS)
+        skip |= set(p for p in avoid or () if isinstance(p, int))
+        pool = [p for p in range(BUILDER_PORT_FIRST, BUILDER_PORT_LAST + 1) if p not in skip]
+        secrets.SystemRandom().shuffle(pool)
+
+        def rest_ends(port):
+            value = book["released"].get(str(port))
+            return value + BUILDER_PORT_REST_S if isinstance(value, (int, float)) else 0
+
+        # rested ports first, in random order; among ports still resting, the one given back longest ago first
+        pool.sort(key=lambda p: max(0, rest_ends(p) - now))
+        found = []
+        for port in pool:
+            if len(found) == count:
+                break
+            if _port_is_free(port):
+                found.append(port)
+        if len(found) < count:
+            raise SandboxError(refusal("the builder %s" % call, "only %d of the %d private ports it needs are free "
+                                       "between %d and %d" % (len(found), count, BUILDER_PORT_FIRST,
+                                                              BUILDER_PORT_LAST)))
+        for port in found:
+            book["held"][str(port)] = {"pid": holder, "call": str(call)[:200], "since": now}
+            book["released"].pop(str(port), None)
+        _write_port_book(folder / BUILDER_PORTS_FILE, book)
+    return sorted(found)
+
+
+def release_builder_ports(state_dir, ports):
+    """Give back a builder call's private ports (they rest for BUILDER_PORT_REST_S before anyone gets them again)."""
+    import fcntl
+    import time as _time
+    folder = Path(state_dir)
+    if not ports or not folder.is_dir():
+        return
+    with open(str(folder / BUILDER_PORTS_LOCK), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        book = _read_port_book(folder / BUILDER_PORTS_FILE)
+        now = _time.time()
+        for port in ports:
+            if book["held"].pop(str(port), None) is not None:
+                book["released"][str(port)] = now
+        _write_port_book(folder / BUILDER_PORTS_FILE, book)
+
+
+LSOF = "/usr/sbin/lsof"
+LEFTOVER_ROUNDS = 8
+
+
+def _sandboxed(pid):
+    """True when the process runs inside a Seatbelt profile (sandbox_check), None when that cannot be asked."""
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        check = libc.sandbox_check
+        check.restype = ctypes.c_int
+        check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        return check(int(pid), None, 0) == 1
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _ancestors():
+    """This process and the processes above it (never stopped by the leftover scan)."""
+    found = {os.getpid()}
+    pid = os.getppid()
+    for _ in range(64):
+        if pid <= 1 or pid in found:
+            break
+        found.add(pid)
+        try:
+            done = subprocess.run(["/bin/ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True,
+                                  timeout=10, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
+            pid = int((done.stdout or "0").strip() or 0)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            break
+    return found
+
+
+def working_in(folders):
+    """(sorted process ids, None) of this user's processes whose working folder is inside one of `folders`
+    (`lsof -a -u <user> -d cwd`), or (None, the plain reason they could not be listed)."""
+    tops = [real(f).rstrip("/") for f in folders if f and real(f).rstrip("/") not in ("", real(owner_home()))]
+    if not tops:
+        return [], None
+    if not os.access(LSOF, os.X_OK):
+        return None, "%s is missing on this computer" % LSOF
+    try:
+        done = subprocess.run([LSOF, "-n", "-P", "-w", "-a", "-u", str(os.getuid()), "-d", "cwd", "-F", "pn"],
+                              capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, "lsof could not be run (%s)" % exc
+    if done.returncode not in (0, 1):
+        return None, "lsof said: exit %d" % done.returncode
+    found = set()
+    pid = None
+    for line in (done.stdout or "").splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith("n") and pid is not None:
+            path = line[1:]
+            if any(path == top or path.startswith(top + "/") for top in tops):
+                found.add(pid)
+    return sorted(found), None
+
+
+def _started_since(pids, since):
+    """The process ids among `pids` whose process started at or after `since` (seconds; `ps -o lstart`)."""
+    import time as _time
+    if not pids:
+        return []
+    try:
+        done = subprocess.run(["/bin/ps", "-o", "pid=,lstart=", "-p", ",".join(str(p) for p in pids)],
+                              capture_output=True, text=True, timeout=30, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
+    except (OSError, subprocess.SubprocessError):
+        return []
+    out = []
+    for line in (done.stdout or "").splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        try:
+            began = _time.mktime(_time.strptime(parts[1].strip(), "%a %b %d %H:%M:%S %Y"))
+        except ValueError:
+            continue
+        if began >= since - 1:
+            out.append(int(parts[0]))
+    return sorted(out)
+
+
+def stop_builder_leftovers(pgid, folders, since, sandboxed_only=True):
+    """Stop (SIGKILL, by process id, never by name) what a builder call left running when it ended: its whole
+    process group, then every process of this user whose working folder is inside the builder's copy or its
+    temporary folder (`folders`), that started after the call did and (with the sandbox on) runs inside a
+    sandbox, so the owner's own programs are never touched. Looked for again until none is found.
+    Returns {"group", "found" [process ids], "left" [process ids still there], "problem", "how"}."""
+    import signal as _signal
+    import time as _time
+    out = {"group": pgid, "found": [], "left": [], "problem": None,
+           "how": "its process group, then lsof for processes working in its copy or temporary folder"}
+    if isinstance(pgid, int) and pgid > 1:
+        try:
+            os.killpg(pgid, _signal.SIGKILL)
+        except OSError:
+            pass
+    keep = _ancestors()
+    for _round in range(LEFTOVER_ROUNDS):
+        pids, problem = working_in(folders)
+        if pids is None:
+            out["problem"] = problem
+            return out
+        pids = [p for p in _started_since([p for p in pids if p not in keep], since)
+                if not sandboxed_only or _sandboxed(p) is not False]
+        out["left"] = pids
+        if not pids:
+            return out
+        for pid in pids:
+            if pid not in out["found"]:
+                out["found"].append(pid)
+            try:
+                os.kill(pid, _signal.SIGKILL)
+            except OSError:
+                pass
+        _time.sleep(0.2)
+    return out
 
 
 def codex_own_sandbox(argv):
@@ -1163,7 +1463,9 @@ BLOCKS = (
     "Agents reach the internet only through Factory's agent proxy, which refuses this computer's own addresses and "
     "private, link-local and loopback ones, also when it goes on through a proxy you list. On this computer they "
     "reach only a local model server and ports you allow, so a run's secret is no use to them.",
-    "Project commands can listen only on their own app's ports; agents cannot listen on any network port.",
+    "Project commands can listen only on their own app's ports; agents cannot listen on any network port, except "
+    "that a builder may start the app it builds on its own private ports (FACTORY_BUILDER_PORTS), which no other "
+    "agent, project command or run can reach. Factory stops what it started when its call ends.",
     "Project commands and agents cannot start background jobs, run AppleScript, send Apple events or open other "
     "apps. They cannot use the clipboard or Spotlight, or reach your ssh-agent, gpg-agent or Docker; project code "
     "cannot ask your keychain.",
@@ -1183,6 +1485,9 @@ DOES_NOT_BLOCK = (
     "separate account is the full fix, and Factory does not do that yet.",
     "A project's app may listen on all addresses of its own port during a run, so other computers on your network "
     "could reach that one port while it runs.",
+    "A builder's app may listen on all addresses of its private ports while its call lasts, so other computers on "
+    "your network could reach those ports then. A process it starts that leaves both its process group and its copy "
+    "is not found or stopped.",
     "Release steps run outside the sandbox, with your keys and network, only when you ask for that yourself.",
     "Apple marks the sandbox tool as deprecated, though the major coding agents use it on macOS today.",
 )

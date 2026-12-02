@@ -1339,7 +1339,7 @@
     {
       "id": "sandbox-no-deputies",
       "status": "enforced",
-      "text": "Inside the sandbox nothing listens on a network port except a project's own app and spare ports, and nothing submits launchd jobs, runs osascript or the schedulers, sends Apple events, opens other apps, uses the clipboard or Spotlight, connects to ssh-agent, gpg-agent or Docker sockets, or (project code, and agents other than the one that signs in with it) uses the keychain service.",
+      "text": "Inside the sandbox nothing listens on a network port except a project's own app and spare ports and a builder's own private ports, and nothing submits launchd jobs, runs osascript or the schedulers, sends Apple events, opens other apps, uses the clipboard or Spotlight, connects to ssh-agent, gpg-agent or Docker sockets, or (project code, and agents other than the one that signs in with it) uses the keychain service.",
       "tests": [
         "test_h4_a_project_listens_only_on_its_own_app_port",
         "test_h4_an_agent_cannot_listen_on_any_port",
@@ -1348,12 +1348,13 @@
         "test_h4_no_clipboard",
         "test_h4_no_opening_another_app",
         "test_h4_sensitive_services_are_refused",
-        "test_h4_no_ssh_agent_or_private_socket"
+        "test_h4_no_ssh_agent_or_private_socket",
+        "test_a_builder_cannot_listen_on_a_port_outside_its_set"
       ],
       "claims": [
-        "Project commands listen only on their own app port (`FACTORY_PORT`) and spare ports (`FACTORY_SPARE_PORTS`), and agents listen on no network port.",
+        "Project commands listen only on their own app port (`FACTORY_PORT`) and spare ports (`FACTORY_SPARE_PORTS`), and agents listen on no network port except a builder on its own private ports (`FACTORY_BUILDER_PORTS`).",
         "Nothing inside the sandbox can submit launchd jobs, run osascript, cron or at, send Apple events, open other apps, use the clipboard or Spotlight, or connect to your ssh-agent, gpg-agent or Docker sockets, and project code cannot use the keychain service.",
-        "Listening: a project command may listen only on its contract run's app port (`FACTORY_PORT`), its spare ports (`FACTORY_SPARE_PORTS`, three ports separated by commas, given to every project command) and sockets in its own folders; agents listen on no network port.",
+        "Listening: a project command may listen only on its contract run's app port (`FACTORY_PORT`), its spare ports (`FACTORY_SPARE_PORTS`, three ports separated by commas, given to every project command) and sockets in its own folders; agents listen on no network port except a builder on its own private ports (`FACTORY_BUILDER_PORTS`).",
         "Helpers outside the sandbox: inside the sandbox nothing submits launchd jobs, runs osascript, cron, at or batch, sends Apple events, opens other apps (LaunchServices), uses the clipboard or Spotlight, or connects to your ssh-agent, gpg-agent or Docker sockets, and project code never uses the keychain service."
       ]
     },
@@ -1393,10 +1394,10 @@
     {
       "id": "sandbox-agent-no-loopback",
       "status": "enforced",
-      "text": "Agents connect nowhere directly: only Factory's agent proxy, which refuses this computer's own addresses and every loopback, private and link-local address, a local model server, an owner-listed proxy and the ports the owner lists, so a token read from a run's programs cannot be used against its gateway, proxy or app.",
+      "text": "Agents connect nowhere directly: only Factory's agent proxy, which refuses this computer's own addresses and every loopback, private and link-local address, a local model server, an owner-listed proxy, the ports the owner lists and a builder's own private ports, so a token read from a run's programs cannot be used against its gateway, proxy or app.",
       "claims": [
-        "Agents cannot connect anywhere directly: they reach the internet only through Factory's agent proxy, which refuses this computer's own addresses and every loopback, private and link-local address, and on this computer only a local model server (Ollama's 11434) and the ports you list in `sandbox.agent_ports`, so an agent that reads a run's token from that run's programs still cannot use its gateway or proxy.",
-        "No port on this computer is open to an agent except a local model server (Ollama's 11434), its own Factory agent proxy and the ports you list in `sandbox.agent_ports`, never ports 4242 and 7878, and no other address is open to it directly, so an agent that reads a run's token from that run's programs still cannot use its gateway or proxy, or reach a contract run's app through any address of this computer.",
+        "Agents cannot connect anywhere directly: they reach the internet only through Factory's agent proxy, which refuses this computer's own addresses and every loopback, private and link-local address, and on this computer only a local model server (Ollama's 11434), the ports you list in `sandbox.agent_ports` and, for a builder, its own private ports, so an agent that reads a run's token from that run's programs still cannot use its gateway or proxy.",
+        "No port on this computer is open to an agent except a local model server (Ollama's 11434), its own Factory agent proxy, the ports you list in `sandbox.agent_ports` and, for a builder, its own private ports, never ports 4242 and 7878, and no other address is open to it directly, so an agent that reads a run's token from that run's programs still cannot use its gateway or proxy, or reach a contract run's app through any address of this computer.",
         "Seatbelt names no address but localhost and every address, so the private, link-local and loopback ranges are closed through the proxy instead: Factory's agent proxy opens a tunnel only to a public address, and refuses this computer's own addresses (read from its network interfaces, IPv4 and IPv6, with 0.0.0.0 and ::) and every loopback, private, link-local, shared or reserved address, whatever name leads there, and connects only to the address it checked; Factory's proxy for project commands refuses an approved host with such an address the same way."
       ],
       "tests": [
@@ -1410,7 +1411,9 @@
         "test_control_a_proxy_the_owner_lists_in_the_machine_settings_is_used",
         "test_control_an_agent_reaches_factorys_own_proxy_and_its_local_model_server_port",
         "test_factorys_agent_proxy_refuses_every_local_and_private_destination",
-        "test_the_projects_host_proxy_refuses_an_approved_host_that_is_local"
+        "test_the_projects_host_proxy_refuses_an_approved_host_that_is_local",
+        "test_a_second_concurrent_builder_cannot_connect_to_it",
+        "test_no_other_agent_reaches_it_through_this_computers_network_address"
       ]
     },
     {
@@ -1517,6 +1520,44 @@
         "test_a_setup_step_that_writes_an_executable_into_data_is_refused",
         "test_a_link_in_data_that_points_outside_it_is_refused",
         "test_control_honest_plain_data_is_sealed_named_in_setup_output_and_the_run_passes"
+      ]
+    },
+    {
+      "id": "builder-private-ports",
+      "status": "enforced",
+      "text": "Each builder call gets its own private ports (FACTORY_BUILDER_PORTS) to start and try the app it builds; only its own sandbox may listen on them or reach them, no other agent, project command or contract run can, and they never overlap a contract run's ports.",
+      "tests": [
+        "test_each_builder_gets_its_own_free_private_ports_in_its_environment",
+        "test_a_builder_starts_a_tiny_http_server_on_its_first_private_port_and_curls_it",
+        "test_a_second_concurrent_builder_cannot_connect_to_it",
+        "test_no_other_agent_reaches_it_through_this_computers_network_address",
+        "test_a_test_writer_or_checker_agent_cannot_connect_to_it",
+        "test_a_project_command_cannot_connect_to_it_even_when_handed_the_port",
+        "test_a_builder_cannot_listen_on_a_port_outside_its_set",
+        "test_builder_ports_never_overlap_the_ports_contract_runs_get",
+        "test_concurrent_reservations_never_share_a_port_and_a_port_in_use_is_skipped",
+        "test_a_port_given_back_rests_while_others_are_free_and_a_dead_holder_is_taken_back",
+        "test_the_owner_cannot_open_a_builder_port_to_every_agent",
+        "test_control_a_test_writer_gets_no_private_ports_and_cannot_listen"
+      ],
+      "claims": [
+        "A builder may start the app it is building and try it: each builder call gets three private ports of its own (`FACTORY_BUILDER_PORTS`), picked free when it starts and written on its call line, and no other agent, project command or contract run can reach them or listen on them.",
+        "Builder ports lie below the ports the system hands out, so a contract run's ports and a builder's ports never overlap.",
+        "Only that builder's sandbox may listen on them and reach them; every other profile (other builders, test writers, checkers, reviewers, project commands and contract runs) drops that whole range, also when it is handed one of those ports, and `sandbox.agent_ports` may not name one.",
+        "The range lies below 49152, where the system hands out every contract run's app, spare, gateway and proxy ports, and Factory never picks a run port inside it, so the two never overlap."
+      ]
+    },
+    {
+      "id": "builder-leftovers-stopped",
+      "status": "enforced",
+      "text": "When a builder call ends, Factory stops what it started by process id, never by name: its process group, then the sandboxed processes working in its copy or temporary folder that started after the call.",
+      "tests": [
+        "test_a_builder_call_tries_its_app_and_factory_stops_what_it_started"
+      ],
+      "claims": [
+        "When the call ends, Factory stops what the builder started, by process id and never by name: its process group, then every sandboxed process working in its copy or temporary folder that started after the call.",
+        "A builder may run its project's own commands in its copy (for example `npm run dev` or `python app.py`) under its agent rules to try the app; when its call ends Factory stops what it started by process id, never by name: its whole process group, then every process of yours whose working folder is in its copy or its temporary folder, that started after the call did and runs inside a sandbox, looked for again until none is left, and the closing line says what was stopped (`builder_left_running`).",
+        "A builder may start the app it builds on its `FACTORY_BUILDER_PORTS` to try it (on 127.0.0.1), and Factory stops everything it started when its call ends."
       ]
     }
   ]
