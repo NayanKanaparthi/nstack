@@ -16,6 +16,7 @@ from tests.common import (
 class AgentCommandCase(FactoryTestCase):
     def setUp(self):
         super().setUp()
+        self.let_stand_ins_write()
         self.config = json.loads(json.dumps(DEFAULT_PROJECT_CONFIG))
         self.write_project_config(self.config)
         self.build = self.factory_home / "runs" / "toy" / "work"
@@ -34,6 +35,10 @@ class AgentCommandCase(FactoryTestCase):
 class RunTests(AgentCommandCase):
     def test_run_streams_saves_and_seeds_expected(self):
         """T-RUN-01: run seeds expected first, saves input/output, streams, supports arg mode and silence."""
+        # The stand-in reads the build folder to show expected.jsonl is written before it starts. Factory's
+        # sandbox forbids exactly that read (tests_v2/test_v3_sandbox.py), so the owner turns it off here.
+        write_json(self.factory_home / "config.json",
+                   {"sandbox": {"mode": "off", "reason": "this test reads the build folder from the stand-in"}})
         fake = self.fake_program(
             "streamer",
             "import pathlib, sys, time\n"

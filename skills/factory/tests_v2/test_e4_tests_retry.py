@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests_v2 import v3_support
+
 
 TESTS_DIR = Path(__file__).resolve().parent
 KIT_DIR = TESTS_DIR.parent
@@ -46,6 +48,7 @@ class E4RetryCase(unittest.TestCase):
             "project": "toy", "id": "retry", "title": "E4 retry", "repo": str(self.repo),
         })
         (self.build / "trace.jsonl").write_text("")
+        v3_support.let_stand_ins_write(self.state, self.tmp)
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -112,6 +115,7 @@ class E4RetryCase(unittest.TestCase):
         (self.repo / "GRAPH.yaml").write_text("nodes:\n" + "\n".join(nodes) + "\n")
         self.git("add", "factory.json", "GOALS.md", "GRAPH.yaml")
         self.git("commit", "-q", "-m", "fixture plan")
+        v3_support.waive_plan_goals(self.repo, self.env)  # Factory v3: the owner's waiver, see v3_support
 
     def run_drive(self, timeout=20):
         try:

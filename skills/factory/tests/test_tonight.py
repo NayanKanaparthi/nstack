@@ -102,7 +102,7 @@ class TonightBoardTests(TonightFixtureCase):
         owner = board["owner"]
         self.assertEqual(
             owner.get("sentence"),
-            "Building: 1 of 4 pieces done, 1 waiting for a check, none running right now.",
+            "Building: 1 of 4 pieces done, 1 not reviewed yet, none running right now.",
         )
         self.assertNotIn("being checked", owner["sentence"])
         self.assertEqual(owner.get("counts"), {
@@ -111,12 +111,12 @@ class TonightBoardTests(TonightFixtureCase):
         })
         b1 = self.piece(board, "B1")
         self.assertEqual(b1.get("state"), "built")
-        self.assertEqual(b1.get("state_label"), "Built, waiting for a check")
-        self.assertEqual(b1.get("now"), "Built. Waiting for a check. No checker has started yet.")
-        self.assertEqual(b1.get("attempt_label"), "Attempt 1 of this piece")
+        self.assertEqual(b1.get("state_label"), "Built, not reviewed yet")
+        self.assertEqual(b1.get("now"), "Built. No checker has started reviewing it yet.")
+        self.assertEqual(b1.get("attempt_label"), "Try 1")
         self.assertIsNone(b1.get("quiet_text"))
         self.assertEqual(b1.get("roles", {}).get("builder", {}).get("note"),
-                         "finished this attempt")
+                         "finished this try")
         self.assertNotIn("checker", b1.get("roles", {}))
         stage = next(stage for stage in board["plan"]["stages"]
                      if "B1" in stage.get("pieces", []))
@@ -151,17 +151,17 @@ class TonightBoardTests(TonightFixtureCase):
         """T-TN-04: every new fixed board sentence and label passes the plain-word checks."""
         lib = self.require_module("factorylib")
         sentences = (
-            "Built. Waiting for a check. No checker has started yet.",
-            "Building: 1 of 4 pieces done, 1 waiting for a check, none running right now.",
-            "Nothing is running. Last activity Jan 10, 9:35 am. 1 of 4 pieces done, 1 waiting for a check.",
+            "Built. No checker has started reviewing it yet.",
+            "Building: 1 of 4 pieces done, 1 not reviewed yet, none running right now.",
+            "Nothing is running. Last activity Jan 10, 9:35 am. 1 of 4 pieces done, 1 not reviewed yet.",
             "Nothing is running. Last activity Jan 10, 9:35 am. 1 of 4 pieces done, 1 ended early.",
             "Finished. All 4 pieces are done.",
-            "Building: 0 of 7 pieces done, 1 waiting for a check. 1 other task running.",
+            "Building: 0 of 7 pieces done, 1 not reviewed yet. 1 other task running.",
         )
         for sentence in sentences:
             with self.subTest(sentence=sentence):
                 self.assertEqual(lib.plain_check(sentence), [])
-        self.assertEqual(lib.plain_label_check("Built, waiting for a check"), [])
+        self.assertEqual(lib.plain_label_check("Built, not reviewed yet"), [])
 
     def test_T_TN_05_all_done_is_not_finished_without_marker(self):
         """T-TN-05: all approved pieces still need the explicit finish marker."""
@@ -184,7 +184,7 @@ class TonightBoardTests(TonightFixtureCase):
         _lib, recent = self.board("built", "2026-01-10T14:37:00Z")
         self.assertEqual(
             quiet["owner"].get("sentence"),
-            "Nothing is running. Last activity Jan 10, 9:35 am. 1 of 4 pieces done, 1 waiting for a check.",
+            "Nothing is running. Last activity Jan 10, 9:35 am. 1 of 4 pieces done, 1 not reviewed yet.",
         )
         self.assertEqual(
             stale["owner"].get("sentence"),
@@ -338,7 +338,7 @@ class TonightBoardTests(TonightFixtureCase):
         """T-TN-11: owner counts use plan pieces while Other work stays visible."""
         _lib, board = self.board("other", "2026-01-10T14:37:00Z")
         self.assertEqual(board["owner"].get("sentence"),
-                         "Building: 0 of 7 pieces done, 1 waiting for a check. 1 other task running.")
+                         "Building: 0 of 7 pieces done, 1 not reviewed yet. 1 other task running.")
         self.assertEqual(board["owner"].get("counts", {}).get("total"), 7)
         self.assertEqual(board["owner"].get("other"), {"total": 1, "running": 1, "done": 0})
         pieces = board.get("plan", {}).get("pieces", [])
@@ -348,7 +348,7 @@ class TonightBoardTests(TonightFixtureCase):
         x9 = next(piece for piece in pieces if piece.get("id") == "X9")
         self.assertIs(x9["planned"], False)
         stage = board["plan"]["stages"][-1]
-        self.assertEqual(stage.get("name"), "Other work")
+        self.assertEqual(stage.get("name"), "Work outside the plan")
         self.assertEqual(stage.get("pieces"), ["X9"])
 
     def test_T_TN_12_plan_names_win_and_other_names_use_work_lines(self):
@@ -590,10 +590,11 @@ class TonightModelAndDocsTests(FactoryTestCase):
         checking = " | ".join(data[2])
         self.assertIn("Never the builder's company", checking)
         self.assertIn("stop and ask the owner", checking)
-        paragraph = ("Today the kit checks your settings and tests that each model answers. "
-                     "It does not choose the model when an agent starts: the session that starts "
-                     "the agent types it. So the split above is on trust until the model picker ships.")
+        # The honest enforcement note: on trust on the hand-run path, chosen by code on the engine path.
+        paragraph = ("On the hand-run path (`factory run --actor ... --model ...`) the session that starts "
+                     "the agent types the model, so the split above is on trust there.")
         self.assertIn(paragraph, section)
+        self.assertIn("On the engine path the model picker chooses.", section)
 
     def test_T_TN_19_docs_cover_finish_fallbacks_and_medium_planning(self):
         """T-TN-19: all three docs carry finish and the outside-fallback rule."""
@@ -627,12 +628,13 @@ class TonightModelAndDocsTests(FactoryTestCase):
         exact = {
             readme: (
                 "Keeps maker and checker apart, and asks a different vendor to review the plan and the final diff.",
-                "Makers cannot change them.",
+                "A test writer writes failing tests, and the orchestrator locks them with `factory lock add` "
+                "before the maker starts.",
                 "Nothing is pushed, published or merged before then.",
             ),
             skill: (
                 "A reviewer from a different vendor than the maker reads the plan.",
-                "Locked tests are read-only for makers.",
+                "Lock the tests before the maker starts.",
                 "Only after GATE B is answered yes.",
             ),
             process: (
@@ -685,7 +687,9 @@ class TonightModelAndDocsTests(FactoryTestCase):
         trust_rules = (
             "1. A model from a different company than the maker reviews the plan, writes the tests, diagnoses stuck pieces and reviews the final change. The settings check refuses a same-company fallback, but the kit does not pick or verify the model that really ran.",
             "2. Maker and checker are never the same session.",
-            "3. Makers cannot change locked tests. `TESTLOCK` is a record, not a lock.",
+            "3. On a build run by hand, the orchestrator locks the tests with `factory lock add` before the "
+            "maker starts. Nothing makes it do so; once a test is locked, a change without `factory lock change` "
+            "is refused by code.",
             "4. Nothing is pushed, published or merged before GATE B.",
             "5. Breakers fire when a piece is stuck. They are computed by the orchestrator, not by the kit.",
             "6. A maker gets a small packet and never the whole plan.",
@@ -710,8 +714,12 @@ class TonightModelAndDocsTests(FactoryTestCase):
         for row in rows:
             self.assertIn("def %s(" % row[1], source,
                           "enforced rule names no real unittest function: " + row[1])
+        # Each [enforced by code] sentence is now matched to a named test one by one in
+        # tests/test_doc_claims.py (issue 3); this older bound counts the rows of both test tables.
+        engine_rows = [line for line in known[known.find("### Rules the engine enforces"):].splitlines()
+                       if line.startswith("| ") and "`" in line]
         tags = sum(path.read_text().count("[enforced by code]") for path in ALL_DOCS)
-        self.assertLessEqual(tags, 4 * len(rows))
+        self.assertLessEqual(tags, 4 * (len(rows) + len(engine_rows)))
 
     @staticmethod
     def untagged_rule_lines(text):
@@ -810,8 +818,9 @@ class TonightSafeTextTests(TonightFixtureCase):
         module = importlib.util.module_from_spec(spec)
         sys.path.insert(0, str(SCRIPTS_DIR))
         self.addCleanup(lambda: sys.path.remove(str(SCRIPTS_DIR)))
-        with mock.patch.dict(os.environ, self.env, clear=False):
-            spec.loader.exec_module(module)
+        with mock.patch.dict(os.environ, self.env, clear=False), \
+                mock.patch.object(sys, "dont_write_bytecode", True):
+            spec.loader.exec_module(module)  # no cache left in the kit's dashboard folder
         return module
 
     def serve_in_thread(self):

@@ -1,9 +1,9 @@
 {
   "roles": {
-    "planner": {"runner": "claude", "model": "fable-5-2", "effort": "medium"},
-    "maker": {"runner": "claude", "model": "opus-5-5",
-              "fallback": [{"runner": "claude", "model": "fable-5-2"}]},
-    "checker": {"runner": "claude", "model": "fable-5-2"}
+    "planner": {"runner": "claude", "model": "claude-fable-5-2", "effort": "medium"},
+    "maker": {"runner": "claude", "model": "claude-opus-5-5",
+              "fallback": [{"runner": "claude", "model": "claude-fable-5-2"}]},
+    "checker": {"runner": "claude", "model": "claude-fable-5-2"}
   },
   "runners": {
     "claude": {"bin": null, "bin_glob": null},
@@ -12,5 +12,7 @@
     "cursor": {"bin": null, "bin_glob": null}
   },
   "notify": {"channels": ["desktop"], "command": null, "connector": null},
-  "private_patterns_file": null
+  "private_patterns_file": null,
+  "release": {"/full/path/to/your/project": {"preflight": [], "steps": [], "smoke": []}},
+  "sandbox": {"mode": "on", "hosts": ["registry.npmjs.org", "pypi.org", "files.pythonhosted.org"]}
 }

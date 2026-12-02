@@ -15,6 +15,8 @@ import time
 import unittest
 from pathlib import Path
 
+from tests_v2 import v3_support
+
 
 TESTS_DIR = Path(__file__).resolve().parent
 KIT_DIR = TESTS_DIR.parent
@@ -56,6 +58,7 @@ class RealDriveCase(unittest.TestCase):
         })
         (self.build / "trace.jsonl").write_text("")
         self.set_control()
+        v3_support.let_stand_ins_write(self.state, self.tmp)
 
     def tearDown(self):
         for process in self._processes:
@@ -129,6 +132,7 @@ class RealDriveCase(unittest.TestCase):
         (self.repo / "GRAPH.yaml").write_text("nodes:\n" + "\n".join(nodes) + "\n")
         self._git("add", "factory.json", "GOALS.md", "GRAPH.yaml")
         self._git("commit", "-q", "-m", "fixture plan")
+        v3_support.waive_plan_goals(self.repo, self.env)  # Factory v3: the owner's waiver, see v3_support
         self.base_commit = self._git("rev-parse", "HEAD").stdout.strip()
 
     def run_factory(self, *args, timeout=15):
@@ -338,7 +342,12 @@ class RealRestartAndStopTests(RealDriveCase):
         b_starts = [line for line in trace
                     if line.get("kind") == "drive_start" and line.get("node") == "B"]
         self.assertGreaterEqual(len(b_starts), 3, trace)
-        self.assertTrue(all(line.get("base") == self.base_commit for line in b_starts), b_starts)
+        # Factory step 2: a copy is brought up to the latest finished work when its piece starts, so
+        # once A is merged B's copy holds A's merge; every start names the copy's real base then.
+        a_merge = [line for line in trace if line.get("kind") == "merge" and line.get("node") == "A"][0]["commit"]
+        self.assertEqual(b_starts[0].get("base"), self.base_commit, b_starts)
+        self.assertTrue(all(line.get("base") in (self.base_commit, a_merge) for line in b_starts), b_starts)
+        self.assertEqual(b_starts[-1].get("base"), a_merge, b_starts)
         b_verdicts = [line for line in trace
                       if line.get("kind") == "verdict" and line.get("node") == "B"]
         self.assertEqual(b_verdicts[-1].get("verdict"), "approved", b_verdicts)

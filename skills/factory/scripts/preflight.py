@@ -7,6 +7,7 @@ adds a new stamped file under <factory home>/preflight/ and one index line.
 """
 
 import argparse
+import importlib
 import json
 import os
 import re
@@ -67,7 +68,11 @@ class _Parser(argparse.ArgumentParser):
 def _parser():
     parser = _Parser(prog="factory preflight", add_help=True,
                      description="Check that the machine is ready for a build.")
-    parser.add_argument("--release", action="store_true", help="also run the release login checks")
+    parser.add_argument("--release", action="store_true", help="also run the release login checks (with "
+                        "--owner-unsandboxed: they run outside Factory's sandbox with your keys)")
+    parser.add_argument("--owner-unsandboxed", dest="owner_unsandboxed", action="store_true",
+                        help="with --release only: you run the release login checks from your machine settings "
+                             "file outside Factory's sandbox")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
     parser.add_argument("--only", action="append", default=[], metavar="NAME")
     parser.add_argument("--skip", action="append", default=[], metavar="NAME")
@@ -89,7 +94,7 @@ def _kill_group(proc):
             pass
 
 
-def _run(argv_or_cmd, limit, cwd=None, shell=False):
+def _run(argv_or_cmd, limit, cwd=None, shell=False, env=None):
     """Run once with stdin closed. Returns dict(state, code, out, err, seconds).
 
     state: ran | missing | timeout
@@ -97,7 +102,7 @@ def _run(argv_or_cmd, limit, cwd=None, shell=False):
     started = time.monotonic()
     try:
         proc = subprocess.Popen(argv_or_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, cwd=cwd, shell=shell,
+                                stderr=subprocess.PIPE, cwd=cwd, shell=shell, env=env,
                                 start_new_session=True, universal_newlines=True,
                                 errors="replace")
     except (OSError, ValueError):
@@ -193,8 +198,23 @@ def _classify_failure(runner, result, limit):
     if _NETWORK_RE.search(text):
         return ("no network",
                 "check the network connection, then run preflight again")
-    return ("unexpected answer",
+    said = _first_line_said(result)
+    return ("unexpected answer" + (' (%s said: "%s")' % (runner, said) if said else ""),
             "run %s by hand and read what it says, then run preflight again" % runner)
+
+
+ERROR_LINE_LIMIT = 200
+
+
+def _first_line_said(result):
+    """The tool's own first line of text, error output first, redacted and cut to about 200 characters."""
+    for source in (result.get("err"), result.get("out")):
+        for line in _ANSI_RE.sub("", source or "").splitlines():
+            line = " ".join(line.split())
+            if line:
+                line = lib.redact(line)
+                return line if len(line) <= ERROR_LINE_LIMIT else line[:ERROR_LINE_LIMIT - 3].rstrip() + "..."
+    return ""
 
 
 def _probe_cloud(cfg, runner, model):
@@ -213,7 +233,31 @@ def _probe_cloud(cfg, runner, model):
             cmd = [program, "run"] + (["-m", model] if model else []) + [PROMPT]
         else:  # cursor: login check only
             cmd = [program, "status"]
-        result = _run(cmd, limit, cwd=workdir)
+        # red team 6, C1: the model probe runs the agent program the way a build does, inside Factory's agent
+        # sandbox with the agent's scrubbed environment, so a pass here means it signs in and answers there
+        sandbox = importlib.import_module("sandbox")
+        if not (os.path.isfile(program) and os.access(program, os.X_OK)):
+            return {"ok": False, "reason": "not installed", "seconds": 0.0, "path": program,
+                    "fix": "install %s, or set runners.%s.bin in the factory settings" % (runner, runner)}
+        env = None
+        agent_tmp = tempfile.mkdtemp(prefix="factory-preflight-tmp-")
+        try:
+            try:
+                box = sandbox.for_agent(cfg, None, workdir, agent_tmp, runner, "the %s probe" % runner)
+            except sandbox.SandboxError as exc:
+                return {"ok": False, "reason": "the sandbox cannot be used", "fix": str(exc),
+                        "seconds": time.monotonic() - started, "path": program}
+            if box is not None:
+                cmd, _had = sandbox.codex_own_sandbox(cmd)
+                cmd = box.wrap(cmd)
+                env = sandbox.agent_env(cfg, runner, agent_tmp, box=box)
+            try:
+                result = _run(cmd, limit, cwd=workdir, env=env)
+            finally:
+                if box is not None:
+                    box.close()  # stops the agent's proxy (red team 8, H2)
+        finally:
+            shutil.rmtree(agent_tmp, ignore_errors=True)
     seconds = time.monotonic() - started
     passed = False
     if result["state"] == "ran" and result["code"] == 0:
@@ -403,10 +447,28 @@ def _bad_setting(cfg):
     return None
 
 
+def _effort_problem(role, entry):
+    """The same effort rule `factory roles check` and `factory run --role` use."""
+    try:
+        import roles as roles_module
+    except ImportError:
+        return None
+    return roles_module.effort_problem(role, entry)
+
+
+def _optional_vendors(cfg):
+    vendors = cfg.get("vendors") if isinstance(cfg.get("vendors"), dict) else {}
+    required = set(vendors.get("required") or [])
+    return set(v for v in (vendors.get("optional") or []) if v not in required)
+
+
 def _model_line(cfg, runner, model, probe):
     klass = _class_words(cfg, runner, model)
     if probe["ok"]:
         return ("PASS", "answered in %s, %s" % (_seconds_words(probe["seconds"]), klass), "")
+    if runner in _optional_vendors(cfg) and probe.get("reason") in ("not installed", "not running"):
+        # an optional tool that is not here is a note; the role line says whether a role is left without a model
+        return ("WARN", "%s (optional), %s" % (probe["reason"], klass), probe["fix"])
     return ("FAIL", "%s, %s" % (probe["reason"], klass), probe["fix"])
 
 
@@ -447,6 +509,10 @@ def build_plan(cfg, release):
         def compute(res):
             main_runner, main_model = models[0]
             main = res[keys[0]]["value"]
+            effort = _effort_problem(role, (cfg.get("roles") or {}).get(role))
+            if effort:
+                return ("FAIL", "the engine cannot start this role: %s" % effort,
+                        'add "effort": "medium" to roles.%s in factory.json' % role)
             if main["ok"]:
                 if _may_keep(cfg, main_runner, main_model):
                     return ("WARN", "%s works, but it may keep what it is sent, so it only gets calls marked non-private"
@@ -470,6 +536,15 @@ def build_plan(cfg, release):
             detail = "no working model for the %s role: %s failed (%s)" % (role, main_model, main["reason"])
             if notes:
                 detail += "; " + "; ".join(notes)
+            missing = []
+            for (runner, _model), key in zip(models, keys):
+                if res[key]["value"].get("reason") in ("not installed", "not running") and runner not in missing:
+                    missing.append(runner)
+            if missing:
+                detail += "; this role needs %s, which %s not installed or not running here" % (
+                    " or ".join(missing), "is" if len(missing) == 1 else "are")
+                return ("FAIL", detail, "install %s, or point roles.%s and its fallbacks at a model you have "
+                        "(REFERENCE.md, Set up your models)" % (" or ".join(missing), role))
             return ("FAIL", detail, main["fix"])
         return keys, compute
 
@@ -499,7 +574,8 @@ def build_plan(cfg, release):
         entries = ((cfg.get("release") or {}).get("preflight")) or []
         if not entries:
             checks.append(Check("release", [], lambda res: ("WARN", "no release checks configured",
-                                                              "add release.preflight entries to factory.json")))
+                                                              "add release.preflight entries for this project "
+                                                              "folder to your machine settings file")))
         for index, entry in enumerate(entries):
             name = str(entry.get("name") or "step %d" % (index + 1))
             key = local_task(("local", "release", index), (lambda e=entry: _check_release(cfg, e)))
@@ -612,7 +688,7 @@ def _write_result(payload):
     return folder / name
 
 
-def _log_span(build, started_epoch, ok, summary):
+def _log_span(build, started_epoch, ok, summary, owner_run=False):
     end = lib.now_epoch()
     fields = {
         "kind": "command", "actor": "orchestrator", "node": "preflight",
@@ -621,6 +697,10 @@ def _log_span(build, started_epoch, ok, summary):
         "duration_s": max(0, int(round(end - started_epoch))),
         "cmd": "factory preflight", "notes": summary,
     }
+    if owner_run:
+        # red team 7, C4: the release login checks ran outside the sandbox at the owner's request; never evidence
+        fields.update({"cmd": "factory preflight --release --owner-unsandboxed", "step": "release.preflight",
+                       "unsafe": "owner-run", "evidence": False, "sandbox": "owner-run outside"})
     if not ok:
         fields["failure_class"] = "env-tooling"
     lib.append(build.dir, fields)
@@ -635,6 +715,17 @@ def main(argv):
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else 0
 
+    if args.release and not args.owner_unsandboxed:
+        # red team 7, C4: release login checks run outside Factory's sandbox with your keys, like release steps
+        sys.stderr.write("factory: preflight: the release login checks run outside Factory's sandbox with your own "
+                         "keys and network, so Factory runs them only when you ask for that yourself: factory "
+                         "preflight --release --owner-unsandboxed. They come only from your machine settings file, "
+                         "never from the project's factory.json.\n")
+        return lib.EXIT.USAGE
+    if args.owner_unsandboxed and not args.release:
+        sys.stderr.write("factory: preflight: --owner-unsandboxed goes only with --release\n")
+        return lib.EXIT.USAGE
+
     started = lib.now_epoch()
     try:
         cfg, settings_from, settings_warnings = lib.load_config_full(Path(os.getcwd()))
@@ -647,6 +738,10 @@ def main(argv):
         sys.stderr.write("factory: preflight: the setting %s is not valid: %s\n" % bad)
         return lib.EXIT.USAGE
 
+    if args.release:
+        for warning in settings_warnings:
+            if warning.startswith('factory.json: "release" was ignored'):
+                sys.stderr.write("factory: preflight: %s\n" % warning)
     checks, tasks = build_plan(cfg, args.release)
     known = [c.name for c in checks]
     for token in list(args.only) + list(args.skip):
@@ -722,15 +817,22 @@ def main(argv):
         out.append("")
         out.append(CREDIT_LINE)
         out.append(summary)
-        seen = []
-        fixed = [r for r in rows if r["result"] in ("FAIL", "WARN") and (r["fix"] or r["result"] == "FAIL")]
-        fixed.sort(key=lambda r: r["result"] != "FAIL")
-        for row in fixed:
-            fix = row["fix"] or "see the line above"
-            if fix not in [f for _n, f in seen]:
-                seen.append((row["name"], fix))
+        # Only failures are numbered problems. A warning (an optional tool that is missing, a fallback
+        # in use) is a note: it never makes the build not ready.
+        seen, notes = [], []
+        for row in rows:
+            if row["result"] == "FAIL":
+                fix = row["fix"] or "see the line above"
+                if fix not in [f for _n, f in seen]:
+                    seen.append((row["name"], fix))
+            elif row["result"] == "WARN" and row["fix"] and row["fix"] not in [f for _n, f in notes]:
+                notes.append((row["name"], row["fix"]))
         for number, (name, fix) in enumerate(seen, 1):
             out.append("%d. %s: %s" % (number, name, fix))
+        if notes:
+            out.append("Notes (not problems; nothing here stops a build):")
+            for name, fix in notes:
+                out.append("- %s: %s" % (name, fix))
     sys.stdout.write("\n".join(out) + "\n")
     sys.stdout.flush()
 
@@ -744,7 +846,8 @@ def main(argv):
         build = None
     if build is not None:
         try:
-            _log_span(build, started, ok, summary)
+            _log_span(build, started, ok, summary, owner_run=bool(args.release and any(
+                row["name"].startswith("release:") for row in rows)))
         except lib.FactoryError as exc:
             sys.stderr.write(exc.line() + "\n")
     return lib.EXIT.OK if ok else lib.EXIT.NO

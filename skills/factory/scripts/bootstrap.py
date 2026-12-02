@@ -13,6 +13,7 @@ fact) when one of the facts (a) to (h) does not hold. Python 3.9, standard libra
 import argparse
 import ast
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -80,6 +81,7 @@ def _items(raw):
 def read_nodes(text):
     nodes, current = {}, None
     in_nodes = False
+    text = importlib.import_module("sched").normalize_lists(text)  # dash-per-line lists too
     for raw in text.splitlines():
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
@@ -159,20 +161,43 @@ def read_results(output):
     return passed, failed
 
 
-def _run_shell(command, cwd, limit):
-    process = subprocess.Popen(command, shell=True, cwd=str(cwd), stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               start_new_session=True)
+def _short_env(build_dir, extra=None):
+    """(folders, environment) for a project command: the contract runner's short environment with a fresh
+    HOME and TMPDIR outside the build folder, never the owner's whole environment (red team 4, item 4)."""
+    copies = importlib.import_module("copies")
+    folders = copies.command_folder(build_dir, prefix="factory-hand-")
+    return folders, copies.project_env(folders, extra)
+
+
+def _run_shell(command, cwd, limit, build_dir=None, cfg=None):
+    copies = importlib.import_module("copies")
+    folders = copies.command_folder(build_dir, prefix="factory-hand-")
+    box = None
     try:
-        out, _err = process.communicate(timeout=limit)
-        return process.returncode, out.decode("utf-8", "replace")
-    except subprocess.TimeoutExpired:
+        # inside Factory's sandbox when it is on (sandbox.py); refused in plain words when it cannot be used
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        out, _err = process.communicate()
-        return 124, out.decode("utf-8", "replace") + "\n(the check ran over %d seconds and was stopped)" % limit
+            args, shell, env, box = copies.boxed(command, str(cwd), folders, build_dir,
+                                                 cfg if cfg is not None else lib.load_config(Path(cwd))[0],
+                                                 what="the piece's check")
+        except importlib.import_module("sandbox").SandboxError as exc:
+            return 126, "Factory refused to run the piece's check: %s\n" % exc
+        process = subprocess.Popen(args, shell=shell, cwd=str(cwd), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   start_new_session=True, env=env)
+        try:
+            out, _err = process.communicate(timeout=limit)
+            return process.returncode, out.decode("utf-8", "replace")
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            out, _err = process.communicate()
+            return 124, out.decode("utf-8", "replace") + "\n(the check ran over %d seconds and was stopped)" % limit
+    finally:
+        if box is not None:
+            box.close()
+        copies.drop_folder(folders)
 
 
 def cmd_run_check(argv):
@@ -193,7 +218,7 @@ def cmd_run_check(argv):
     if not node["check_cmd"]:
         raise lib.FactoryError(lib.EXIT.MISSING, "factory: bootstrap: piece %s has no check_cmd" % args.piece,
                                "piece without check_cmd")
-    code, output = _run_shell(node["check_cmd"], cwd, 1800)
+    code, output = _run_shell(node["check_cmd"], cwd, 1800, build.dir)
     passed, failed = read_results(output)
     wanted = set(node["criteria"])
     if wanted:
@@ -498,14 +523,33 @@ def _copy_repo(repo, dest, omit=()):
 
 
 def _run(cmd, cwd):
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-    env.pop("FACTORY_TEST_LIMIT_S", None)
+    """Run the repository's own code (bin/test, the engine tests) for the tests-first check: inside Factory's
+    sandbox with the short environment, like every project command (red team 6, C1). It may write only its
+    copy and its own temporary folder, never the Factory home or a build, and reach no network."""
+    copies = importlib.import_module("copies")
+    sandbox = importlib.import_module("sandbox")
     try:
-        done = subprocess.run(cmd, cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              universal_newlines=True, timeout=RUN_LIMIT_S)
-    except subprocess.TimeoutExpired:
-        return 124, "timed out after %d seconds" % RUN_LIMIT_S
-    return done.returncode, done.stdout or ""
+        cfg = lib.lenient_config(Path(os.getcwd()))
+    except Exception:
+        cfg = {}
+    folders = copies.command_folder(None, prefix="factory-g05-")
+    box = None
+    try:
+        try:
+            args, shell, env, box = copies.boxed(list(cmd), str(cwd), folders, None, cfg,
+                                                 {"PYTHONDONTWRITEBYTECODE": "1"}, "the engine tests")
+        except sandbox.SandboxError as exc:
+            return 126, str(exc)
+        try:
+            done = subprocess.run(args, shell=shell, cwd=str(cwd), env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, universal_newlines=True, timeout=RUN_LIMIT_S)
+        except subprocess.TimeoutExpired:
+            return 124, "timed out after %d seconds" % RUN_LIMIT_S
+        return done.returncode, done.stdout or ""
+    finally:
+        if box is not None:
+            box.close()
+        copies.drop_folder(folders)
 
 
 RUNNER = """import sys, unittest

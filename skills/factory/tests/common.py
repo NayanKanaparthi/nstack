@@ -40,6 +40,29 @@ def write_jsonl(path, values):
     Path(path).write_text("".join(json.dumps(value, sort_keys=True) + "\n" for value in values))
 
 
+def contract_for(goal):
+    """A whole acceptance contract for one goal (Factory v3): `factory new --from-graph` needs
+    CONTRACTS.json next to GRAPH.yaml. Plans without criteria get an empty list."""
+    return {
+        "goal": goal, "version": 1,
+        "claim": "The fixture behaviour for %s gives the exact expected words." % goal,
+        "not_claimed": "Anything else.",
+        "subject": {"kind": "cli", "services": []},
+        "start_state": {"note": "A fresh copy of the fixture project."},
+        "action": {"check_cmd": "python3 -m unittest -q", "fresh_input": False,
+                   "fresh_input_note": "The fixture has fixed words."},
+        "expect": {"must": ["The exact expected words for %s" % goal], "must_not": []},
+        "judge": {"how": "Exact words compared with the expected words.", "repeats": 2},
+        "faults": {"code_break": "fail", "wrong_reply": "n/a", "unavailable": "n/a", "unrelated": "pass",
+                   "faults_note": "No outside service."},
+        "evidence": {}, "kind_of_review": None,
+    }
+
+
+def write_contracts(folder, goals=()):
+    write_json(Path(folder) / "CONTRACTS.json", {"version": 1, "contracts": [contract_for(g) for g in goals]})
+
+
 def tree_snapshot(root):
     root = Path(root)
     return {
@@ -62,6 +85,13 @@ def board_strings(value, key=""):
     elif isinstance(value, str) and (
             key.endswith("_label") or key in {"question", "recommend", "text", "warnings"}):
         yield value
+
+
+def SANDBOX_TEST_SETTINGS(folder):
+    """Machine settings for a test: the sandbox stays on, and sandboxed commands may also write `folder`.
+    Agents start with a scrubbed environment (red team 6, H5); the test's stand-in programs keep the names
+    they are set up with (STUB_..., FAKE_..., SPY_..., FX_...), as an owner would list a name in agent_env."""
+    return {"sandbox": {"mode": "on", "write": [str(folder)], "agent_env": ["STUB_*", "FAKE_*", "SPY_*", "FX_*"]}}
 
 
 class FactoryTestCase(unittest.TestCase):
@@ -91,6 +121,12 @@ class FactoryTestCase(unittest.TestCase):
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    def let_stand_ins_write(self):
+        """Factory's sandbox is on (macOS): the stand-in programs a test runs keep their notes in the test's own
+        folder, so the owner's machine settings let sandboxed commands write there. The Factory home and the
+        build folders inside it stay closed to them (tests_v2/test_v3_sandbox.py checks that)."""
+        (self.factory_home / "config.json").write_text(json.dumps(SANDBOX_TEST_SETTINGS(self.tmp)) + "\n")
 
     def require_module(self, name):
         """Import a planned module, failing clearly while implementation is absent."""

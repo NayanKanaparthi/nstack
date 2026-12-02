@@ -7,7 +7,19 @@ import sys
 import time
 
 
-table = json.loads(open(os.environ["FAKE_TABLE"], encoding="utf-8").read())
+# Eval commands run in Factory's short environment (red team 6, C1), so the test's own settings come in a
+# file in the project folder (the test writes it) instead of the owner's environment.
+try:
+    FAKE_ENV = json.loads(open("fake_env.json", encoding="utf-8").read())
+except OSError:
+    FAKE_ENV = {}
+
+
+def setting(name):
+    return os.environ.get(name) or FAKE_ENV.get(name)
+
+
+table = json.loads(open(setting("FAKE_TABLE"), encoding="utf-8").read())
 example_id = os.environ.get("FACTORY_EVAL_ID", "")
 entry = table.get(example_id)
 if entry is None:
@@ -18,8 +30,8 @@ if entry.get("pidfile"):
     open(entry["pidfile"], "w", encoding="utf-8").write(str(os.getpid()))
 
 stdin_text = "" if entry.get("no_stdin") else sys.stdin.read()
-if os.environ.get("FAKE_LOG"):
-    with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as stream:
+if setting("FAKE_LOG"):
+    with open(setting("FAKE_LOG"), "a", encoding="utf-8") as stream:
         stream.write(json.dumps({
             "id": example_id,
             "stdin": stdin_text,

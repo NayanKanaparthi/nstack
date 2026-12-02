@@ -18,13 +18,16 @@ import argparse
 import codecs
 import contextlib
 import fcntl
+import importlib
 import io
 import json
 import os
+import shutil
 import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -67,6 +70,17 @@ def _parser(prog):
 
 def _fail(code, message, reason=None):
     raise lib.FactoryError(code, "factory: " + message, reason)
+
+
+def _locks_hold(build, before):
+    """Refuse to go on when a test locked on the hand path changed without factory lock change (issue 16)."""
+    try:
+        lock = importlib.import_module("lock")
+    except ImportError:
+        return
+    text = lock.refusal(build.dir, before)
+    if text:
+        _fail(lib.EXIT.NO, text, "a locked test changed")
 
 
 def _config():
@@ -254,10 +268,27 @@ def _stop_group(process, grace):
         pass
 
 
+# Terminal control codes a model's command line tool may print (colours, cursor moves, the spinner
+# ollama draws while it thinks). They are not words: they are taken out before anything is stored or shown.
+_TERMINAL_CODES_RE = re.compile(
+    "\x1b\\[[0-?]*[ -/]*[@-~]"           # CSI: colours, cursor moves, show and hide cursor
+    "|\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)"  # OSC: window titles, links
+    "|\x1b[@-Z\\\\-_]"                 # other two-character escapes
+    "|\\[\\?[0-9;]+[hl]"                 # a cursor code whose escape character was already lost
+    "|[\u2800-\u28ff]"                  # braille spinner frames
+    "|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # other control characters (tabs and line ends stay)
+
+
+def strip_terminal_codes(text):
+    """Text without terminal control codes (ANSI sequences, spinner frames, stray control characters)."""
+    return _TERMINAL_CODES_RE.sub("", text) if isinstance(text, str) and text else (text or "")
+
+
 class _Capture(object):
     """Streams a program's output to its file and to the caller, keeping a bounded tail."""
 
-    def __init__(self, stream, out_path, echo=True):
+    def __init__(self, stream, out_path, echo=True, strip_codes=False):
+        self.strip_codes = strip_codes
         self.stream = stream
         self.out = open(str(out_path), "a", encoding="utf-8")
         self.chars = 0
@@ -266,6 +297,9 @@ class _Capture(object):
         self.thread = threading.Thread(target=self._pump)
         self.thread.daemon = True
         self.thread.start()
+
+    def _clean(self, text):
+        return strip_terminal_codes(text) if self.strip_codes else text
 
     def _emit(self, text):
         """Write text that has already been through factorylib.redact."""
@@ -372,10 +406,10 @@ class _Capture(object):
                 held += text
                 ends = max(held.rfind("\n", start), held.rfind("\r", start)) + 1
                 if ends and not self._open(held[:ends]):
-                    self._emit(lib.redact(held[:ends]))
+                    self._emit(lib.redact(self._clean(held[:ends])))
                     held = held[ends:]
                 if done:
-                    self._emit(lib.redact(held))
+                    self._emit(lib.redact(self._clean(held)))
                 elif len(held) > self._CAP:
                     skipped, sig, held = len(held.encode("utf-8")), self._sig(held), ""
         except (OSError, ValueError):
@@ -515,13 +549,47 @@ def _execute(build, spec, finalize=None):
     if kind == "agent_call":
         start_fields["pid"] = os.getpid()
         start_fields["session"] = uuid.uuid4().hex
+    sandbox = importlib.import_module("sandbox")
+    if kind == "agent_call" or spec.get("project_env"):
+        start_fields["sandbox"] = "on" if sandbox.is_on(cfg) else "off"
+    if spec.get("owner_unsandboxed"):
+        start_fields["sandbox"] = "owner-run outside"
     if kind == "agent_call" and os.environ.get("FACTORY_STARTED_BY"):
         start_fields["started_by"] = os.environ["FACTORY_STARTED_BY"]
     if kind == "agent_call" and str(os.environ.get("FACTORY_ROUND") or "").isdigit():
         start_fields["round"] = int(os.environ["FACTORY_ROUND"])  # set by the driver: the round of this launch
     start_fields.update(spec.get("extra") or {})
     input_text = spec.get("input_text")
+    # A builder call gets its own private ports (sandbox.reserve_builder_ports, FACTORY_BUILDER_PORTS) to start the
+    # app it builds and try it; only its own sandbox may listen on them or reach them. Nothing seen there is
+    # evidence: Factory's own contract runs stay the only proof. Recorded on the call's start line.
+    builder_ports = []
+    is_builder = (kind == "agent_call" and spec.get("actor") in sandbox.BUILDER_ACTORS
+                  and not (spec.get("extra") or {}).get("text_only") and not (spec.get("extra") or {}).get("research"))
+    if is_builder:
+        try:
+            builder_ports = sandbox.reserve_builder_ports(lib.runs_root(), spec.get("call") or spec["actor"])
+        except sandbox.SandboxError as exc:
+            _fail(lib.EXIT.NO, str(exc), "no private ports for the builder")
+        start_fields["builder_ports"] = builder_ports
 
+    # red team 12, M1: a port that anything still holds when the call ends is never given back; it stays reserved
+    # with the reason (sandbox.release_builder_ports), filled in by the leftover stop below
+    ports_kept = {}
+    try:
+        return _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fields, input_text, sandbox,
+                                 builder_ports, is_builder, ports_kept)
+    finally:
+        if builder_ports:
+            try:
+                sandbox.release_builder_ports(lib.runs_root(), builder_ports, kept=ports_kept,
+                                              call=spec.get("call") or spec["actor"])
+            except (OSError, sandbox.SandboxError) as exc:  # they stay held: a later reservation takes them back
+                _stderr("factory: the builder's private ports could not be given back (%s)" % exc)
+
+
+def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fields, input_text, sandbox,
+                      builder_ports, is_builder, ports_kept):
     with lib.transaction(build.dir) as tx:
         gate = spec.get("release_gate")
         if gate:
@@ -567,26 +635,75 @@ def _execute(build, spec, finalize=None):
             pass
 
     process = None
+    stopped = None
+    launched_at = time.time()
     capture = None
     timed_out = False
     interrupted = None
     launch_error = None
     code = None
+    folders = None
+    box = None
+    agent_tmp = None
     try:
         try:
             feed = input_text is not None and not spec.get("input_as_arg")
             command = spec["shell"] if spec.get("shell") is not None else (
                 argv + [input_text] if spec.get("input_as_arg") and input_text is not None else argv)
+            shell = spec.get("shell") is not None
+            env = None
+            if spec.get("project_env"):
+                # the project's tests get the contract runner's short environment with a fresh HOME and
+                # TMPDIR outside the build folder, never the owner's whole environment (red team 4, item 4),
+                # inside Factory's sandbox when it is on
+                copies = importlib.import_module("copies")
+                folders = copies.command_folder(build.dir, prefix="factory-step-")
+                command, shell, env, box = copies.boxed(command, spec.get("cwd") or os.getcwd(), folders,
+                                                        build.dir, cfg, what="the project's tests")
+            elif kind == "agent_call" and sandbox.is_on(cfg):
+                # every agent runs inside Factory's sandbox: it cannot read or change the Factory home or the
+                # build folder (the record, its key, the outbox), key files or private folders, and writes only
+                # in the folder it works in and its own temporary folder (sandbox.for_agent)
+                if not shell:
+                    # sandbox-exec would start a missing program and fail with its own exit 71: say "not found"
+                    first = str(command[0]) if command else ""
+                    where = os.path.join(spec.get("cwd") or os.getcwd(), first)
+                    found = (os.path.isfile(where) and os.access(where, os.X_OK)) if os.sep in first else bool(
+                        shutil.which(first))
+                    if not found:
+                        raise FileNotFoundError(first)
+                agent_tmp = tempfile.mkdtemp(prefix="factory-agent-")
+                program = sandbox.program_name(argv, spec.get("runner"))
+                box = sandbox.for_agent(cfg, build.dir, os.path.realpath(spec.get("cwd") or os.getcwd()),
+                                        agent_tmp, program, "the agent %s" % (spec.get("call") or spec["actor"]),
+                                        builder_ports=builder_ports)
+                if not shell:
+                    command, had = sandbox.codex_own_sandbox(command)
+                    if had:
+                        _stderr("factory: codex's own sandbox (%s) cannot start inside Factory's sandbox on macOS, so "
+                                "this codex call runs with danger-full-access inside Factory's sandbox" % had)
+                command = box.wrap_command(command) if shell else box.wrap(command)
+                shell = False
+                # red team 6, H5: a scrubbed environment, never the owner's keys or agent sockets
+                # red team 8, H2: and only the proxy its sandbox lets it reach (Factory's agent proxy, or the owner's)
+                env = sandbox.agent_env(cfg, program, agent_tmp, box=box)
+            elif builder_ports:
+                # the sandbox is off: the ports are only held for this call, not private to it
+                env = dict(os.environ, FACTORY_BUILDER_PORTS=",".join(str(p) for p in builder_ports))
+            launched_at = time.time()
             process = subprocess.Popen(
-                command, shell=spec.get("shell") is not None, cwd=spec.get("cwd"),
+                command, shell=shell, cwd=spec.get("cwd"), env=env,
                 stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        except sandbox.SandboxError as exc:
+            launch_error = (str(exc), 126)
         except FileNotFoundError:
             launch_error = ("program not found: %s" % argv[0], 127)
         except OSError as exc:
             launch_error = ("program could not be started: %s" % (exc.strerror or exc), 126)
         if process is not None:
-            capture = _Capture(process.stdout, out_path, echo=not spec.get("quiet"))
+            capture = _Capture(process.stdout, out_path, echo=not spec.get("quiet"),
+                               strip_codes=kind == "agent_call")
             if feed:
                 writer = threading.Thread(target=_feed, args=(process.stdin, input_text.encode("utf-8")))
                 writer.daemon = True
@@ -612,6 +729,27 @@ def _execute(build, spec, finalize=None):
                 capture.finish(process)
     finally:
         state["armed"] = False
+        if is_builder and process is not None:
+            # whatever the builder started (its app on its private ports, a watcher) is stopped now, by process id:
+            # its process group, then (red team 12, M1) every process working in or holding a file in its copy or its
+            # temporary folder, or holding one of its private ports, that started after the call did
+            try:
+                stopped = sandbox.stop_builder_leftovers(
+                    process.pid, [os.path.realpath(spec.get("cwd") or os.getcwd()), agent_tmp], launched_at,
+                    sandboxed_only=box is not None, ports=builder_ports)
+            except Exception as exc:  # never give a port back, or call the copy clean, without the scan
+                stopped = {"found": [], "left": [], "kept": {p: "the leftover scan failed" for p in builder_ports},
+                           "problem": "the leftover scan failed (%s)" % type(exc).__name__, "clean": False}
+            ports_kept.update(stopped.get("kept") or {})
+            stopped["copy"] = os.path.realpath(spec.get("cwd") or os.getcwd())
+            stopped["since"] = launched_at
+            stopped["sandboxed"] = box is not None
+        if box is not None:
+            box.close()
+        if folders is not None:
+            importlib.import_module("copies").drop_folder(folders)
+        if agent_tmp is not None:
+            shutil.rmtree(agent_tmp, ignore_errors=True)
         for signum, handler in saved.items():
             try:
                 signal.signal(signum, handler)
@@ -665,6 +803,24 @@ def _execute(build, spec, finalize=None):
         fields["span_id"] = span_id
         if kind == "agent_call":
             fields["pid"] = os.getpid()  # every call line carries the process to stop
+            if builder_ports:
+                fields["builder_ports"] = builder_ports
+            if stopped is not None:
+                kept = {str(k): v for k, v in sorted((stopped.get("kept") or {}).items())}
+                fields["builder_left_running"] = {
+                    "stopped": stopped["found"], "left": stopped["left"], "problem": stopped["problem"],
+                    "ports_kept": kept, "clean": bool(stopped.get("clean")), "copy": stopped.get("copy"),
+                    "since": stopped.get("since"), "sandboxed": stopped.get("sandboxed")}
+                if not stopped.get("clean"):
+                    why = "; ".join(x for x in (
+                        stopped["problem"],
+                        "still running: %s" % ", ".join(str(p) for p in stopped["left"]) if stopped["left"] else None,
+                        "ports kept reserved: %s" % ", ".join("%s (%s)" % (k, v) for k, v in kept.items())
+                        if kept else None) if x)
+                    fields["builder_left_running"]["why"] = (
+                        "what the builder left running could not all be found or stopped (%s), so its copy is not "
+                        "used for the round's merge until it is clean" % why)
+                    _stderr("factory: " + fields["builder_left_running"]["why"])
             for name, value in (("node", spec.get("node")), ("started_by", start_fields.get("started_by"))):
                 if value is not None:
                     fields[name] = value
@@ -683,6 +839,53 @@ def _execute(build, spec, finalize=None):
 # ---------------------------------------------------------------------------
 # factory run
 # ---------------------------------------------------------------------------
+
+# builder calls whose leftovers were found gone by the merge guard: (build folder, span id)
+_LEFTOVERS_CLEAN = set()
+
+
+def builder_leftover_problem(build_dir, piece):
+    """The merge guard for what a builder left running (red team 12, M1): None when every builder call of `piece`
+    ended clean (its closing line's `builder_left_running.clean`), else looks again, by process id, for what that
+    call left running in its copy or on the ports still kept for it (sandbox.stop_builder_leftovers, only
+    processes that started after that call began) and stops it; once nothing is left, its kept ports are given
+    back and None is returned. Otherwise a plain reason: the copy is not used for the round's merge until it is
+    clean."""
+    sandbox = importlib.import_module("sandbox")
+    for line in lib._trusted_lines(build_dir):
+        info = line.get("builder_left_running")
+        if line.get("kind") != "agent_call" or line.get("node") != piece or not isinstance(info, dict) \
+                or info.get("clean") is not False:
+            continue
+        key = (str(build_dir), line.get("span_id"))
+        if key in _LEFTOVERS_CLEAN:
+            continue
+        call = line.get("call") or line.get("actor")
+        try:
+            kept = sandbox.kept_builder_ports(call)
+        except sandbox.SandboxError as exc:
+            return "the builder call %s may have left something running, and Factory could not read its port " \
+                   "book (%s), so its copy is not merged until that is clear" % (call, exc)
+        since = info.get("since")
+        copy = info.get("copy")
+        if not isinstance(since, (int, float)) or not isinstance(copy, str):
+            return ("the builder call %s left something running that Factory could not stop, so its copy is not "
+                    "merged; stop it and start the piece again" % call)
+        found = sandbox.stop_builder_leftovers(None, [copy], since, sandboxed_only=info.get("sandboxed") is not False,
+                                               ports=sorted(kept))
+        if not found["clean"]:
+            parts = [x for x in (
+                found["problem"],
+                "still running: process %s" % ", ".join(str(p) for p in found["left"]) if found["left"] else None,
+                "ports kept: %s" % ", ".join("%s (%s)" % (k, v) for k, v in sorted(found["kept"].items()))
+                if found["kept"] else None) if x]
+            return ("the builder call %s left something running that Factory could not stop (%s), so its copy is "
+                    "not used for the merge until it is clean" % (call, "; ".join(parts)))
+        if kept:
+            sandbox.release_builder_ports(None, sorted(kept), call=call)
+        _LEFTOVERS_CLEAN.add(key)
+    return None
+
 
 def _may_keep_data(cfg, runner, model):
     """True when a call may be kept by its vendor (SPEC 2, data rule)."""
@@ -888,6 +1091,8 @@ def cmd_run(argv):
         _fail(lib.EXIT.USAGE, "--input-as-arg needs --input <prompt file>", "--input-as-arg without input")
     timeout = _positive_timeout(args.timeout)
     build = lib.select_build(args)
+    if args.kind == "agent_call" and args.actor == "checker":
+        _locks_hold(build, "sent to the checker")
     cfg = _config()
     _refuse_restricted_legacy_model(cfg, args.model)
     if args.kind == "agent_call":
@@ -904,6 +1109,9 @@ def cmd_run(argv):
         "runner": args.runner, "argv": program, "input_text": input_text,
         "input_as_arg": args.input_as_arg, "timeout": timeout, "cwd": args.cwd, "extra": extra,
         "group": args.group, "plain": args.plain, "plain_file": args.plain_file,
+        # red team 6, C1: a project command started with `factory run --kind command` runs in the project
+        # sandbox with the short environment, like every project command
+        "project_env": args.kind == "command",
         "next_step": args.next_step})
 
 
@@ -981,18 +1189,22 @@ def cmd_step(argv):
     p.add_argument("--plain")
     p.add_argument("--next-step", dest="next_step")
     p.add_argument("--build")
+    p.add_argument("--owner-unsandboxed", dest="owner_unsandboxed", action="store_true",
+                   help="for release steps only: the owner runs this release command outside Factory's sandbox")
     args = p.parse_args(list(argv))
     cwd = Path(os.getcwd())
     if not (cwd / "factory.json").is_file():
         _fail(lib.EXIT.MISSING, "this folder has no factory.json, so there are no project steps. "
               "Run 'factory init' in the project folder.", "no factory.json here")
-    cfg = _config()
+    cfg, _sources, warnings = lib.load_config_full(cwd)
     entries = _step_entries(cfg)
     entry = entries.get(args.name)
     if entry is None:
         known = ", ".join(sorted(entries)) or "none are set in factory.json"
-        _fail(lib.EXIT.USAGE, "this project has no step called \"%s\". Steps that exist: %s"
-              % (args.name, known), "unknown step name")
+        ignored = [w for w in warnings if w.startswith('factory.json: "release" was ignored')]
+        _fail(lib.EXIT.USAGE, "this project has no step called \"%s\". Steps that exist: %s%s"
+              % (args.name, known, (". " + ignored[0]) if ignored and args.name.startswith("release.") else ""),
+              "unknown step name")
     command = entry.get("cmd")
     if not isinstance(command, str) or not command.strip():
         _fail(lib.EXIT.USAGE, "the step \"%s\" has no command in factory.json" % args.name,
@@ -1003,6 +1215,19 @@ def cmd_step(argv):
               "step has no time limit")
     finalize = _eval_finalizer(entry) if args.name.startswith("evals.") else None
     build = lib.select_build(args)
+    if args.name.startswith("tests."):
+        _locks_hold(build, "run")
+    release = args.name.startswith("release.")
+    if release and not args.owner_unsandboxed:
+        # red team 6, C1: release commands need the owner's keys and network, so they run outside Factory's
+        # sandbox, only when the owner says so; they are owner-run unsafe actions and never evidence
+        _fail(lib.EXIT.USAGE, "the release step \"%s\" runs outside Factory's sandbox with your own keys and "
+              "network, so Factory runs it only when you ask for that yourself: factory step %s "
+              "--owner-unsandboxed. Its result is never used as evidence that the work is right."
+              % (args.name, args.name), "release steps need --owner-unsandboxed")
+    if not release and args.owner_unsandboxed:
+        _fail(lib.EXIT.USAGE, "--owner-unsandboxed is only for release steps; \"%s\" always runs inside "
+              "Factory's sandbox" % args.name, "--owner-unsandboxed is only for release steps")
     release_gate = None
     if args.name.startswith("release.steps."):
         work_id = entry.get("work_id")
@@ -1011,6 +1236,11 @@ def cmd_step(argv):
     return _execute(build, {
         "release_gate": release_gate,
         "kind": "command", "actor": "orchestrator", "step": args.name, "shell": command,
+        # red team 6, C1: every project step (tests, eval measures) runs in the short environment inside
+        # Factory's sandbox; only a release step, with the owner's flag, runs outside it
+        "project_env": not release,
+        "owner_unsandboxed": release,
+        "extra": {"unsafe": "owner-run", "evidence": False} if release else None,
         "timeout": float(timeout), "cwd": str(cwd), "next_step": args.next_step,
         "plain": args.plain if args.plain is not None else (
             entry.get("plain") if isinstance(entry.get("plain"), str) else None)}, finalize)
@@ -1214,6 +1444,7 @@ def _gate_open(args):
               % (len(args.question), QUESTION_LIMIT), "gate question is too long")
     file_text = _read_prompt(args.file, "--file") if args.file else None
     build = lib.select_build(args)
+    _locks_hold(build, "asked")
     cfg = _config()
     question = lib.redact(args.question.strip())
     recommend = lib.redact(args.recommend.strip())
@@ -1428,13 +1659,30 @@ def _summary_prompt(role, piece_name, span, note, rejected, before, after, rules
 
 
 def _reply_text(raw):
-    text = lib.plain_clean(" ".join((raw or "").split()))
+    text = lib.plain_clean(" ".join(strip_terminal_codes(raw or "").split()))
     text = re.sub(r"(?i)^plain\s*:\s*", "", text).strip().strip("\"'“”").strip()
     return " ".join(lib.plain_sentences(text)[:3])
 
 
 def _summary_argv(cfg, role):
     runner, model = role.get("runner"), role.get("model")
+    runners = cfg.get("runners") if isinstance(cfg.get("runners"), dict) else {}
+    entry = runners.get(runner) if isinstance(runners.get(runner), dict) else {}
+    # A runner the engine launches through its own command (for example a wrapper script) is used the
+    # same way here: the text-only command when there is one, the prompt on standard input, no tools.
+    cmd = entry.get("text_only_cmd") if isinstance(entry.get("text_only_cmd"), list) and entry.get("text_only_cmd") \
+        else entry.get("cmd")
+    if isinstance(cmd, list) and cmd:
+        argv = [str(part).replace("{model}", str(model or "")).replace("{effort}", str(role.get("effort") or "low"))
+                for part in cmd]
+        found = argv[0] if os.path.isabs(argv[0]) and os.access(argv[0], os.X_OK) else shutil.which(argv[0])
+        if not found:
+            _fail(lib.EXIT.MISSING, "the %s program for the summaries role was not found on this machine" % runner,
+                  "summaries runner not found")
+        if ("claude" in str(runner).lower() or "claude" in os.path.basename(argv[0]).lower()) \
+                and "--tools" not in argv:
+            argv += ["--tools", ""]
+        return argv, False
     program = lib.find_runner(cfg, runner)
     if not program:
         _fail(lib.EXIT.MISSING, "the %s program for the summaries role was not found on this machine" % runner,
@@ -1448,6 +1696,47 @@ def _summary_argv(cfg, role):
     if runner == "opencode":
         return [program, "run"] + (["-m", model] if model else []), True
     return [program, "-p"] + (["--model", model] if model else []), True
+
+
+SUMMARY_LIMIT_S = 60.0     # the default time limit of one summary call
+SUMMARY_GRACE_S = 30.0     # time on top of the limit before the kit closes a summary call itself
+
+
+def close_overdue_summaries(build_dir, now_epoch=None):
+    """Close every summary call still open past its time limit as timed out. Returns the closed ids.
+
+    The summary writer runs in the background. If its program was cut off (a closed terminal, a
+    stopped driver) its call would stay open forever; this writes the ending it never wrote."""
+    try:
+        spans = lib.read_build(build_dir)["spans"]
+    except Exception:
+        return []
+    now_value = lib.now_epoch() if now_epoch is None else now_epoch
+    closed = []
+    for span in spans:
+        if span.get("actor") != "summaries" or span.get("status") != "running":
+            continue
+        started = lib.to_epoch(span.get("start"))
+        limit = span.get("limit_s")
+        limit = float(limit) if lib._is_number(limit) and limit > 0 else SUMMARY_LIMIT_S
+        if started is None or now_value - started <= limit + SUMMARY_GRACE_S:
+            continue
+        fields = {"kind": span.get("kind") or "agent_call", "span_id": span["span_id"], "status": "failed",
+                  "end": lib.from_epoch(now_value), "duration_s": _number(round(now_value - started, 1)),
+                  "exit_code": lib.EXIT.TIMEOUT, "failure_class": "model-stall",
+                  "notes": "timed out after %gs; the kit closed it because the summary writer passed its "
+                           "time limit" % limit,
+                  "plain": "The summary writer ended early because it ran past its time limit of %s. "
+                           "It is only a helper, so the build goes on." % lib.plain_duration(limit),
+                  "plain_source": "auto", "stop_reason": "stuck"}
+        if span.get("call"):
+            fields["call"] = span["call"]
+        try:
+            lib.append(build_dir, fields)
+            closed.append(span["span_id"])
+        except (OSError, lib.FactoryError):
+            continue
+    return closed
 
 
 def cmd_plain(argv):
@@ -1470,6 +1759,7 @@ def cmd_plain(argv):
     if args.dry_run:
         print("factory: %d entries would be rewritten" % len(chosen))
         return lib.EXIT.OK
+    close_overdue_summaries(build.dir)
     role = (cfg.get("roles") or {}).get("summaries")
     if not args.fallback_only and (not isinstance(role, dict) or not role.get("runner")):
         _fail(lib.EXIT.MISSING, "no summaries role in factory.json; add roles.summaries, "
@@ -1524,7 +1814,8 @@ def cmd_plain(argv):
                     "kind": "agent_call", "actor": "summaries", "call": "plain.%s.%d" % (span["span_id"], attempt),
                     "model": role.get("model"), "runner": role.get("runner"), "argv": argv_base,
                     "input_text": prompt, "input_as_arg": as_arg, "timeout": timeout, "quiet": True,
-                    "no_expected": True, "auto_plain": SUMMARY_AUTO_PLAIN, "result": result})
+                    "no_expected": True, "auto_plain": SUMMARY_AUTO_PLAIN, "result": result,
+                    "extra": {"limit_s": _number(timeout)}})
                 if code == lib.EXIT.TIMEOUT:
                     timeouts += 1 if attempt == 1 else 0
                     break
@@ -1610,10 +1901,16 @@ def cmd_check(argv):
     counts = {"expected": 0, "logged": 0, "matched": 0, "missing": 0, "unplanned": 0,
               "duplicate": 0, "unfinished": len(unfinished)}
     if not args.orphans_only:
-        expected = _load_expected(build.dir)
+        _norm = lib.norm_call
+        expected, seen_calls = [], set()
+        for entry in _load_expected(build.dir):  # one entry per call, counted as factory conform counts
+            if _norm(entry["call"]) not in seen_calls:
+                seen_calls.add(_norm(entry["call"]))
+                expected.append(entry)
         labels = _labels(spans)
-        agent_spans = [span for span in spans if span.get("kind") == "agent_call" and span.get("v", 1) == 1]
-        _norm = lambda value: re.sub(r"\.builder\.(\d+)$", r".maker.\1", value)
+        # the kit's own helper calls (the summary writer) are housekeeping, not plan work (same rule as conform)
+        agent_spans = [span for span in spans if span.get("kind") == "agent_call" and span.get("v", 1) == 1
+                       and not lib.kit_helper_call(span)]
         planned = set(_norm(entry["call"]) for entry in expected)
         by_call = {}
         for span in agent_spans:
@@ -1647,16 +1944,30 @@ def cmd_check(argv):
                     suffix, len(group)))
         counts.update({"expected": len(expected), "logged": len(agent_spans), "matched": matched,
                        "missing": len(missing), "unplanned": len(unplanned), "duplicate": len(duplicate)})
-    findings = missing + unplanned + duplicate + unfinished
+    proof = importlib.import_module("proof")
+    contract_counts = proof.record_counts(lib.raw_lines(build.dir), proof.plan_goal_map(build.dir))
+    unproven = ["Merged without proof: %s" % item for item in (contract_counts or {}).get("merged_without_proof") or []]
+    try:
+        lockmod = importlib.import_module("lock")
+        locked = ["Locked test changed: %s" % lockmod.problem_text(item) for item in lockmod.hand_problems(build.dir)]
+    except ImportError:
+        locked = []
+    findings = missing + unplanned + duplicate + unfinished + unproven + locked
     summary = ("Expected %(expected)d, logged %(logged)d, matched %(matched)d, missing %(missing)d, "
                "unplanned %(unplanned)d, duplicate %(duplicate)d, unfinished %(unfinished)d." % counts)
     if args.json:
         print(json.dumps({"ok": not findings, "counts": counts, "missing": missing,
-                          "unplanned": unplanned, "duplicate": duplicate, "unfinished": unfinished}, indent=2))
+                          "unplanned": unplanned, "duplicate": duplicate, "unfinished": unfinished,
+                          "contracts": contract_counts, "unproven": unproven,
+                          "locked_tests_changed": locked}, indent=2))
     else:
         for line in findings:
             print(line)
+        if contract_counts:
+            print(proof.counts_text(contract_counts))
         print(summary)
+        if not args.orphans_only:
+            print(lib.CALL_COUNT_NOTE)
     return lib.EXIT.NO if findings else lib.EXIT.OK
 
 

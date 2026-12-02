@@ -7,7 +7,7 @@ from pathlib import Path
 
 from tests.common import (
     COMMANDS, DEFAULT_PROJECT_CONFIG, FACTORY_PY, FIXTURES, KIT_DIR,
-    FactoryTestCase, read_jsonl, tree_snapshot, write_json, write_jsonl,
+    FactoryTestCase, read_jsonl, tree_snapshot, write_contracts, write_json, write_jsonl,
 )
 
 
@@ -125,7 +125,7 @@ class InitAndConfigTests(FactoryTestCase):
         material = copy.deepcopy(base); material["roles"] = {"maker": {"runner": "claude", "model": "x", "material": "public"}}; cases.append((material, "material"))
         binary = copy.deepcopy(base); binary["runners"] = {"opencode": {"bin": "/tmp/x"}}; cases.append((binary, "runners.opencode.bin"))
         timeout_missing = copy.deepcopy(base); timeout_missing["tests"] = {"fast": {"cmd": "true"}}; cases.append((timeout_missing, "timeout_s"))
-        timeout_zero = copy.deepcopy(base); timeout_zero["release"] = {"steps": [{"name": "x", "cmd": "true", "timeout_s": 0}]}; cases.append((timeout_zero, "timeout_s"))
+        timeout_zero = copy.deepcopy(base); timeout_zero["tests"] = {"fast": {"cmd": "true", "timeout_s": 0}}; cases.append((timeout_zero, "timeout_s"))  # release commands live in the machine file now (red team 7, C4)
         for index, (value, key) in enumerate(cases):
             with self.subTest(key=key):
                 folder = self.tmp / ("bad-config-%02d" % index)
@@ -159,6 +159,7 @@ class BuildAndLogTests(FactoryTestCase):
             "  - id: N2\n    owns_files:\n      - two.py\n"
             "  - id: TW\n    owns_files:\n      - tests.py\n"
             "  - id: EMPTY\n    owns_files: []\n")
+        write_contracts(self.project)
         result = self.run_factory("new", "shout", "--title", "Shout flag", "--stop",
                                   "GATE B=17:30", "--from-graph", str(graph), "--skip", "TW")
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -1,0 +1,63 @@
+{
+  "about": "CONTRACTS (engine format), one contract per goal id in GOALS.md, next to GOALS.md and GRAPH.yaml. Goes with GRAPH.engine.yaml and GOALS.engine.md. The planner drafts it with the plan; factory contracts check and factory contracts review run; the owner approves with factory contracts approve --by owner --note \"...\" (add --call-limit N when a contract uses an outside service). Factory runs check_cmd itself in a fresh copy and reads the JUnit XML report the check writes to $FACTORY_RESULTS. subject.files names the files that make this goal work (they must be owned by the goal's piece): Factory breaks only those on purpose for this goal, and a piece with more than one goal gets no break credit for a goal that names none. Every contract names action.check_dir, the folder that holds the whole check (its runner, its tests and their helpers), whether check_cmd runs one project file directly or not (python3 -m pytest, npm test, make check); a script check_cmd runs directly must be inside that folder, and action.check_files may add other files the check runs. evidence.confirm_files lists every project file a confirm_cmd runs when it does not run one directly. factory contracts check refuses the contract otherwise. Every file in the check folder, the project's dependency manifests and lockfiles, and the test runner's settings files (pytest.ini, setup.cfg, tox.ini, conftest.py, jest, vitest and playwright configs, .mocharc, package.json) are locked with the tests, and no piece may own anything in the check folder. subject.output_dirs names extra folders where the install, build or setup step may leave output (node_modules, .venv, venv, dist, build, __pycache__ and target are always allowed); only node_modules, .venv and venv may hold code (an executable file or a file named like code), links must stay inside their output folder, and the install must not change a dependency lockfile. That output is tested but never merged: Factory seals it by manifest (path, sha256, mode, link target) in the run's evidence and a pass names it, so dependencies installed during setup must be reproduced from the commit's locked lockfiles. The started app (subject.start_cmd) may write only FACTORY_DATA and its own TMPDIR. With fresh_input true the check must show the FACTORY_FRESH value in its output or report, or the run counts as couldn't tell. Factory does not judge expect.must, expect.must_not or judge.how itself: the locked check does. Every value below is an example for the export plan; change it for your project.",
+  "version": 1,
+  "contracts": [
+    {
+      "goal": "G1.1",
+      "version": 1,
+      "claim": "Exporting a list gives a spreadsheet file with a header row and one row per list item, in order.",
+      "not_claimed": "Very large lists, other file formats.",
+      "subject": {"kind": "library", "build_cmd": "python3 -m py_compile src/export.py", "services": [],
+                  "files": ["src/export.py"]},
+      "start_state": {"note": "A list of three items made fresh each run."},
+      "action": {"check_cmd": "python3 -m pytest -q tests/test_export.py --junitxml \"$FACTORY_RESULTS\"",
+                 "check_dir": "tests",
+                 "fresh_input": true, "fresh_input_note": "The item names include FACTORY_FRESH.", "timeout_s": 120},
+      "expect": {"must": ["The file has the header row and one row per item, in the same order"],
+                 "must_not": ["A row for an item that is not in the list"]},
+      "judge": {"how": "Exact rows of the file compared with the fresh items.", "repeats": 2},
+      "faults": {"code_break": "fail", "wrong_reply": "n/a", "unavailable": "n/a", "unrelated": "pass",
+                 "faults_note": "No outside service."},
+      "evidence": {},
+      "kind_of_review": null
+    },
+    {
+      "goal": "G1.2",
+      "version": 1,
+      "claim": "Exporting an empty list gives a file with only the header row.",
+      "not_claimed": "Lists with blank items.",
+      "subject": {"kind": "library", "build_cmd": "python3 -m py_compile src/export.py", "services": [],
+                  "files": ["src/export.py"]},
+      "start_state": {"note": "An empty list."},
+      "action": {"check_cmd": "python3 -m pytest -q tests/test_export.py --junitxml \"$FACTORY_RESULTS\"",
+                 "check_dir": "tests",
+                 "fresh_input": false, "fresh_input_note": "An empty list is always the same.", "timeout_s": 120},
+      "expect": {"must": ["The file holds the header row and nothing after it"],
+                 "must_not": ["A second row"]},
+      "judge": {"how": "Exact file text compared with the header row alone.", "repeats": 2},
+      "faults": {"code_break": "fail", "wrong_reply": "n/a", "unavailable": "n/a", "unrelated": "pass",
+                 "faults_note": "No outside service."},
+      "evidence": {},
+      "kind_of_review": null
+    },
+    {
+      "goal": "G2.1",
+      "version": 1,
+      "claim": "The page shows the Export button, and the message that the file is ready once it is.",
+      "not_claimed": "How the page looks.",
+      "subject": {"kind": "library", "build_cmd": "python3 -m py_compile src/page.py", "services": [],
+                  "files": ["src/page.py"]},
+      "start_state": {"note": "A list with one fresh item."},
+      "action": {"check_cmd": "python3 -m pytest -q tests/test_page.py --junitxml \"$FACTORY_RESULTS\"",
+                 "check_dir": "tests",
+                 "fresh_input": true, "fresh_input_note": "The item name includes FACTORY_FRESH.", "timeout_s": 120},
+      "expect": {"must": ["The page text holds the Export button", "After the export the page says the file is ready"],
+                 "must_not": ["The ready message before the export"]},
+      "judge": {"how": "Exact button label and message text compared, before and after the export.", "repeats": 2},
+      "faults": {"code_break": "fail", "wrong_reply": "n/a", "unavailable": "n/a", "unrelated": "pass",
+                 "faults_note": "No outside service."},
+      "evidence": {},
+      "kind_of_review": "person"
+    }
+  ]
+}

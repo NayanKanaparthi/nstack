@@ -8,10 +8,21 @@ the clock, stopping processes, locking tests, hashing files, asking the owner) l
     launch(role, prompt_path, rejected_rounds=0, session=None, **fields) -> dict with
         "text", "session", "pid" (and "company" for the diagnosis role)
     run_check(node, round) -> {"passed": [...], "failed": [...], "output": "..."}
-        (a result without passed/failed is read from its output's result lines)
+        (a result without passed/failed is read from its output's result lines; the real hooks
+        read the JUnit report the check writes to $FACTORY_RESULTS with goals_from_junit, and add
+        "unnamed": True when the report's tests name no criterion)
+    prepare_copy(node, moment) -> None or {"reason", "question", "why"}   (optional) before the
+                                  tests-first step and before every round: bring the copy up to the
+                                  latest finished work and install packages; a dict stops the piece
     now() -> float seconds        stop_process(pid)      process_alive(pid) -> bool
     files_hash(paths) -> hex      lock_test(path, sha256) open_decision(question) -> dict or None
     record(item)                  (optional) called for every record as it is made
+    contract_block(node) -> None or {"question"}   (Factory v3) contracts not approved as they are now:
+                                  no agent runs; the piece waits for the owner (no stop is written)
+    contract_gate(node, round, content_hash) -> proof.run_gate() result   (Factory v3) after the kit
+                                  check passes and before the checker: the round is approved only when
+                                  every goal's check passed or it was waived (the real hooks always
+                                  provide both; workspace.py)
 
 ``spec`` is a plain dict: node, plain_name, repo, build_dir, criteria {id: text}, max_rounds,
 max_minutes, no_progress_rounds, owns_files, test_files, tests_by, builder_company,
@@ -36,6 +47,12 @@ import lock as lockpolicy
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 TAIL_LINES = 40
+# Told to every builder (sandbox.reserve_builder_ports): it may run its app on its own private ports to try it.
+BUILDER_PORTS_NOTE = (
+    "You may start the app you are building and try it: run its own commands in your copy (for example npm run dev "
+    "or python app.py) on the ports listed in the environment variable FACTORY_BUILDER_PORTS (comma separated; "
+    "use 127.0.0.1). Only you can listen on or reach those ports; no other port can be used. Factory stops everything "
+    "you started when your call ends. What you see there is not proof: Factory's own contract runs decide.")
 RESULT_RE = re.compile(r"\.\.\.\s*(ok|FAIL|ERROR|skipped)\b.*$")
 FAILED_NAME_RE = re.compile(r"^(?:FAIL|ERROR): (\S+)")
 
@@ -49,7 +66,25 @@ REASON_WORDS = {
     "no_separate_checker": "the checker was not separate from the builder",
     "no_test_file": "the tests it needs were never written",
     "tests_unnamed": "the tests do not name their criteria",
+    "call_limit": "it reached your limit on real calls to outside services",
+    "contract_not_approved": "its contracts are not approved",
+    "copy_out_of_date": "its working copy could not take the work other pieces finished",
+    "install_failed": "the project's install step failed in its working copy",
 }
+# stops whose own question (from the hooks) says what happened; used when it reads plainly
+OWN_QUESTION_REASONS = ("call_limit", "contract_not_approved", "copy_out_of_date", "install_failed")
+
+# stops whose reason alone does not say what went wrong in the last try
+VAGUE_REASONS = ("round_limit", "no_progress", "time_limit", "no_outside_help")
+NO_CHANGE_TEXT = ("The builder made no changes to the piece's files. It may not be allowed to edit files; "
+                  "check runners.%s.cmd in factory.json.")
+NO_CHANGE_PLAIN = ("The builder made no changes to its files, so it may not be allowed to edit them; "
+                   "check the command for the builder in the settings.")
+NO_TESTS_TEXT = ("The check command ran no tests, so the tests may not be written in a form "
+                 "that command can find.")
+WHY_LIMIT = 200
+_ERROR_LINE_RE = re.compile(r"^\s*(?:[\w.]+\.)?(\w+(?:Error|Exception)): (.+)$")
+_REASON_RE = re.compile(r"^Reason(?: [A-Za-z]+\d+\.\d+)?: (.+)$")
 
 _BLOCKED = set()
 
@@ -112,6 +147,54 @@ def files_hash(root, paths):
     manifest = []
     for name in sorted(found):
         digest = hashlib.sha256(found[name].read_bytes()).hexdigest()
+        manifest.append("%s\0%s\n" % (name, digest))
+    return hashlib.sha256("".join(manifest).encode("utf-8")).hexdigest()
+
+
+def hash_paths(repo, owned, test_files):
+    """(paths to hash, names that are missing) for a piece's owned and test files under `repo`.
+    A glob is expanded; one with no match is missing."""
+    repo = Path(repo)
+    paths, missing = [], []
+    for entry in sorted(set(owned or []) | set(test_files or [])):
+        if any(ch in entry for ch in "*?["):
+            base = Path(entry)
+            hits = sorted(repo.glob(entry)) if not base.is_absolute() else []
+            if not hits:
+                missing.append(entry)
+            for hit in hits:
+                try:
+                    paths.append(hit.relative_to(repo).as_posix())
+                except ValueError:
+                    paths.append(str(hit))
+        else:
+            full = Path(entry) if Path(entry).is_absolute() else repo / entry
+            if not full.exists():
+                missing.append(entry)
+            paths.append(entry)
+    return paths, missing
+
+
+def content_hash(repo, owned, test_files, hasher=None):
+    """The content hash of a piece: a hex hash of its owned and tested files under `repo`, or None when
+    it cannot be made. The loop records it on an approval; the merge recomputes it on the exact files it
+    merges. A file that is not there yet is hashed as missing, so the hash still changes when it appears
+    or vanishes; a file that exists but cannot be read gives None."""
+    repo = Path(repo)
+    paths, missing = hash_paths(repo, owned, test_files)
+    if not missing:
+        try:
+            value = hasher(paths) if callable(hasher) else files_hash(repo, paths)
+            return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) else None
+        except OSError:
+            pass
+    manifest = []
+    for name in sorted(set(paths) | set(missing)):
+        full = Path(name) if Path(name).is_absolute() else repo / name
+        try:
+            digest = hashlib.sha256(full.read_bytes()).hexdigest() if full.exists() else "missing"
+        except OSError:
+            return None
         manifest.append("%s\0%s\n" % (name, digest))
     return hashlib.sha256("".join(manifest).encode("utf-8")).hexdigest()
 
@@ -187,6 +270,71 @@ def read_results(output, criteria):
 def parse_result_lines(output, criteria):
     """(passed, failed) from result lines; see read_results."""
     return read_results(output, list(criteria))
+
+
+JUNIT_WORD = {"passed": "ok", "failed": "FAIL", "error": "ERROR", "skipped": "skipped"}
+# A case that only says a test file could not load is not a test result (before the build, the code
+# under test does not exist yet): unittest's load failures, pytest's collection errors, and node:test
+# or Jest naming the whole file. Like _real_results for result lines.
+_LOAD_FAIL_NAMES = ("unittest.loader._FailedTest", "unittest.loader.ModuleImportFailure",
+                    "Test suite failed to run")
+_LOAD_FAIL_MESSAGES = ("collection failure", "importerror while importing test module",
+                       "error while importing test module")
+_FILE_NAME_RE = re.compile(r"^[\w.@/\\-]+\.(?:[cm]?js|jsx|tsx?|py)$")
+
+
+def _load_failure(case):
+    if case.get("outcome") not in ("failed", "error"):
+        return False
+    name = "%s.%s" % (case.get("classname") or "", case.get("name") or "")
+    if any(marker in name for marker in _LOAD_FAIL_NAMES) or _FILE_NAME_RE.match(case.get("name") or ""):
+        return True
+    message = (case.get("message") or "").strip().lower()
+    return any(message.startswith(m) for m in _LOAD_FAIL_MESSAGES)
+
+
+def goals_from_junit(report, criteria):
+    """Per-goal results from a JUnit report read by runner.read_junit, for any language.
+
+    A test case belongs to a goal when the goal id (G1.2, or G1_2) is in its name or class name.
+    A goal passes only when at least one case names it and every case that names it passed; a
+    failure or an error fails it; a skipped case, or no case at all, leaves it not passed.
+    Returns {"passed", "failed", "unnamed", "lines"}; "unnamed" is True when the report lists real
+    tests (not only test files that could not load) but none names any goal. An unreadable report
+    passes nothing and says why."""
+    ids = list(criteria)
+    if not report or not report.get("readable"):
+        problem = (report or {}).get("problem") or "no report"
+        return {"passed": [], "failed": ids, "unnamed": False,
+                "lines": ["JUnit report could not be used: %s." % problem]}
+    cases = list(report.get("cases") or [])
+    patterns = {cid: _id_pattern(cid) for cid in ids}
+    passed, lines, named_any = [], [], False
+    lines.append("JUnit report: %d tests: %d passed, %d failed, %d errors, %d skipped." % (
+        report.get("tests", 0), report.get("passed", 0), report.get("failures", 0),
+        report.get("errors", 0), report.get("skipped", 0)))
+    for case in cases:
+        label = case.get("name") or "?"
+        if case.get("classname"):
+            label = "%s (%s)" % (label, case["classname"])
+        word = JUNIT_WORD.get(case.get("outcome"), "ERROR")
+        message = " ".join(str(case.get("message") or "").split())[:200]
+        lines.append("%s ... %s%s" % (label, word, (": " + message) if message and word != "ok" else ""))
+    for cid in ids:
+        mine = [c for c in cases if patterns[cid].search(c.get("name") or "")
+                or patterns[cid].search(c.get("classname") or "")]
+        if mine:
+            named_any = True
+        if mine and all(c.get("outcome") == "passed" for c in mine):
+            passed.append(cid)
+        elif not mine:
+            lines.append("%s: no test in the report names this goal, so it is not passed." % cid)
+        elif any(c.get("outcome") == "skipped" for c in mine) and not any(
+                c.get("outcome") in ("failed", "error") for c in mine):
+            lines.append("%s: a test for this goal was skipped, and a skipped test proves nothing." % cid)
+    real = [c for c in cases if not _load_failure(c)]
+    return {"passed": passed, "failed": [c for c in ids if c not in passed],
+            "unnamed": bool(real) and not named_any, "lines": lines}
 
 
 def read_check(result, criteria):
@@ -266,6 +414,11 @@ def _unnamed(output, ids):
     return bool(_real_results(output)) and not names_any_criterion(output, ids)
 
 
+def _report_unnamed(raw_check):
+    """True when the check's JUnit report lists tests but none names a criterion."""
+    return isinstance(raw_check, dict) and bool(raw_check.get("unnamed"))
+
+
 def _tail(output):
     return [line.rstrip() for line in str(output or "").splitlines()[-TAIL_LINES:]]
 
@@ -304,6 +457,8 @@ class _Loop(object):
         self.builder_session = None
         self.prompt_no = 0
         self.stop = None
+        self.last_no_change = False
+        self.changed_any = False
         self.history = list(spec.get("existing_records") or [])
         self._restore(self.history)
         self.locks, self.lock_violation = lockpolicy.preflight(
@@ -443,17 +598,23 @@ class _Loop(object):
             lines += ["", "Sent back last round:"] + list(self.last_sent_back)
         if self.note:
             lines += ["", self.note]
+        if self.research_notes:
+            lines += ["", self.research_notes]
         lines += ["", "Change only these files: %s" % ", ".join(self.owned),
                   "Do not edit any test file."]
+        lines += ["", BUILDER_PORTS_NOTE]
         return "\n".join(lines) + "\n"
 
-    def checker_prompt(self, passed, failed, output):
+    def checker_prompt(self, passed, failed, output, contract_summary=None):
         lines = ["Piece: %s" % self.name, "Round: %d" % self.round, "", "Criteria:"]
         for cid in self.criteria:
             lines.append("- %s: %s" % (cid, self._criterion_text(cid)))
         lines += ["", "Kit check passed: %s" % (", ".join(passed) or "none"),
                   "Kit check failed: %s" % (", ".join(failed) or "none"), "",
                   "Last lines of the check output:"] + _tail(output)
+        if contract_summary:
+            # Written by Factory from its own counts (proof.checker_summary): never captured output.
+            lines += [""] + [str(x) for x in contract_summary]
         lines += ["", 'Reply with one JSON object: {"verdict": "approved" or "rejected", '
                       '"rubric_pass": [ids], "rubric_fail": [ids], "reasons": {id: short reason}}. '
                       'Every criterion goes in exactly one list. Give one short reason for each failed criterion in "reasons".']
@@ -478,46 +639,11 @@ class _Loop(object):
 
     def _hash_paths(self):
         """(paths to hash, names that are missing). A glob is expanded; one with no match is missing."""
-        paths, missing = [], []
-        for entry in sorted(set(self.owned) | set(self.test_files)):
-            if any(ch in entry for ch in "*?["):
-                base = Path(entry)
-                hits = sorted(self.repo.glob(entry)) if not base.is_absolute() else []
-                if not hits:
-                    missing.append(entry)
-                for hit in hits:
-                    try:
-                        paths.append(hit.relative_to(self.repo).as_posix())
-                    except ValueError:
-                        paths.append(str(hit))
-            else:
-                full = Path(entry) if Path(entry).is_absolute() else self.repo / entry
-                if not full.exists():
-                    missing.append(entry)
-                paths.append(entry)
-        return paths, missing
+        return hash_paths(self.repo, self.owned, self.test_files)
 
     def _hash(self):
-        """A hex hash of the owned and tested files, or None when it cannot be made.
-
-        A file that is not there yet is hashed as missing, so the hash still changes when it
-        appears or vanishes; a file that exists but cannot be read gives None."""
-        paths, missing = self._hash_paths()
-        if not missing:
-            try:
-                value = self.hooks.files_hash(paths)
-                return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) else None
-            except OSError:
-                pass
-        manifest = []
-        for name in sorted(set(paths) | set(missing)):
-            full = Path(name) if Path(name).is_absolute() else self.repo / name
-            try:
-                digest = hashlib.sha256(full.read_bytes()).hexdigest() if full.exists() else "missing"
-            except OSError:
-                return None
-            manifest.append("%s\0%s\n" % (name, digest))
-        return hashlib.sha256("".join(manifest).encode("utf-8")).hexdigest()
+        """A hex hash of the owned and tested files, or None when it cannot be made (content_hash)."""
+        return content_hash(self.repo, self.owned, self.test_files, self.hooks.files_hash)
 
     def _missing_note(self):
         _paths, missing = self._hash_paths()
@@ -581,13 +707,32 @@ class _Loop(object):
             self.history, self.node, lambda p: file_sha256(self.repo, p))
         return violation
 
+    def prepare_copy(self, moment):
+        """Optional hook: bring the piece's copy up to the latest finished work and install the
+        project's packages there. False (with self.stop set) when the piece must stop and ask."""
+        fn = getattr(self.hooks, "prepare_copy", None)
+        if not callable(fn):
+            return True
+        problem = fn(self.node, moment)
+        if not problem:
+            return True
+        self.stop = problem.get("reason") or "copy_out_of_date"
+        self.gate_question = problem.get("question")
+        self.stop_why = problem.get("why")
+        return False
+
     def play_round(self, failed_ids):
+        if not self.prepare_copy(self.round + 1):
+            return None  # no round is used: the copy is not ready, the piece asks the owner
         self.round += 1
         self.ran += 1
         self.window += 1
+        before = self._hash()
         answer = self.call("builder", "builder", self.builder_prompt(failed_ids),
                            rejected_rounds=self.rejected)
         self.builder_session = answer.get("session")
+        self.last_no_change = before is not None and self._hash() == before
+        self.changed_any = self.changed_any or not self.last_no_change
         changed = self._lock_mismatch()
         if changed:
             self.lock_violation = lockpolicy.violation_record(
@@ -621,7 +766,8 @@ class _Loop(object):
             self.verdict("rejected", "kit", passed, failed + ["LOCK"], sent)
             return self._finish_round(passed, failed)
         code = self._exit_code(raw_check)
-        if (failed and (code == 0 or _real_results(output))
+        if (failed and _report_unnamed(raw_check)) or (
+                failed and (code == 0 or _real_results(output))
                 and isinstance(raw_check, dict)
                 and "passed" not in raw_check and "failed" not in raw_check
                 and not names_any_criterion(output, ids)):
@@ -641,7 +787,25 @@ class _Loop(object):
         if content_hash is None:
             self.verdict("rejected", "kit", [], list(ids), sent + [self._missing_note()])
             return self._finish_round([], ids)
-        reply = self._ask_checker(passed, failed, output)
+        summary = None
+        gate_fn = getattr(self.hooks, "contract_gate", None)
+        if callable(gate_fn):
+            # Factory runs every goal's approved contract itself before any checker sees the round.
+            gate = gate_fn(self.node, self.round, content_hash)
+            if isinstance(gate, dict):
+                if not gate.get("ok"):
+                    g_pass = [c for c in ids if c in set(gate.get("passed") or [])]
+                    g_fail = [c for c in ids if c not in g_pass]
+                    self.verdict("rejected", "kit", g_pass, g_fail, sent + list(gate.get("sent_back") or []),
+                                 gate=gate.get("gate"))
+                    if gate.get("stop"):
+                        self.stop = gate["stop"]
+                        self.gate_question = gate.get("question")
+                        self._finish_round(g_pass, g_fail)
+                        return None
+                    return self._finish_round(g_pass, g_fail)
+                summary = gate.get("summary")
+        reply = self._ask_checker(passed, failed, output, summary)
         if self.stop:
             self._abort_round("the time limit was reached during the check")
             return None
@@ -706,8 +870,8 @@ class _Loop(object):
 
     _checker_session = None
 
-    def _ask_checker(self, passed, failed, output):
-        prompt = self.checker_prompt(passed, failed, output)
+    def _ask_checker(self, passed, failed, output, contract_summary=None):
+        prompt = self.checker_prompt(passed, failed, output, contract_summary)
         for attempt in (1, 2):
             answer = self.call("checker", "checker", prompt, rejected_rounds=self.rejected)
             self._checker_session = answer.get("session")
@@ -754,6 +918,11 @@ class _Loop(object):
                 "Say what is wrong and what to try. Begin with: Outside diagnosis:\n" % (
                     self.name, "\n".join("- %s: %s" % (c, self._criterion_text(c)) for c in stuck),
                     "\n".join(self.last_sent_back)))
+        self._research(stuck)
+        if self.stop:
+            return False
+        if self.research_notes:
+            text += "\n" + self.research_notes + "\n"
         try:
             answer = self.call("stuck-diagnosis", "diagnosis", text, company=company)
         except Exception:
@@ -771,33 +940,122 @@ class _Loop(object):
         self.note = note if note.startswith("Outside diagnosis") else "Outside diagnosis: " + note
         return True
 
-    def question(self, reason, failed_ids):
-        why = REASON_WORDS.get(reason, "it hit a stop rule")
-        lib = None
+    research_notes = None
+
+    def _research(self, stuck):
+        """Before the outside diagnosis, once per newly stuck goal: research on the plain failure reason
+        (research.py, only when the settings turn it on). Only the quoted notes are kept, never web pages."""
+        done = getattr(self, "_researched", set())
+        if set(stuck) <= done:
+            return
+        self._researched = done | set(stuck)
         try:
-            if SCRIPT_DIR not in sys.path:
-                sys.path.insert(0, SCRIPT_DIR)
-            import factorylib as lib
+            import research
+            started = time.monotonic()
+            result = research.stuck_research(self.spec, [self._criterion_text(c) for c in stuck],
+                                             self._plain_reasons())
+            self.spent += time.monotonic() - started
         except Exception:
-            pass
+            return
+        if self.spent > self.limit_s:
+            self.stop = "time_limit"
+        if isinstance(result, dict) and result.get("notes"):
+            self.research_notes = result["notes"]
+
+    def _plain_reasons(self):
+        """Plain failure reasons from what was sent back last, most specific first (no test output)."""
+        found = []
+        for item in self.last_sent_back:
+            match = _REASON_RE.match(str(item).strip())
+            if match:
+                found.append(match.group(1))
+        for item in reversed(self.last_sent_back):
+            match = _ERROR_LINE_RE.match(str(item))
+            if match:
+                found.append("the tests fail with this message: %s" % match.group(2))
+        return found
+
+    @staticmethod
+    def _sentence(text, limit=WHY_LIMIT):
+        """One short sentence: spaces joined, cut to `limit` characters, ending with one period."""
+        text = " ".join(str(text or "").split()).strip()
+        if len(text) > limit:
+            text = text[:limit - 3].rstrip() + "..."
+        text = text.rstrip(" .")
+        return text + "." if text else ""
+
+    def last_try_problem(self, reason):
+        """(technical sentence, plain sentence) about what went wrong in the last try, or (None, None)."""
+        if reason not in VAGUE_REASONS:
+            return None, None
+        if self.last_no_change and not self.changed_any:
+            runner = self.spec.get("builder_runner") or "<runner of the maker role>"
+            return NO_CHANGE_TEXT % runner, NO_CHANGE_PLAIN
+        verdicts = [r for r in self.history if isinstance(r, dict) and r.get("kind") == "verdict"
+                    and r.get("node") == self.node and r.get("round")]
+        if not verdicts:
+            return None, None
+        sent = verdicts[-1].get("sent_back") or []
+        sent = [sent] if isinstance(sent, str) else [str(x) for x in sent if x]
+        for item in sent:
+            match = _REASON_RE.match(item.strip())
+            if match:
+                text = "The checker said: %s" % match.group(1)
+                return text, text
+        if any(item.strip() in ("NO TESTS RAN", "Ran 0 tests in 0.000s") or item.strip().startswith("Ran 0 tests")
+               for item in sent):
+            return NO_TESTS_TEXT, NO_TESTS_TEXT
+        for item in reversed(sent):
+            match = _ERROR_LINE_RE.match(item)
+            if match:
+                return ("The tests failed with %s: %s" % (match.group(1), match.group(2)),
+                        "The tests failed with this message: %s" % match.group(2))
+        for item in sent:
+            text = item.strip()
+            if (text[:1].isupper() and text.endswith(".") and not text.startswith(("Checker rejected", "FAIL", "ERROR"))
+                    and "Traceback" not in text):
+                return text, text
+        return None, None
+
+    def why_text(self, reason):
+        """The technical sentence for the stop record and the driver's message (redacted, short)."""
+        tech, _plain = self.last_try_problem(reason)
+        if not tech:
+            return None
+        return self._sentence(_redact(tech))
+
+    def question(self, reason, failed_ids):
+        lib = _factorylib()
 
         def plain(text):
-            return lib is None or not lib.plain_check(text)
+            return len(text) <= 300 and (lib is None or not lib.plain_check(text))
+
+        own = getattr(self, "gate_question", None)
+        if reason in ("call_limit", "contract_not_approved") and own:
+            return own
+        if reason in OWN_QUESTION_REASONS and own and plain(own):
+            return own
+        why = REASON_WORDS.get(reason, "it hit a stop rule")
+
+        def rules(texts):
+            return "; ".join(t for t in (" ".join(str(x).split()).rstrip(" .") for x in texts) if t)
 
         plain_names = self.spec.get("plain_criteria") or {}
         shown = failed_ids[:3]
         options = []
+        _tech, wrong = self.last_try_problem(reason)
+        if wrong:
+            options.append("What went wrong in the last try: %s" % self._sentence(_redact(wrong), 160))
         if shown:
-            options.append("These rules still fail: %s." % "; ".join(self._criterion_text(c) for c in shown))
+            options.append("These rules still fail: %s." % rules(self._criterion_text(c) for c in shown))
             if plain_names:
-                options.append("These rules still fail: %s." % "; ".join(
-                    str(plain_names.get(c) or c) for c in shown))
+                options.append("These rules still fail: %s." % rules(plain_names.get(c) or c for c in shown))
             options.append("%d of its rules still fail." % len(failed_ids) if len(failed_ids) > 1
                            else "One of its rules still fails.")
         options.append("")
         head = "%s stopped because %s." % (self.name, why)
         for middle in options:
-            for tail in ("Do you want more attempts, to stop it, or to change a rule?",
+            for tail in ("Do you want to give it more tries, stop it, or change what done means?",
                          "What should happen next?"):
                 text = " ".join(part for part in (head, middle, tail) if part)
                 if plain(text):
@@ -806,7 +1064,10 @@ class _Loop(object):
 
     def decide(self, reason, failed_ids):
         group = [self.node] + list(self.spec.get("dependents") or [])
-        self.add("loop_stop", reason=reason, round=self.round, group=group)
+        why = self.why_text(reason) or (self._sentence(_redact(getattr(self, "stop_why", None)))
+                                        if reason in OWN_QUESTION_REASONS and getattr(self, "stop_why", None)
+                                        else None)
+        self.add("loop_stop", reason=reason, round=self.round, group=group, **({"why": why} if why else {}))
         _BLOCKED.update(group)
         decision = self.hooks.open_decision(self.question(reason, failed_ids))
         if isinstance(decision, dict):
@@ -852,7 +1113,7 @@ class _Loop(object):
         if self.test_files:
             if not todo:
                 return True
-        elif self.locks or self.resumed:
+        elif any(p not in (self.spec.get("check_files") or []) for p in self.locks) or self.resumed:
             return True
         proofs = self.spec.get("criteria_proof") or {}
         lines = ["Piece: %s" % self.name]
@@ -863,9 +1124,22 @@ class _Loop(object):
             lines.append("- %s: %s" % (c, t))
             if proofs.get(c):
                 lines.append("  Proof: %s" % proofs[c])
+            contract = (self.spec.get("criteria_contract") or {}).get(c)
+            if contract:
+                lines.append("  Contract (Factory runs this check itself and breaks the code on purpose to see "
+                             "that the tests notice): %s" % contract)
         if self.test_files:
             lines.append("Write the tests in exactly these files, and no others:")
             lines += ["- %s" % path for path in self.test_files]
+        if self.owned:
+            lines.append("The builder will write the code for this piece in these files, and only these:")
+            lines += ["- %s" % path for path in self.owned]
+            lines.append("Import the code under test from these files, using the names the Proof text gives. "
+                         "Do not invent another module or file name, because the builder may change only "
+                         "the files listed here.")
+        if self.spec.get("check_cmd"):
+            lines.append("Factory runs the tests with this command, so write them so that it finds and runs "
+                         "every one of them: %s" % self.spec["check_cmd"])
         lines.append("Each test's name or first docstring line must contain its criterion id "
                      "(%s), so results can be matched to criteria." % ", ".join(self.criteria))
         lines.append("Do not write the build.")
@@ -878,7 +1152,8 @@ class _Loop(object):
         self.add("check", round=0, baseline=True, passed=list(passed), failed=list(failed),
                  rubric_pass=list(passed), rubric_fail=list(failed),
                  exit_code=self._exit_code(raw_check), output_tail=_tail(_out))
-        if (isinstance(raw_check, dict) and "passed" not in raw_check and "failed" not in raw_check
+        if _report_unnamed(raw_check) or (
+                isinstance(raw_check, dict) and "passed" not in raw_check and "failed" not in raw_check
                 and _unnamed(_out, list(self.criteria))):
             self.verdict("rejected", "kit", [], list(self.criteria), [
                 "The tests ran but the tests do not name their criteria, so no result can be "
@@ -903,14 +1178,40 @@ class _Loop(object):
             self.hooks.lock_test(path, sha)
         return True
 
+    def lock_check_files(self):
+        """Lock the project files the goals' checks and confirmations run (spec "check_files"), with the
+        tests, before any builder runs: a builder that changes one stops the piece (red team 3, item 6)."""
+        for path in self.spec.get("check_files") or []:
+            if path in self.locks:
+                continue
+            try:
+                sha = file_sha256(self.repo, path)
+            except OSError:
+                continue  # not in this copy: the contract run says so when it needs it
+            self.locks[path] = sha
+            self.add("test_lock", path=path, sha256=sha)
+            self.hooks.lock_test(path, sha)
+
     # -- main --------------------------------------------------------------
+
+    def _contract_wait(self, question):
+        """The contracts are not approved (or changed): no agent runs and no stop is written, so the
+        piece starts again by itself once the owner approves them. The driver asks the owner."""
+        result = {"records": self.records, "rounds": self.round, "piece_state": "waiting",
+                  "contract_block": question}
+        return result
 
     def run(self):
         self.hooks.now()  # the piece's own start; calls are timed one by one
+        block_fn = getattr(self.hooks, "contract_block", None)
+        found = block_fn(self.node) if callable(block_fn) else None
+        if found:
+            return self._contract_wait(found.get("question") if isinstance(found, dict) else str(found))
         violation = self._startup_lock_check()
         if violation:
             return self._lock_stop(violation)
         self.lock_violation = None
+        self.lock_check_files()
         if self.pending_stop == lockpolicy.STOP_REASON:
             self.pending_stop = None  # the lock was lawfully replaced; nothing to ask the owner
         if self.pending_stop:
@@ -919,6 +1220,12 @@ class _Loop(object):
             self.pending_stop = None
             if not self.decide(reason, shown):
                 return self._end(reason, shown)
+        while not self.prepare_copy("start"):
+            # the copy must hold the latest finished work and the installed packages before any
+            # agent or test runs in it (before the tests-first baseline)
+            reason = self.stop
+            if not self.decide(reason, []):
+                return self._end(reason, [])
         while not self.tests_first():
             reason = self.stop
             shown = list(getattr(self, "baseline_failed", []))
@@ -933,6 +1240,8 @@ class _Loop(object):
                 outcome = self.play_round(failed_ids)
                 if self.stop == lockpolicy.STOP_REASON and self.lock_violation:
                     return self._lock_stop(self.lock_violation)
+                if self.stop == "contract_not_approved":
+                    return self._contract_wait(getattr(self, "gate_question", None))
                 if outcome == "approved":
                     return self._end(None, [])
                 latest = [r for r in self.records if r["kind"] == "verdict"]
@@ -952,6 +1261,21 @@ class _Loop(object):
             for piece in [self.node] + list(self.spec.get("dependents") or []):
                 _BLOCKED.discard(piece)
         return result
+
+
+def _factorylib():
+    try:
+        if SCRIPT_DIR not in sys.path:
+            sys.path.insert(0, SCRIPT_DIR)
+        import factorylib
+        return factorylib
+    except Exception:
+        return None
+
+
+def _redact(text):
+    lib = _factorylib()
+    return lib.redact(text) if lib is not None else text
 
 
 def run_piece(spec, hooks):
@@ -976,7 +1300,9 @@ class _QuietParser(argparse.ArgumentParser):
 
 
 def _piece_state(build_dir, piece):
-    """(state, top round, seen a verdict) from the trace: approved, rejected, stopped, reopened."""
+    """(state, top round, seen a verdict) from the trace: approved, rejected, stopped, reopened.
+
+    A piece whose launch failed before any round counts as seen: it is stopped and can be reopened."""
     state, top, seen, stop_round, later_work = None, 0, False, None, False
     with open(str(Path(build_dir) / "trace.jsonl"), encoding="utf-8", errors="replace") as stream:
         for raw in stream:
@@ -1003,6 +1329,8 @@ def _piece_state(build_dir, piece):
                 later_work = False
                 state = "stopped"
                 stop_round = line.get("round") if isinstance(line.get("round"), int) else None
+                if line.get("reason") == "launch_failed":
+                    seen = True  # stopped before its first try: nothing ran, but it waits for the owner
             elif kind == "deviation":
                 if isinstance(line.get("next_round"), int):
                     top = max(top, line["next_round"] - 1)

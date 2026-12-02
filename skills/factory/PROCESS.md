@@ -30,20 +30,21 @@ Two human gates. Between them nothing waits on the owner unless a breaker fires.
 | Role | Job | Rule |
 |---|---|---|
 | Orchestrator | Holds the graph, writes every message to other agents, keeps the log. | Writes no product code. [on trust] |
-| Planner | Writes goals, spec, graph, rubric (a checklist of pass or fail items, for example "R1: the export button writes a CSV file") and test plan. | Strongest model available, medium effort. [on trust] |
+| Planner | Writes goals, spec, graph, contracts (one per goal in `CONTRACTS.json`), rubric (a checklist of pass or fail items, for example "R1: the export button writes a CSV file") and test plan. | Strongest model available, medium effort. [on trust] |
 | Plan reviewer | Finds what is missing or wrong in the plan. | A different vendor than the maker. [on trust] |
 | Test writer | Writes tests from the test plan before any code exists. | Fresh session. A different vendor than the maker. [on trust] |
 | Maker | Builds one piece from a small packet. | Never sees the whole plan. [on trust] |
 | Checker | Runs everything, judges each rubric item with evidence. | Never the same session as the maker. [on trust] |
 | Stuck diagnosis | Looks at a piece when one rubric item fails twice. | A different vendor than the maker. [on trust] |
 | Final reviewer | One pass over the full diff before GATE B. | A different vendor than the maker. [on trust] |
+| Researcher | Looks up on the web how others solve a goal, before the plan and when a goal fails twice. Returns 2 to 4 options with sources and one recommendation. | Gets only questions the owner approved in the plan and the goal's approved claim, has web tools only, and its notes are passed on as quoted data. Asked before each non-trivial goal. [on trust] |
 | Summaries | Mechanical work, log summaries. | A local model when the material is private. |
 
 Roles and models are settings, not part of the process. A project may add roles the kit has never heard of. They are probed, logged and shown like any other.
 
 ## Artifacts
 
-In the project, under `plan_dir` (default `build/<feature>/`): `INTAKE.md`, `GOALS.md`, `SPEC.md`, `GRAPH.yaml`, `RUBRIC.md`, `TESTPLAN.md`, `QUESTIONS.md`, and `TESTLOCK` once tests are locked. Templates for each are in `templates/`.
+In the project, under `plan_dir` (default `build/<feature>/`): `INTAKE.md`, `GOALS.md`, `SPEC.md`, `GRAPH.yaml`, `RUBRIC.md`, `TESTPLAN.md` and `QUESTIONS.md`. Templates for each are in `templates/`. The rules every role follows are in the kit's rule list (`rules.json`, `factory rules list`); the templates point there and do not restate them.
 
 Outside the project, in the Factory home folder (`$FACTORY_HOME`, else `~/.factory`): the build log and messages. Logs are private. They are never copied into a public repo.
 
@@ -74,8 +75,8 @@ Then:
 1. Cases are designed at plan time in `TESTPLAN.md`: id, layer, input, expected result, which criterion it proves.
 2. A test writer from a different vendor writes them as code. [on trust]
 3. **Test-acceptance gate.** The existing suite is still green. Every new test fails for the expected reason (a failing assertion about missing behavior, not a syntax error, missing fixture or import crash). Each criterion maps to tests that encode it.
-4. Lock the test files by recording their commit and content hashes in `TESTLOCK`.
-5. Test files are read-only inputs for makers. The checker fails any piece whose diff touches a locked test. Only the test writer may change one, and only after the planner records a `test-wrong` decision. [on trust]
+4. Lock the test files: `factory lock add <files> --node <piece>`, run from the project folder, records each file's fingerprint and keeps a copy in the build folder. Lock them before the maker starts. [on trust]
+5. A locked test that changed or is gone stops `factory step tests.*`, the checker launch, `factory gate open`, `factory check` and `factory conform`, which name the file. A locked test changes only through `factory lock change`: it needs a reason, a finished planner call that ruled the test wrong (`test-wrong`) and, after it, a finished test writer call, and it writes a summary of the change made by code. [enforced by code] A checker who did not make the edit judges whether the changed test still proves its goal. [on trust]
 
 | Layer | What | Speed |
 |---|---|---|
@@ -108,17 +109,17 @@ Independent chains can run in parallel worktrees, merged in graph order with the
 
 The sections below describe the process. From this release the kit can also run the build loop and the graph itself (`factory.py drive`), instead of the orchestrator doing it from memory.
 
-- **Goal loop.** Every piece has criteria written by the planner, a command (`check_cmd`) whose result lines say which criteria pass, and stop rules (`max_rounds`, `max_minutes`, `no_progress_rounds`). A round is one build, then the kit's own check, then the checker. The kit checks first: a failed criterion goes straight back to the builder, with the failing lines, and no checker runs. A checker's approval counts only when every criterion is marked passed. Round zero writes the tests and does not count against the limit. [on trust]
+- **Goal loop.** Every piece has criteria written by the planner, a command (`check_cmd`) whose result lines say which criteria pass, and stop rules (`max_rounds`, `max_minutes`, `no_progress_rounds`). A round is one build, then the kit's own check, then the checker. The kit checks first: a failed criterion goes straight back to the builder, with the failing lines, and no checker runs. A checker's approval counts only when every criterion is marked passed. [enforced by code] Round zero writes the tests and does not count against the limit.
 - **Stop rules.** Round limit, time limit, two rounds with no progress, no readable verdict (asked for once more), and outside help that cannot start. Each stop opens one plain question to the owner on that piece and holds the pieces that wait on it. The owner can allow more rounds, stop the piece or change a criterion. `factory.py reopen <piece> --reason "why"` opens a stopped or finished piece again and the round count carries on.
 - **Graph.** Pieces with no dependency between them run side by side, at most three helpers across every build on the machine (one driver and `factory run` hold that line [enforced by code]; several drivers together are [on trust]). A dependent piece waits for the approved, unchanged work of its dependencies. Each piece builds in its own copy and may change only its own files and tests. Approved work is merged by the kit, and the fast tests run again before anything that waits on it starts. [enforced by code]
 - **Tests first, locked.** The test writer's tests exist before the first build. The kit records a fingerprint of each test file, and a changed locked test stops the piece before any agent runs. [enforced by code] Changing a locked test on purpose needs a planner ruling and then a test writer edit, as before.
 - **Roles pick models.** Each role gets the most capable model on the `models` list that answers a short test. Outside roles never use the builder's company. A builder that failed twice moves up one level. A free or data-keeping model runs text only, in a new empty folder, on a runner whose text-only mode is verified; a missing, misspelled or non true-or-false mark is refused. A call line records the model that really ran, or `not observable`. [enforced by code]
-- **A record that shows tampering.** Each line carries a fingerprint of the one before. `factory check` names the first changed or hand typed line. Lines written before this release are counted as not verified. [on trust]
+- **A record that shows tampering.** Each line carries a fingerprint of the one before. `factory check` names the first changed or hand typed line. [enforced by code] Lines written before this release are counted as not verified, and that count is taken as given. [on trust]
 - **Release steps** run only for a closed yes on this exact commit and green tests on it. Popups are for decisions only.
-- **Plan against record.** `factory.py conform` counts what happened against the plan: helpers open at once, pieces started before their dependency was approved, calls not started by the driver, files outside ownership, locked tests changed, unexplained departures.
+- **Plan against record.** `factory.py conform` counts what happened against the plan: helpers open at once, pieces started before their dependency was approved, calls not started by the driver, files outside ownership, locked tests changed, unexplained departures. [enforced by code]
 - **Pieces built by hand.** The first pieces of this engine were built by the orchestrator, before the engine existed. `factory bootstrap run-check` and `factory bootstrap audit` check those by code. The audit has known gaps, listed in the README.
 
-Not yet, next release: the command guard (a guard that read command text was bypassed by shell syntax; a sandbox approach is planned), notices sent by command, the dashboard's loop view, and joining the guard into the engine. Until then, rules that need a guard are on trust. [on trust] The older `factory run --actor` path, in settings with no `models` list, also stays on trust. [on trust]
+Not yet, next release: the command guard (a guard that read command text was bypassed by shell syntax; on macOS the sandbox now limits what agents and project commands can read, write, reach and signal, but not which commands they run), notices sent by command, the dashboard's loop view, and joining the guard into the engine. Until then, rules that need a guard are on trust. [on trust] The older `factory run --actor` path, in settings with no `models` list, also stays on trust. [on trust]
 
 ## Plan review: exit on quality
 
@@ -134,6 +135,7 @@ The plan leaves review when every checklist item is yes and the reviewer has no 
 8. Docs impact is listed.
 9. The top 3 risks each have a mitigation.
 10. The budget fits the deadline.
+11. Every non-trivial goal cites the research option it chose (from `factory research`), the choice fits this project now, and no better listed option was ignored without a reason.
 
 Rounds continue while each round closes findings. **Breaker at 3 rounds.** We picked 3 rounds as a rule of thumb; it is the author's choice and is not measured. In the author's experience a plan that has not settled by then usually has a decision only the owner can make (this is an observation, not a study), so the open items go to the owner at GATE A as a short list.
 
@@ -148,6 +150,8 @@ A piece loops until its goal is met.
 - Eval kill criterion reached: stop and report.
 
 Failure classes are a fixed list: `spec-ambiguity`, `test-wrong`, `impl-bug`, `env-tooling`, `flaky`, `scope-creep`, `context-overflow`, `model-stall`. Work that was not planned is logged as `scope-creep`. Improvements noticed along the way go to `IMPROVEMENTS.md`, and the planner triages them at the next planning round.
+
+Every incident ends as a check or an honest label. When a rule is broken, the orchestrator logs an incident (`factory log event --kind incident`) as soon as it notices. [on trust] An incident is closed only with a rule id and that rule's status: a rule on the kit's list brings its own status (enforced, with its named tests, or on trust), and a new rule is on trust and needs `--rule-status on-trust`; only rules on the list can be enforced. [enforced by code] `factory rules audit` lists every rule on trust with the last time it was broken, from sealed record lines; read it at the retro and turn a rule that keeps breaking into a check.
 
 ## The log
 
@@ -184,7 +188,7 @@ Gate questions are plain: one question, one suggested answer, one sentence why. 
 
 ## Release
 
-Preflight at the start of the day, not the end: `factory preflight --release` runs each `release.preflight` entry (for example a registry login check). If one fails, the day's outcome is a tagged, checked release candidate, not a release.
+Preflight at the start of the day, not the end: `factory preflight --release --owner-unsandboxed` runs each `release.preflight` entry the owner's machine settings file lists for this project folder (for example a registry login check), outside Factory's sandbox. If one fails, the day's outcome is a tagged, checked release candidate, not a release.
 
 Release candidate:
 1. Clean tree on the feature branch, all CI green, fast suite green, end-to-end journey green from the built package.
@@ -194,8 +198,8 @@ Release candidate:
 
 Before GATE B, open `factory dashboard` once and check that what needs the owner and the plan read correctly.
 
-GATE B: the owner approves the candidate commit and the publish. After that: merge, tag, publish, then the smoke steps (`factory step release.smoke.<name>`). A broken publish gets a deprecation or yank plus a fixed patch release. Never overwrite a version.
+GATE B: the owner approves the candidate commit and the publish. After that: merge, tag, publish, then the smoke steps (`factory step release.smoke.<name> --owner-unsandboxed`; release steps run outside Factory's sandbox and are never evidence). A broken publish gets a deprecation or yank plus a fixed patch release. Never overwrite a version.
 
 ## Retro
 
-Run `factory check`, then `factory trace-report` and `factory report-card`. They answer: which phase, piece or actor took longest; how many loops each piece needed and whether they made progress; how much time was spent waiting on a person; where nobody was working. Pick at most 3 process changes to propose, and change one process variable per build so the effect can be told apart. Last step: run `factory finish`. [on trust]
+Run `factory check`, then `factory trace-report`, `factory report-card` and `factory rules audit`. They answer: which phase, piece or actor took longest; how many loops each piece needed and whether they made progress; how much time was spent waiting on a person; where nobody was working. Pick at most 3 process changes to propose, and change one process variable per build so the effect can be told apart. Last step: run `factory finish`. [on trust]

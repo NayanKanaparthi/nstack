@@ -1,0 +1,1579 @@
+{
+  "about": "The kit's rule list. Each rule: id, status (enforced: the named tests in tests/ or tests_v2/ are meant to fail when it breaks, and factory rules verify runs them; on trust: an instruction no code checks), its words, the tests named for it, and the doc sentences that state it (each with a [enforced by code] or [on trust] label in README, SKILL, PROCESS or REFERENCE). Read by factory rules and by tests/test_doc_claims.py.",
+  "rules": [
+    {
+      "id": "outside-company",
+      "status": "on trust",
+      "text": "A model from a different company than the maker reviews the plan, writes the tests, diagnoses stuck pieces and reviews the final change. The settings check refuses a same-company fallback, but the kit does not pick or verify the model that really ran.",
+      "claims": [
+        "A reviewer from a different vendor than the maker reads the plan.",
+        "A fresh test writer session, on a different vendor than the maker, writes the tests from `TESTPLAN.md`.",
+        "Breakers: the same rubric item fails twice, so a second vendor diagnoses before the next try.",
+        "One review of the full diff comes from a different vendor than the maker, before GATE B.",
+        "One review before GATE B comes from a different vendor than the maker.",
+        "Never switch to the maker's company on your own.",
+        "A different vendor than the maker.",
+        "A test writer from a different vendor writes them as code.",
+        "The same rubric item fails twice: a second vendor diagnoses before the next try.",
+        "Keeps maker and checker apart, and asks a different vendor to review the plan and the final diff.",
+        "The orchestrator writes the plan from `templates/`, a reviewer from another vendor checks it, and you answer a short list of plain questions at GATE A."
+      ]
+    },
+    {
+      "id": "maker-checker-apart",
+      "status": "on trust",
+      "text": "Maker and checker are never the same session.",
+      "claims": [
+        "Maker and checker are never the same session.",
+        "Never the same session as the maker.",
+        "Keeps maker and checker apart, and asks a different vendor to review the plan and the final diff.",
+        "Each piece is built by a maker and judged by a checker, in a loop, with breakers (automatic stops that fire when a piece is stuck, for example the same check failing twice)."
+      ]
+    },
+    {
+      "id": "hand-tests-get-locked",
+      "status": "on trust",
+      "text": "On a build run by hand, the orchestrator locks the tests with `factory lock add` before the maker starts. Nothing makes it do so; once a test is locked, a change without `factory lock change` is refused by code.",
+      "claims": [
+        "Lock the tests before the maker starts.",
+        "Lock them before the maker starts.",
+        "A test writer writes failing tests, and the orchestrator locks them with `factory lock add` before the maker starts."
+      ]
+    },
+    {
+      "id": "no-push-before-gate-b",
+      "status": "on trust",
+      "text": "Nothing is pushed, published or merged before GATE B.",
+      "claims": [
+        "Nothing is pushed before then.",
+        "Only after GATE B is answered yes.",
+        "Nothing is pushed, published or merged before GATE B.",
+        "Safety comes from isolation: own branch, nothing pushed, published or merged without GATE B.",
+        "Nothing is pushed, published or merged before then."
+      ]
+    },
+    {
+      "id": "breakers-by-orchestrator",
+      "status": "on trust",
+      "text": "Breakers fire when a piece is stuck. They are computed by the orchestrator, not by the kit.",
+      "claims": [
+        "Breakers: the same rubric item fails twice, so a second vendor diagnoses before the next try.",
+        "The same rubric item fails twice: a second vendor diagnoses before the next try.",
+        "Each piece is built by a maker and judged by a checker, in a loop, with breakers (automatic stops that fire when a piece is stuck, for example the same check failing twice)."
+      ]
+    },
+    {
+      "id": "small-packet",
+      "status": "on trust",
+      "text": "A maker gets a small packet and never the whole plan.",
+      "claims": [
+        "Never sees the whole plan.",
+        "Context discipline: a maker gets a node packet, not the plan."
+      ]
+    },
+    {
+      "id": "wait-timer",
+      "status": "on trust",
+      "text": "A wait timer runs whenever an agent runs.",
+      "claims": [
+        "Never sit idle without a timer.",
+        "Whenever any agent is running, a `factory wait` timer is running."
+      ]
+    },
+    {
+      "id": "no-raw-log-in-prompts",
+      "status": "on trust",
+      "text": "Raw log lines never go into a model prompt.",
+      "claims": [
+        "Read the computed `factory trace-report` or `factory report-card` output instead.",
+        "Raw log lines never go into a model prompt."
+      ]
+    },
+    {
+      "id": "never-delete",
+      "status": "on trust",
+      "text": "Nothing that existed before the build is deleted or overwritten.",
+      "claims": [
+        "Outputs are new files."
+      ]
+    },
+    {
+      "id": "check-before-gates",
+      "status": "on trust",
+      "text": "`factory check` runs before each gate, and project commands run only through `factory step`.",
+      "claims": [
+        "Project commands run through `factory step tests.fast`, `factory step evals.<metric id>`, `factory eval run <set id>` and `factory step release.steps.<name> --owner-unsandboxed`, never typed from memory.",
+        "Fix each finding with a late `factory log event`, or explain it to the owner.",
+        "Project commands run through `factory step <name>`."
+      ]
+    },
+    {
+      "id": "role-models-from-settings",
+      "status": "on trust",
+      "text": "The model each role uses is the one in your settings. The command that starts an agent takes whatever model is typed.",
+      "claims": [
+        "The older `factory run --actor ... --model ...` path still takes whatever model is typed when your settings have no `models` list."
+      ]
+    },
+    {
+      "id": "finish-at-end",
+      "status": "on trust",
+      "text": "`factory finish` is run at the end. Until it is, the board says the build is not closed.",
+      "claims": [
+        "Last step: run `factory finish`."
+      ]
+    },
+    {
+      "id": "drivers-together",
+      "status": "on trust",
+      "text": "Several drivers on one machine together stay at three helpers. One driver and `factory run` hold that line by code; several drivers are not counted together.",
+      "claims": [
+        "several drivers together are",
+        "That several drivers on one machine together stay at three is"
+      ]
+    },
+    {
+      "id": "gate-question-count",
+      "status": "on trust",
+      "text": "A gate asks at most five questions, each with one sentence why. The length and id checks on each question are code.",
+      "claims": [
+        "At most 5 questions per gate (our pick, so one reply can answer them), one question and one sentence why each.",
+        "The one sentence why and the five question limit are asked of the agents."
+      ]
+    },
+    {
+      "id": "orchestrator-no-code",
+      "status": "on trust",
+      "text": "The orchestrator writes no product code.",
+      "claims": [
+        "Writes no product code."
+      ]
+    },
+    {
+      "id": "planner-model",
+      "status": "on trust",
+      "text": "The planner uses the strongest model available, at medium effort.",
+      "claims": [
+        "Strongest model available, medium effort."
+      ]
+    },
+    {
+      "id": "research-first",
+      "status": "on trust",
+      "text": "The researcher is asked before each non-trivial goal, and the plan reviewer checks each researched choice.",
+      "claims": [
+        "Give the reviewer the research notes the plan cites and ask it to check each choice: does the cited option fit this project now, is a better listed option ignored, and is any non-trivial goal missing research?",
+        "Asked before each non-trivial goal."
+      ]
+    },
+    {
+      "id": "eval-files",
+      "status": "on trust",
+      "text": "Makers never edit eval files or their targets; changing a target needs the owner.",
+      "claims": [
+        "Makers never edit them or their targets; changing a target needs the owner."
+      ]
+    },
+    {
+      "id": "call-ids-first",
+      "status": "on trust",
+      "text": "Every agent dispatch gets a call id before it is sent, and each finding of `factory check` is fixed with a late log line or explained to the owner.",
+      "claims": [
+        "Every agent dispatch gets a call id, added with `factory check --add` before it is sent, passed as `--call`, with its prompt in a file passed as `--input`.",
+        "Fix each finding with a late `factory log event`, or explain it to the owner."
+      ]
+    },
+    {
+      "id": "published-numbers",
+      "status": "on trust",
+      "text": "Any script whose output feeds a published number is committed, tested, and fails loudly on empty input.",
+      "claims": [
+        "Any script whose output feeds a published number is committed, tested, and fails loudly on empty input."
+      ]
+    },
+    {
+      "id": "older-path-unguarded",
+      "status": "on trust",
+      "text": "The older `factory run --actor ... --model ...` path, in settings with no `models` list, has no free-model guard and no role check, and nothing guards your own session against a risky command.",
+      "claims": [
+        "The older `factory run --actor ... --model ...` path (settings with no `models` list) and anything that needs a guard inside the owner's own session stay on trust.",
+        "Until then, rules that need a guard are on trust.",
+        "The older `factory run --actor` path, in settings with no `models` list, also stays on trust.",
+        "The older path, `factory run --actor ... --model ...`, in settings that have no `models` list, launches as it always did: no free-model guard, no role check.",
+        "The kit cannot stop your session or the orchestrator from running a risky command."
+      ]
+    },
+    {
+      "id": "old-record-lines",
+      "status": "on trust",
+      "text": "Lines written before the tamper-evident record existed are counted as not verified, and that count is taken as given.",
+      "claims": [
+        "Lines written before this release are counted as not verified, and that count is taken as given.",
+        "The count of lines written before this release, reported as not verified, is"
+      ]
+    },
+    {
+      "id": "contract-review-notes",
+      "status": "on trust",
+      "text": "Acting on the contract reviewer's notes is up to you and the planner.",
+      "claims": [
+        "Acting on the notes is up to you and the planner."
+      ]
+    },
+    {
+      "id": "lock-change-judged",
+      "status": "on trust",
+      "text": "A checker who did not make a lock change judges whether the test still checks its goal.",
+      "claims": [
+        "Have a checker who did not make the edit judge whether the test still proves its goal.",
+        "A checker who did not make the edit judges whether the changed test still proves its goal.",
+        "A checker who did not make the edit then judges whether the test still proves its goal."
+      ]
+    },
+    {
+      "id": "owner-messages-from-outbox",
+      "status": "on trust",
+      "text": "Messages to the owner are sent only from the outbox, after `factory report --show-message` checked each one.",
+      "claims": [
+        "Send the owner only messages from the outbox.",
+        "Code that runs outside the sandbox could still put a file there, and the orchestrator sends the owner only messages from it, read with `--show-message`."
+      ]
+    },
+    {
+      "id": "check-before-finish",
+      "status": "on trust",
+      "text": "`factory check` runs before `factory finish`, which does not refuse when the record check fails.",
+      "claims": [
+        "`factory finish` does not refuse when the record check fails, so running `factory check` first is on you.",
+        "It does not refuse when `factory check` fails; run `factory check` first.",
+        "The command does not check the record: it still finishes when `factory check` reports problems, so the orchestrator must run `factory check` first."
+      ]
+    },
+    {
+      "id": "incidents-logged",
+      "status": "on trust",
+      "text": "A broken rule is logged as an incident when it is noticed.",
+      "claims": [
+        "When a rule is broken, log an incident as soon as you notice: `factory log event --kind incident --rule <rule id> --expected \"...\" --actual \"...\" --decided-by orchestrator --reason \"...\" --owner-told yes --approved-by owner`.",
+        "When a rule is broken, the orchestrator logs an incident (`factory log event --kind incident`) as soon as it notices.",
+        "Logging the incident when a rule breaks is up to the orchestrator."
+      ]
+    },
+    {
+      "id": "check-files-complete",
+      "status": "on trust",
+      "text": "A contract's `action.check_files` and `evidence.confirm_files` list every project file its commands run. Factory cannot tell whether the list is complete; a file left off it is not locked.",
+      "claims": [
+        "Factory cannot tell whether a `check_files` list is complete; a file left off it is not locked."
+      ]
+    },
+    {
+      "id": "check-runtime-loads",
+      "status": "on trust",
+      "text": "Code a check loads at run time from the system, the language runtime, the dependency folders or files no piece owns is not locked, and Factory cannot see what it does.",
+      "claims": [
+        "Code a check loads at run time from the system, the language runtime, the dependency folders or files no piece owns is not locked, and Factory cannot see what it does."
+      ]
+    },
+    {
+      "id": "locked-tests",
+      "status": "enforced",
+      "text": "A locked test that changed or is gone stops the work before anything runs; it changes only through a planner ruling followed by a test writer edit.",
+      "tests": [
+        "test_G1_14_test_writer_runs_first_locks_hashes_and_mutation_rejects",
+        "test_G4_1_changed_or_missing_locked_test_stops_before_any_agent",
+        "test_hand_lock_one_changed_byte_stops_tests_fast_before_anything_runs",
+        "test_hand_lock_checker_gate_check_and_conform_all_refuse_a_changed_lock",
+        "test_hand_lock_a_removed_locked_file_stops_tests_fast",
+        "test_hand_lock_lines_cannot_be_typed_by_hand"
+      ],
+      "claims": [
+        "If a builder changes or deletes one, that part stops.",
+        "Changing it stops the piece.",
+        "A test can only change through a planning decision followed by the test writer.",
+        "Once a test is locked, `factory step tests.*`, a checker launch, `factory gate open`, `factory check` and `factory conform` refuse to go on and name the file when it changed or is gone.",
+        "A changed locked test stops the piece before any agent runs.",
+        "A locked test changes only through `factory lock change`: it needs a reason, a finished planner call that ruled the test wrong (`test-wrong`) and, after it, a finished test writer call, and it writes a summary of the change made by code.",
+        "The kit records a fingerprint of each test file, and a changed locked test stops the piece before any agent runs.",
+        "If a locked test changes, the piece stops before any agent runs.",
+        "When one changed or is gone they refuse, name the file, run nothing, and write the change to the record once as a departure nobody approved.",
+        "From then on a locked test that changed stops the tests, the checker, the gates, `factory check` and `factory conform` until `factory lock change` records a planner ruling and a test writer edit."
+      ]
+    },
+    {
+      "id": "lock-change-needs-ruling",
+      "status": "enforced",
+      "text": "A locked test changes only through `factory lock change`, with a reason, a finished planner call and then a finished test writer call, both sealed lines on a record with no changed, removed or hand-typed line; adding a file to an existing lock needs a reason.",
+      "tests": [
+        "test_hand_lock_change_needs_a_reason_a_planner_ruling_and_a_test_writer_call_in_order",
+        "test_hand_lock_a_partial_lock_without_a_reason_is_refused",
+        "test_hand_typed_planner_and_test_writer_lines_cannot_authorize_a_lock_change",
+        "test_any_tampering_before_the_change_refuses_it_even_with_sealed_calls",
+        "test_control_sealed_calls_on_an_intact_record_change_the_lock"
+      ],
+      "claims": [
+        "A locked test changes only through `factory lock change`, after a planning decision and a test writer call, with a summary of the change written by code.",
+        "A test can only change through a planning decision followed by the test writer.",
+        "To change a locked test: a planner call rules the test wrong, then a test writer call edits it, then `factory lock change <file> --node <piece> --reason \"...\" --ruling <planner call> --writer-call <test writer call>`, which refuses without all three, in that order, and prints a summary of the change.",
+        "A locked test changes only through `factory lock change`: it needs a reason, a finished planner call that ruled the test wrong (`test-wrong`) and, after it, a finished test writer call, and it writes a summary of the change made by code.",
+        "It records the new fingerprint with the reason, both call ids and a summary of the change made by code (lines added and removed, with a few of each), and prints that summary."
+      ]
+    },
+    {
+      "id": "checks-written-elsewhere",
+      "status": "enforced",
+      "text": "The test writer and the other outside roles never use the builder's company on the engine path.",
+      "tests": [
+        "test_G3_6_outside_role_never_falls_back_to_the_builders_company",
+        "test_G3_5_each_role_gets_the_highest_level_candidate_that_answers"
+      ],
+      "claims": [
+        "The checks are written by a test writer from a different AI company than the builder, and Factory runs them itself.",
+        "It comes from a different company than the builder.",
+        "Misspelled or missing settings are refused, never guessed.",
+        "`factory.py run --role <role>` picks the most capable model that answers, keeps outside roles with another company than the builder, and refuses a typed model; `--override-model X --reason \"...\"` is the only way around, and it is counted."
+      ]
+    },
+    {
+      "id": "checker-own-session",
+      "status": "enforced",
+      "text": "A checker that shares the builder's session cannot approve, and a builder cannot write or judge a verdict.",
+      "tests": [
+        "test_G1_11_same_builder_and_checker_session_rejects_and_deviates",
+        "test_G0_3_builder_cannot_write_a_verdict"
+      ],
+      "claims": [
+        "A separate checker judges the work in its own session; a checker that shares the builder's session cannot approve, and the builder's own approval is refused.",
+        "The checker runs in its own session, and a shared session is refused."
+      ]
+    },
+    {
+      "id": "stuck-gets-outside-help",
+      "status": "enforced",
+      "text": "A criterion that fails twice gets a diagnosis from another company, and if that cannot start the piece stops.",
+      "tests": [
+        "test_G1_13_unavailable_outside_help_stops_without_silent_skip",
+        "test_G3_6_outside_role_never_falls_back_to_the_builders_company"
+      ],
+      "claims": [
+        "When work keeps failing, a model from another company is brought in for a fresh diagnosis.",
+        "When a piece fails twice, an AI from another company looks at why before the next try.",
+        "After a check fails twice, a model from another company diagnoses the problem before the next try."
+      ]
+    },
+    {
+      "id": "factory-runs-checks",
+      "status": "enforced",
+      "text": "Factory runs each goal's check itself in a fresh copy and decides from the test report, not from what an agent says.",
+      "tests": [
+        "test_d_an_honest_strong_check_passes_with_both_badges_and_merges",
+        "test_a_fake_test_trap_the_wrong_answer_run_exposes_a_check_that_ignores_the_reply",
+        "test_python_unittest_junit_report_decides_each_goal"
+      ],
+      "claims": [
+        "The checks are written by a test writer from a different AI company than the builder, and Factory runs them itself.",
+        "A builder saying \"everything passes\" counts for nothing.",
+        "After a round passes the piece's own check, Factory runs each goal's contract itself (normal runs, its own breaks, wrong and missing service replies, a harmless change) and approves and merges the piece only when the locked check of every goal passed or the goal was waived."
+      ]
+    },
+    {
+      "id": "skips-are-couldnt-tell",
+      "status": "enforced",
+      "text": "A check that skips a test, runs no tests, stops with an error or runs past its time limit is couldn't tell, never a pass.",
+      "tests": [
+        "test_missing_report_is_couldnt_tell",
+        "test_infrastructure_trouble_and_time_limits_are_never_pass_or_fail",
+        "test_python_unittest_junit_report_decides_each_goal"
+      ],
+      "claims": [
+        "A check that skips a test, runs no tests, stops with an error, or runs past its time limit is \"Couldn't tell\", never a pass."
+      ]
+    },
+    {
+      "id": "breaks-must-be-caught",
+      "status": "enforced",
+      "text": "A check that does not notice Factory's small code changes does not get the badge Caught Factory's code changes, and the rule for it is fixed in code. The badge shows the check notices changes to the code, not that it tests what the code does.",
+      "tests": [
+        "test_b_weak_test_trap_a_check_that_only_asserts_something_came_back_is_refused",
+        "test_a_lower_setting_does_not_lower_the_rule_and_the_rule_is_sealed",
+        "test_rt4_8_the_breaks_badge_is_caught_factorys_code_changes"
+      ],
+      "claims": [
+        "A check that still passes on too many of those changes does not get the badge Caught Factory's code changes."
+      ]
+    },
+    {
+      "id": "harmless-change-passes",
+      "status": "enforced",
+      "text": "A check that fails on a harmless change does not count as a good check.",
+      "tests": [
+        "test_a_check_that_fails_on_a_harmless_change_does_not_get_the_badge",
+        "test_3_a_pass_without_the_harmless_change_does_not_add_up",
+        "test_a_check_that_compares_the_source_text_fails_the_control_and_gets_no_pass",
+        "test_the_control_line_holds_a_statement_that_does_nothing_in_each_language"
+      ],
+      "claims": [
+        "A harmless change must still pass, so a check that fails on everything is not mistaken for a good one."
+      ]
+    },
+    {
+      "id": "release-needs-yes",
+      "status": "enforced",
+      "text": "Release steps run only for the owner's yes on this exact work and green tests on it.",
+      "tests": [
+        "test_G4_5_release_refuses_without_exact_yes_and_green_tests"
+      ],
+      "claims": [
+        "A release step never runs without your yes on the exact work.",
+        "A release step refuses unless the tests passed on that exact work and your yes was for that exact work.",
+        "Release steps wait for the release decision to be answered yes for this exact commit, and for green tests on that commit.",
+        "The release gate stays yours: no release step runs until you have said yes for the exact commit and the tests on it are green."
+      ]
+    },
+    {
+      "id": "contract-approval-current",
+      "status": "enforced",
+      "text": "A contract changed after the owner's yes stops its piece before any agent runs until it is approved again.",
+      "tests": [
+        "test_e_a_contract_edited_after_approval_blocks_the_piece_before_any_agent_runs",
+        "test_a_changed_contract_after_approval_is_no_longer_approved"
+      ],
+      "claims": [
+        "You approve it; a contract changed after your yes stops its piece until you approve it again.",
+        "A piece whose contracts are not approved as they are now does not start; the driver asks the owner and ends with exit 3.",
+        "Approving again answers it and the next `factory drive` starts the piece."
+      ]
+    },
+    {
+      "id": "free-model-text-only",
+      "status": "enforced",
+      "text": "A free or data-keeping model runs text only in a new empty folder, and a missing or misspelled privacy mark is refused.",
+      "tests": [
+        "test_G3_4_every_free_or_data_keeping_model_uses_text_only_in_a_new_empty_folder",
+        "test_G3_4_missing_or_misspelled_model_privacy_marks_fail_closed",
+        "test_G3_4_example_verification_marks_and_opencode_refusal"
+      ],
+      "claims": [
+        "Misspelled or missing settings are refused, never guessed.",
+        "A free or data-keeping model runs text only or is refused.",
+        "A call line records the model that really ran, or `not observable`.",
+        "The example settings keep OpenCode unverified, so the kit refuses to run a free model there until you verify a tool-free command yourself."
+      ]
+    },
+    {
+      "id": "role-picks-model",
+      "status": "enforced",
+      "text": "On the role path the kit picks the most capable model that answers, refuses a typed model, and needs a written reason for another one.",
+      "tests": [
+        "test_G3_1_refuses_typed_model_unknown_role_missing_effort_and_unlisted_model",
+        "test_G3_2_override_requires_reason_then_runs_and_records_deviation",
+        "test_G3_5_each_role_gets_the_highest_level_candidate_that_answers",
+        "test_G3_8_builder_is_promoted_exactly_one_level_after_two_failures"
+      ],
+      "claims": [
+        "Misspelled or missing settings are refused, never guessed.",
+        "`factory.py run --role <role>` picks the most capable model that answers, keeps outside roles with another company than the builder, and refuses a typed model; `--override-model X --reason \"...\"` is the only way around, and it is counted.",
+        "A call line records the model that really ran, or `not observable`.",
+        "A typed model is refused; a different one needs `--override-model` and a written reason."
+      ]
+    },
+    {
+      "id": "model-recorded",
+      "status": "enforced",
+      "text": "The record holds the model that really ran, or not observable.",
+      "tests": [
+        "test_G3_7_model_that_ran_is_in_the_closed_record_and_status"
+      ],
+      "claims": [
+        "A call line records the model that really ran, or `not observable`."
+      ]
+    },
+    {
+      "id": "junit-results",
+      "status": "enforced",
+      "text": "Factory reads each piece's JUnit report strictly and decides each goal from it, and falls back to Python unittest result lines.",
+      "tests": [
+        "test_python_unittest_junit_report_decides_each_goal",
+        "test_python_without_a_report_still_reads_the_old_result_lines",
+        "test_a_report_that_cannot_be_read_passes_nothing_and_says_why",
+        "test_a_report_whose_tests_name_no_goal_is_marked_unnamed"
+      ],
+      "claims": [
+        "Write each `check_cmd` so it saves a JUnit XML report to `$FACTORY_RESULTS` (pytest `--junitxml`, node:test `--test-reporter=junit`, Jest, Vitest, Playwright and Go recipes in REFERENCE.md, \"Test results in any language\") and put the goal id in every test name; Factory decides each goal from that report in any language, and falls back to Python unittest result lines when there is none.",
+        "When the check writes a JUnit XML report to `FACTORY_RESULTS`, Factory reads it strictly (the same reader as the contract runner) and decides each goal from it"
+      ]
+    },
+    {
+      "id": "install-in-copies",
+      "status": "enforced",
+      "text": "The project's install command runs in every piece copy and the trial copy; a failed install stops the piece.",
+      "tests": [
+        "test_install_cmd_runs_in_each_copy_so_tests_that_import_a_package_pass",
+        "test_a_failed_install_stops_the_piece_with_a_plain_reason_before_any_agent_runs",
+        "test_an_install_past_its_time_limit_is_stopped_and_stops_the_piece",
+        "test_an_install_that_writes_an_owned_file_stops_the_piece_with_a_plain_reason"
+      ],
+      "claims": [
+        "When the project needs installed packages, set `install_cmd` in `factory.json` (for example `npm ci`): Factory runs it in every piece copy before the tests-first check, and in the trial copy before the fast tests; a failed install, or one that changes a tracked, owned, test or check file, stops the piece and asks the owner.",
+        "Set `install_cmd` in `factory.json`, the same setting the contract runner uses, and Factory runs it"
+      ]
+    },
+    {
+      "id": "up-to-date-copies",
+      "status": "enforced",
+      "text": "Every piece copy starts from and is kept up to the latest integrated work; a file changed on both sides stops the piece.",
+      "tests": [
+        "test_B_starts_after_A_merged_and_sees_A_files_and_the_latest_project_work",
+        "test_a_retry_round_after_another_piece_merged_sees_that_work",
+        "test_a_copy_that_changed_a_file_another_piece_finished_stops_with_a_plain_question"
+      ],
+      "claims": [
+        "Every piece copy starts from the latest integrated commit and is brought up to it before each round; a file changed both by this piece and by finished work stops the piece with a question.",
+        "A piece never works on old code"
+      ]
+    },
+    {
+      "id": "contracts-required",
+      "status": "enforced",
+      "text": "A plan without CONTRACTS.json cannot start a build.",
+      "tests": [
+        "test_new_from_graph_refuses_a_plan_without_contracts"
+      ],
+      "claims": [
+        "After GATE A: `factory new <build-id> --title \"...\" --from-graph <plan folder>/GRAPH.yaml` (refused without `CONTRACTS.json`",
+        "It refuses a plan folder without `CONTRACTS.json`."
+      ]
+    },
+    {
+      "id": "merge-needs-contracts",
+      "status": "enforced",
+      "text": "A piece is approved and merged only when the locked check of every goal it owns passed or the goal was waived, and the merge guard fails closed.",
+      "tests": [
+        "test_the_driver_never_merges_an_approval_without_passing_contract_results",
+        "test_a_fake_test_trap_the_wrong_answer_run_exposes_a_check_that_ignores_the_reply",
+        "test_f_an_owner_waived_goal_shows_not_checked_for_real_and_the_piece_can_merge",
+        "FailClosed"
+      ],
+      "claims": [
+        "After a round passes the piece's own check, Factory runs each goal's contract itself (normal runs, its own breaks, wrong and missing service replies, a harmless change) and approves and merges the piece only when the locked check of every goal passed or the goal was waived.",
+        "A piece is approved and merged only when the locked check of every goal it owns passed, run by Factory itself, or you waived that goal with a reason.",
+        "The driver refuses to merge a piece whose goals do not all have a current passed or waived result for the approved files, even if an approval is on the record."
+      ]
+    },
+    {
+      "id": "three-helpers",
+      "status": "enforced",
+      "text": "One driver never runs more than three helpers, and factory run refuses a fourth live helper.",
+      "tests": [
+        "test_G2_7_fourth_live_agent_across_builds_is_refused",
+        "test_G2_3_driver_caps_three_calls_and_fills_slot_within_two_polls"
+      ],
+      "claims": [
+        "The driver starts ready pieces side by side, three at most",
+        "Pieces with no dependency between them run side by side, at most three helpers across every build on the machine (one driver and `factory run` hold that line",
+        "A single driver never runs more than three at once, and `factory run` refuses a fourth live helper."
+      ]
+    },
+    {
+      "id": "research-on-failure",
+      "status": "enforced",
+      "text": "When a goal fails twice, research with a fixed question built from the goal's approved claim runs before the outside diagnosis; nothing is sent without an approved contract, and the notes are passed on only as quoted data.",
+      "tests": [
+        "test_S5_7_a_goal_failing_twice_gets_research_before_the_diagnosis_and_the_next_builder",
+        "test_S5_7_the_setting_turns_research_in_the_build_off",
+        "test_S5_8_notes_are_quoted_under_a_fixed_header",
+        "test_S5_18_a_stuck_goal_without_an_approved_contract_sends_nothing"
+      ],
+      "claims": [
+        "When a goal fails twice, the engine first runs the researcher with a fixed question built from that goal's approved claim (never the failure, test output, code or paths), then hands the quoted notes, not the web pages, to the outside diagnosis and to the next builder round.",
+        "When a goal fails twice in the build, the engine sends only a fixed question built from that goal's approved claim, never the failure, test output, code or paths, and nothing when the goal has no approved contract."
+      ]
+    },
+    {
+      "id": "research-plain-words",
+      "status": "enforced",
+      "text": "Research sends only a question listed in a contract the owner approved and that goal's approved claim, through a web-only command, and a reply counts only with two sources the researcher's tool trace shows it fetched.",
+      "tests": [
+        "test_S5_11_a_question_the_owner_did_not_approve_is_not_sent",
+        "test_S5_12_only_the_approved_question_and_claim_are_sent",
+        "test_S5_13_a_contract_changed_after_approval_is_not_sent",
+        "test_S5_14_an_unreadable_private_patterns_file_stops_research",
+        "test_S5_15_a_prompt_typed_by_hand_or_logged_by_hand_is_never_launched",
+        "test_S5_16_only_pages_the_trace_shows_fetched_count_as_sources",
+        "test_S5_17_links_without_a_tool_trace_are_not_confirmed",
+        "test_S5_2_code_keys_paths_and_personal_data_are_not_sent",
+        "test_S5_5_a_claude_research_launch_gets_web_tools_only",
+        "test_S5_6_no_research_command_or_unverified_command_is_refused",
+        "test_S5_4_a_reply_without_two_sources_is_asked_again_once_then_recorded",
+        "test_S5_3_reply_is_saved_and_the_call_and_sources_are_recorded"
+      ],
+      "claims": [
+        "Links are kept as text; Factory never opens them.",
+        "The question must be written word for word under `\"research\"` in a goal's contract in `CONTRACTS.json`, and that contract must be approved by you as it is now, so you approve the questions with the plan; anything else is not sent and the record says why.",
+        "A source link counts only when the researcher's own tool trace shows it fetched that page without an error; other links are kept and shown as not confirmed, and they do not count toward the two sources a reply needs."
+      ]
+    },
+    {
+      "id": "prompt-in-file",
+      "status": "enforced",
+      "text": "A prompt typed only on the command line is refused: an agent call needs --call and an --input file.",
+      "tests": [
+        "test_run_rejects_uncaptured_agent_but_supports_commands_and_missing_program"
+      ],
+      "claims": [
+        "A prompt typed only on the command line is refused: it must be in a file."
+      ]
+    },
+    {
+      "id": "gate-question-plain",
+      "status": "enforced",
+      "text": "A gate question that holds ids, is empty or is longer than 300 characters is refused.",
+      "tests": [
+        "test_gate_rejects_ids_empty_missing_long_and_id_recommendation"
+      ],
+      "claims": [
+        "The command refuses a question longer than 300 characters (also our pick) or one that contains ids like `AC3` or `T-KIT-01`.",
+        "The gate command refuses ids and questions over 300 characters."
+      ]
+    },
+    {
+      "id": "outside-roles-settings",
+      "status": "enforced",
+      "text": "An outside role cannot name a model from the maker's company, in its own settings or its fallback list.",
+      "tests": [
+        "test_T_TN_14_outside_roles_cannot_fall_back_to_maker_company"
+      ],
+      "claims": [
+        "The settings check refuses a same-company fallback for these roles.",
+        "Outside roles must name another company than the maker.",
+        "The check refuses an outside role that names the maker's company.",
+        "The settings check refuses a same-company fallback."
+      ]
+    },
+    {
+      "id": "data-retention",
+      "status": "enforced",
+      "text": "A model that may keep what it is sent gets a call only when it is marked --non-private and the input passes the scan.",
+      "tests": [
+        "test_run_data_retention_rule"
+      ],
+      "claims": [
+        "A model that may keep what it is sent gets only non-private material, and `factory run` refuses anything else.",
+        "So the kit refuses to send them private material unless the call is marked `--non-private` and the input passes the kit's scan."
+      ]
+    },
+    {
+      "id": "merge-after-fast-tests",
+      "status": "enforced",
+      "text": "Approved work is merged only after the fast tests pass again.",
+      "tests": [
+        "test_G2_9_approval_merges_owned_files_runs_fast_tests_and_blocks_on_failure"
+      ],
+      "claims": [
+        "Approved work is merged by the kit, and the fast tests run again before anything that waits on it starts.",
+        "Approved work is merged by the kit, the fast tests run again, and a failure sends the piece back and holds the pieces that wait on it."
+      ]
+    },
+    {
+      "id": "check-finds-gaps",
+      "status": "enforced",
+      "text": "factory check reports calls that were planned and never logged, duplicates and unplanned calls.",
+      "tests": [
+        "test_check_missing_duplicate_unplanned_and_late_fixes"
+      ],
+      "claims": [
+        "Catches gaps: a check compares the calls that were planned with the calls that were logged."
+      ]
+    },
+    {
+      "id": "kit-judges-first",
+      "status": "enforced",
+      "text": "A failed kit check sends the round back with no checker call, and an approval with a failed or missing criterion is rejected.",
+      "tests": [
+        "test_G1_3_failed_kit_check_rejects_without_checker",
+        "test_G1_5_approval_with_failed_or_missing_criterion_is_rejected"
+      ],
+      "claims": [
+        "A checker's approval counts only when every criterion is marked passed.",
+        "A checker's \"approved\" counts only when every criterion is marked passed."
+      ]
+    },
+    {
+      "id": "record-tamper",
+      "status": "enforced",
+      "text": "A changed or hand typed record line is found.",
+      "tests": [
+        "test_G4_15_changed_or_hand_typed_record_line_is_found"
+      ],
+      "claims": [
+        "`factory check` names the first changed or hand typed line.",
+        "Edited and hand typed lines are found."
+      ]
+    },
+    {
+      "id": "board-sealed-lines",
+      "status": "enforced",
+      "text": "The board reads only goal lines whose seal holds.",
+      "tests": [
+        "test_a_changed_run_line_is_not_shown",
+        "test_the_board_never_makes_a_record_key"
+      ],
+      "claims": [
+        "They read only three kinds of record lines, and only lines whose seal holds"
+      ]
+    },
+    {
+      "id": "board-checks-badges",
+      "status": "enforced",
+      "text": "A badge or a pass on the record is shown only when the runs back it.",
+      "tests": [
+        "test_used_the_real_service_is_shown_only_with_the_calls_and_the_caught_wrong_reply_behind_it",
+        "test_a_pass_with_no_passing_normal_run_is_shown_as_couldnt_tell"
+      ],
+      "claims": [
+        "The board checks what it is told against the runs, and says so in plain words when they do not agree"
+      ]
+    },
+    {
+      "id": "board-recomputes",
+      "status": "enforced",
+      "text": "The board recomputes a claimed pass from the sealed runs.",
+      "tests": [
+        "BoardRecomputes"
+      ],
+      "claims": [
+        "When they do not add up, the goal is shown as \"Couldn't tell\" with the reason \"the record does not add up\" and a warning."
+      ]
+    },
+    {
+      "id": "evidence-served-safely",
+      "status": "enforced",
+      "text": "The dashboard serves evidence only for files a sealed run names, unchanged since the run.",
+      "tests": [
+        "test_evidence_is_served_only_for_files_a_sealed_run_names",
+        "test_evidence_refuses_unlisted_files_links_and_files_changed_after_the_run"
+      ],
+      "claims": [
+        "A changed file is refused with a plain sentence."
+      ]
+    },
+    {
+      "id": "dashboard-read-only",
+      "status": "enforced",
+      "text": "The dashboard answers only GET and HEAD and only for this computer's own address.",
+      "tests": [
+        "test_T_DB_13_all_write_methods_are_read_only",
+        "test_T_DB_14_host_header_is_exact"
+      ],
+      "claims": [
+        "The dashboard is read-only and local."
+      ]
+    },
+    {
+      "id": "owner-only-approval",
+      "status": "enforced",
+      "text": "Only the owner approves or waives a contract; approve and waive are refused while agents run or from an agent.",
+      "tests": [
+        "OwnerOnly",
+        "test_approve_only_by_the_owner_and_never_from_an_agent"
+      ],
+      "claims": [
+        "Only the owner can approve or waive, never an agent the driver started.",
+        "Approve and waive are refused while a driver of the build runs, while any agent call of the build is open, from a process with an agent program (such as claude or codex) above it, and from an environment an agent marked."
+      ]
+    },
+    {
+      "id": "call-limit",
+      "status": "enforced",
+      "text": "Approval needs a call limit for each outside service, the gateway stops there, and reaching it stops the piece.",
+      "tests": [
+        "test_approval_needs_a_call_limit_for_services_and_the_gateway_stops_there",
+        "CallLimitsPerService"
+      ],
+      "claims": [
+        "`--call-limit N` is the most real calls per outside service for the whole build; approval refuses without it when a contract it approves uses a service, and the gateway stops at it.",
+        "The limit is stored per service with the fingerprints of the contracts it was approved with, and it counts only while that approval is the current one for a contract that uses that service: approving another goal never sets or replaces it, and editing the contract ends it.",
+        "Reaching the call limit stops the piece and asks you."
+      ]
+    },
+    {
+      "id": "breaks-per-goal",
+      "status": "enforced",
+      "text": "Breaks count only for the goal whose subject files they are in.",
+      "tests": [
+        "test_without_subject_files_a_two_goal_piece_gets_no_break_credit",
+        "test_with_subject_files_each_goal_is_broken_only_in_its_own_files",
+        "test_contracts_check_refuses_subject_files_the_piece_does_not_own"
+      ],
+      "claims": [
+        "`factory contracts check` prints a note for each such goal."
+      ]
+    },
+    {
+      "id": "check-files-locked",
+      "status": "enforced",
+      "text": "The files a contract check runs are locked with the tests and owned by no piece.",
+      "tests": [
+        "test_a_builder_that_changes_the_check_runner_stops_the_piece",
+        "test_contracts_check_refuses_a_check_file_that_a_piece_owns"
+      ],
+      "claims": [
+        "They must not be in any piece's owned files; `factory contracts check` refuses that."
+      ]
+    },
+    {
+      "id": "fresh-input",
+      "status": "enforced",
+      "text": "A check that never shows the fresh input is couldn't tell.",
+      "tests": [
+        "test_a_check_that_never_shows_the_fresh_input_is_couldnt_tell"
+      ],
+      "claims": [
+        "When `action.fresh_input` is true, a run counts only when the `FACTORY_FRESH` value of that run appears in what the check printed or in its JUnit report; a check that never shows it is \"Couldn't tell\", so a check that ignores the fresh input cannot pass."
+      ]
+    },
+    {
+      "id": "break-rule-fixed",
+      "status": "enforced",
+      "text": "The break rule (8 of 10, at least 3) is fixed in code and sealed on each result.",
+      "tests": [
+        "test_a_lower_setting_does_not_lower_the_rule_and_the_rule_is_sealed"
+      ],
+      "claims": [
+        "These two numbers are fixed in the code; no setting lowers them, and each goal result records them."
+      ]
+    },
+    {
+      "id": "fault-runs-need-gateway",
+      "status": "enforced",
+      "text": "A fault run counts only with the gateway's record of the fault.",
+      "tests": [
+        "test_a_failed_check_with_no_wrong_reply_delivered_is_couldnt_tell",
+        "test_the_real_service_badge_needs_a_delivered_wrong_reply"
+      ],
+      "claims": [
+        "Without that record the run is \"Couldn't tell\", whatever the check did."
+      ]
+    },
+    {
+      "id": "merge-exact-tree",
+      "status": "enforced",
+      "text": "The merge holds exactly the tested files.",
+      "tests": [
+        "test_an_edit_after_the_contract_runs_is_never_merged",
+        "test_the_tested_files_merge_and_main_holds_exactly_the_tested_tree",
+        "test_a_tested_deletion_and_a_link_are_merged_as_tested"
+      ],
+      "claims": [
+        "It then applies the exact git change of that tree to the project (deletions, file modes and links as they are, never followed), checks every git step, and compares the result with the tested files before the merge is recorded."
+      ]
+    },
+    {
+      "id": "conform-counts",
+      "status": "enforced",
+      "text": "factory conform compares the plan with the record, counts each fact and names locked tests that changed and merges without proof.",
+      "tests": [
+        "test_G4_3_conform_compares_planned_calls_with_the_record_and_rules",
+        "test_G4_4_conform_returns_exact_integer_counts_for_each_comparison_fact",
+        "test_conform_and_check_count_contract_runs_and_flag_a_merge_without_proof",
+        "test_a_merge_with_one_goal_proved_and_one_without_a_result_is_reported",
+        "test_hand_lock_checker_gate_check_and_conform_all_refuse_a_changed_lock"
+      ],
+      "claims": [
+        "`factory.py conform` counts what happened against the plan: helpers open at once, pieces started before their dependency was approved, calls not started by the driver, files outside ownership, locked tests changed, unexplained departures.",
+        "`factory.py conform` compares the plan with what happened and counts the facts: helpers open at once, pieces started before their dependency was approved, calls not started by the driver, files outside a piece's ownership, locked tests changed, and rule departures nobody explained.",
+        "`factory.py conform` and `factory check` count the contract runs and goal results and name any merge where a goal of the piece, from the plan, had no passed or waived result for the merged files."
+      ]
+    },
+    {
+      "id": "incident-needs-rule",
+      "status": "enforced",
+      "text": "An incident cannot be closed without a rule id and that rule's status.",
+      "tests": [
+        "test_closing_an_incident_with_no_rule_id_is_refused_with_a_plain_message",
+        "test_an_incident_takes_its_status_from_the_rule_list_or_must_say_it",
+        "test_G0_1_incident_and_deviation_require_rule",
+        "test_rt4_10_a_rule_not_on_the_list_cannot_be_closed_as_enforced"
+      ],
+      "claims": [
+        "The rule ids are in the kit's rule list (`factory rules list`); an incident is refused without a rule id and that rule's status, and a rule that is not on the list is on trust and needs `--rule-status on-trust` (only rules on the list can be enforced).",
+        "An incident is closed only with a rule id and that rule's status: a rule on the kit's list brings its own status (enforced, with its named tests, or on trust), and a new rule is on trust and needs `--rule-status on-trust`; only rules on the list can be enforced.",
+        "Anything else is refused with a plain message and nothing is written."
+      ]
+    },
+    {
+      "id": "owner-message-check",
+      "status": "enforced",
+      "text": "The owner report uses only a fully sealed record; the message to the owner is written by Factory from the facts and only it reaches the outbox; a draft is refused when a number does not match the field it names, a model name is not in the facts, or a claim word or synonym lacks its computed flag.",
+      "tests": [
+        "test_rt4_5_one_hand_typed_line_makes_the_owner_report_refuse",
+        "test_rt4_5_a_changed_sealed_line_breaks_the_chain_and_the_report_refuses",
+        "test_rt4_6_the_owner_message_is_written_from_the_facts_and_only_it_reaches_the_outbox",
+        "test_rt4_6_the_red_team_drafts_are_refused_with_zero_goals_passed",
+        "test_rt4_6_a_number_must_match_the_field_it_names",
+        "test_rt4_6_a_failed_or_open_outside_call_is_not_an_independent_review",
+        "test_rt4_6_all_tests_pass_needs_a_result_for_every_planned_test_step_and_piece",
+        "test_a_draft_that_says_9_runs_when_the_facts_say_4_fails_and_names_the_number",
+        "test_independent_fails_when_reviewer_and_maker_share_a_company",
+        "test_a_message_that_matches_the_facts_goes_to_the_outbox"
+      ],
+      "claims": [
+        "It refuses the draft, one plain line per problem, when",
+        "The facts come only from sealed lines: when any line of the record is not sealed, was changed, or the chain of seals is broken, the report computes nothing and refuses with one plain message naming the first bad line.",
+        "Each flag is computed by code from the sealed record.",
+        "Factory itself writes only messages made this way to the outbox."
+      ]
+    },
+    {
+      "id": "rules-sealed-and-run",
+      "status": "enforced",
+      "text": "The rules audit counts only sealed incident and departure lines, an unlisted rule is never enforced, and factory rules verify runs every named test of the enforced rules in its own process.",
+      "tests": [
+        "test_rt4_10_the_audit_reads_only_sealed_incident_lines",
+        "test_rt4_10_a_rule_not_on_the_list_cannot_be_closed_as_enforced",
+        "test_rt4_10_rules_verify_runs_each_named_test_in_its_own_process",
+        "test_rt4_10_rules_verify_runs_the_real_tests_of_one_rule"
+      ],
+      "claims": [
+        "It reads only sealed record lines: incident and departure lines that are not sealed or were changed are not counted, and the audit says how many there were in each build.",
+        "`factory rules verify [--rule <id>] [--json]` runs every test the enforced rules name, each in its own process, and fails when one of them fails, errors or is skipped."
+      ]
+    },
+    {
+      "id": "board-current-contract",
+      "status": "enforced",
+      "text": "A recorded pass is shown only while the contract its runs checked, the contract in the plan now and the owner's latest approval are the same, and the service badge and fault runs are checked for each service.",
+      "tests": [
+        "test_rt4_12_a_pass_is_out_of_date_once_the_contract_changes",
+        "test_rt4_12_a_wrong_reply_from_one_service_does_not_cover_another",
+        "test_rt4_12_the_service_badge_needs_real_calls_to_every_service"
+      ],
+      "claims": [
+        "A contract edited after the check, approved again or not, or a plan file that cannot be read, shows the goal as \"Couldn't tell\" with the reason \"the contract or your approval changed after this check ran\" until it is checked again."
+      ]
+    },
+    {
+      "id": "doc-claims-backed",
+      "status": "enforced",
+      "text": "Every labelled doc sentence is backed by the rule list, and every on-trust rule is listed under Known limits.",
+      "tests": [
+        "test_doc_check_names_a_sentence_that_claims_an_on_trust_rule_as_enforced",
+        "test_the_docs_pass_the_doc_check"
+      ],
+      "claims": [
+        "A test in the kit (`tests/test_doc_claims.py`) fails when a sentence in README, SKILL, PROCESS or REFERENCE carries a label the list does not back, claims an on-trust rule as enforced, states a rule with no label, or when an on-trust rule is missing from Known limits."
+      ]
+    },
+    {
+      "id": "breaks-too-small-code",
+      "status": "enforced",
+      "text": "A goal whose code is too small for at least 3 judged breaks is Couldn't tell with a plain reason, and contracts check warns about it at plan time.",
+      "tests": [
+        "test_the_gate_says_the_code_is_too_small",
+        "test_contracts_check_warns_when_the_files_are_too_small"
+      ],
+      "claims": [
+        "`factory contracts check` warns about such a goal at plan time when its files already exist."
+      ]
+    },
+    {
+      "id": "project-commands-short-env",
+      "status": "enforced",
+      "text": "Piece checks, installs and fast tests get the contract runner's short environment with a fresh HOME, never the owner's whole environment, and a piece check's FACTORY_RESULTS is a fresh file in a temporary folder outside the copy and the build folder.",
+      "tests": [
+        "test_piece_checks_installs_and_fast_tests_never_get_the_owners_environment",
+        "test_factory_step_tests_fast_never_gets_the_owners_environment"
+      ],
+      "claims": [
+        "Each piece's own check (`check_cmd` in `GRAPH.yaml`) runs in the piece's copy with `FACTORY_RESULTS` set to a fresh file path in a temporary folder outside the copy and outside the build folder, and with the contract runner's short environment, never your whole environment."
+      ]
+    },
+    {
+      "id": "build-folder-links-stop",
+      "status": "enforced",
+      "text": "A project file that links into the build folder, or a command that names a path inside it, stops the piece check and the contract run.",
+      "tests": [
+        "test_a_project_link_into_the_build_folder_stops_the_piece_check",
+        "test_a_project_link_into_the_build_folder_stops_the_run"
+      ],
+      "claims": [
+        "A project file that links into the build folder, or a command that names a path inside it, stops the check."
+      ]
+    },
+    {
+      "id": "install-only-adds-untracked",
+      "status": "enforced",
+      "text": "An install that adds, changes or removes a tracked, owned, test or check file stops the piece; install output is neither tested nor merged, and the merge is compared with the tested tree over every changed path.",
+      "tests": [
+        "test_an_install_that_writes_an_owned_file_stops_the_piece_with_a_plain_reason",
+        "test_an_install_that_changes_a_tracked_file_stops_the_piece",
+        "test_an_install_that_changes_a_check_file_stops_the_piece",
+        "test_install_output_is_neither_tested_nor_merged_so_main_is_exactly_the_tested_tree",
+        "test_a_tested_file_left_out_of_the_merge_stops_the_merge",
+        "test_a_passing_result_that_names_no_tested_tree_blocks_the_merge"
+      ],
+      "claims": [
+        "An install that adds, changes or removes a tracked file, a file a piece owns, a test, or a file a check runs stops the piece.",
+        "An install may only add files git does not track (for example `node_modules/` or `.venv/`); those are left out of the files the contract runs test and out of the merge, and the merge is compared with the tested tree over every changed path.",
+        "An install that changes the project's own files stops the piece.",
+        "In a piece's own copy an install may only add files git does not track (for example `node_modules/` or `.venv/`); those are left out of the merge, and the merge is compared with the tested tree over every changed path.",
+        "In a piece's own copy an install may only add files git does not track, such as installed packages, and those are never taken as the piece's work or merged."
+      ]
+    },
+    {
+      "id": "check-files-named",
+      "status": "enforced",
+      "text": "A check or confirm command that does not run a project file directly must name action.check_dir or list every project file it runs in action.check_files (evidence.confirm_files for a confirm command); contracts check, approval and the gate refuse without them, and the files are locked and owned by no piece.",
+      "tests": [
+        "test_contracts_check_refuses_an_indirect_check_without_check_files",
+        "test_contracts_check_refuses_check_files_that_a_piece_owns",
+        "test_a_confirm_command_that_runs_a_module_needs_confirm_files",
+        "test_the_named_check_files_are_locked_and_a_builder_that_changes_one_stops_the_piece",
+        "test_an_indirect_check_with_check_dir_is_whole_and_without_either_list_is_refused",
+        "test_an_indirect_check_with_only_check_files_is_refused",
+        "test_control_check_files_stay_allowed_for_a_direct_file_command",
+        "test_the_runners_settings_files_are_locked_with_the_tests",
+        "test_a_file_the_work_removes_from_the_check_folder_stops_the_contract_run",
+        "test_a_runner_settings_file_the_work_adds_stops_the_contract_run",
+        "test_control_work_that_changes_only_the_code_passes",
+        "test_a_direct_check_without_a_check_folder_is_refused",
+        "test_a_direct_check_script_outside_its_check_folder_is_refused",
+        "test_the_runner_itself_refuses_a_check_without_its_folder",
+        "test_a_plan_check_naming_a_file_outside_its_folder_and_the_tests_is_refused"
+      ],
+      "claims": [
+        "Every file in the check folder is locked, no piece may own anything in it, and a contract run compares the folder in the work with the project's on both sides, so work that added, changed or removed a file in it, other than the piece's own test files, is refused.",
+        "The test runner's settings files (pytest.ini, setup.cfg, tox.ini, every conftest.py, jest, vitest and playwright config files, .mocharc files and package.json with its scripts) are locked with the tests the same way, and a contract run refuses work that added, changed or removed one.",
+        "`factory contracts check`, approval, the gate and the contract run itself refuse without them, and `factory contracts check` also refuses a check command that names a project file outside its folder that is not a piece's locked test file."
+      ]
+    },
+    {
+      "id": "contract-run-setup-guard",
+      "status": "enforced",
+      "text": "In each contract run, Factory takes git's state right before the install; an install, build or setup step that changes, removes or re-modes a tracked file, or touches an owned, test, check or confirm file, stops the run with a plain reason, and the tested tree is recorded after the last setup step.",
+      "tests": [
+        "test_an_install_that_fixes_the_code_in_the_contract_run_never_passes_or_merges",
+        "test_an_install_that_changes_a_tracked_file_stops_the_run_with_a_plain_reason",
+        "test_an_install_that_removes_a_tracked_file_stops_the_run",
+        "test_an_install_that_changes_a_tracked_files_mode_stops_the_run",
+        "test_a_mode_change_on_a_file_the_break_already_changed_stops_the_run",
+        "test_an_install_that_adds_a_file_to_the_tests_folder_stops_the_run",
+        "test_control_install_output_git_does_not_track_is_allowed_and_tested_tree_is_the_commit",
+        "test_a_setup_that_points_the_copys_git_link_at_a_clean_shadow_cannot_hide_a_fixed_file",
+        "test_a_module_shadow_the_install_adds_next_to_the_check_is_refused",
+        "test_a_root_sitecustomize_the_install_adds_is_refused",
+        "test_a_python_start_up_file_the_install_puts_in_the_runs_home_is_refused",
+        "test_control_output_in_default_and_declared_folders_passes_and_is_sealed_by_manifest",
+        "test_output_dirs_must_be_folders_inside_the_project",
+        "test_a_copy_that_differs_from_the_commits_bytes_is_refused",
+        "test_an_install_that_changes_the_lockfile_is_refused",
+        "test_control_dependencies_are_kept_sealed_and_named_by_the_pass",
+        "test_setup_output_changed_after_it_was_sealed_is_couldnt_tell"
+      ],
+      "claims": [
+        "Each contract run checks its own install, build and setup steps by the same rule: a change, removal or mode change of a tracked file, or a change to an owned, test, check or confirm file, stops that run with a plain reason.",
+        "Factory takes git's state right before the install; an install, build or setup step that changes, removes or re-modes a file git tracks, or touches an owned, test, check or confirm file, stops the run as \"Couldn't tell\" with a plain reason that names the files, and the tested tree is recorded after the last setup step.",
+        "In each contract run, Factory reads the commit's file list from the project's own git (never the copy's `.git`) and hashes every file before the install; an install, build or setup step that changes, removes or re-modes a tracked file, changes the copy's link to git, touches an owned, test, check or confirm file, adds a file outside the dependency and build output folders (node_modules, .venv, venv, dist, build, __pycache__, target, and the contract's `subject.output_dirs`), leaves code (an executable file or a file named like code) outside node_modules, .venv and venv or a link that points outside its output folder, changes a dependency lockfile, or leaves a Python or Node start-up file in the run's own HOME stops the run, and the fresh copy must match the commit's git objects byte for byte before any of them runs.",
+        "Dependency and build output in those folders is part of what was tested but is not merged: Factory records it by manifest, the path, sha256, mode and link target of every file, in the run's sealed evidence, and a pass names that manifest.",
+        "In each contract run Factory reads the commit's file list and every file's git object from the project's own git, never from the copy's `.git`, compares the fresh copy with them byte for byte and mode for mode (a checkout filter that changed a file stops the run) and hashes every file before the install; after each install, build and setup step every tracked file must be unchanged (content, mode, link), the copy's link to git unchanged, the dependency lockfiles unchanged, every new file inside a dependency or build output folder (node_modules, .venv, venv, dist, build, __pycache__ and target at any depth, plus the contract's `subject.output_dirs`), and no Python or Node start-up file (a .pth file, sitecustomize.py, usercustomize.py, ~/.node_modules) left in the run's own HOME, or the run stops, so the tracked files tested are the recorded commit's, byte for byte.",
+        "The dependency and build output in those folders, and what the steps left in the run's HOME, are part of what was tested but are not merged: Factory records them by manifest, the path, sha256, mode and link target of every file with the sha256 of each dependency lockfile, in `setup-output.json` in the run's evidence, sealed through the run's manifest; the run's record line names that manifest and the lockfiles, and a pass with setup output says it was tested with the commit plus that manifest; that output is hashed again right before the check starts, right after it ends and after the confirmation, so a file in it changed, removed or added since it was sealed (new files in the test runners' cache folders .cache, .vite and .vitest apart) makes the run \"Couldn't tell\"."
+      ]
+    },
+    {
+      "id": "setup-output-code-only-in-dependencies",
+      "status": "enforced",
+      "text": "In a contract run, setup output may hold code only inside the dependency folders, links stay inside their output folder, and Python byte code never lands in the copy.",
+      "tests": [
+        "test_byte_code_the_install_plants_next_to_the_source_is_refused",
+        "test_a_dependency_link_that_points_outside_its_folder_is_refused",
+        "test_importable_build_output_outside_the_dependency_folders_is_refused",
+        "test_executable_output_outside_the_dependency_folders_is_refused",
+        "test_control_a_build_step_that_compiles_python_leaves_nothing_in_the_copy"
+      ],
+      "claims": [
+        "Setup output may hold code only inside the dependency folders (node_modules, .venv and venv, and site-packages or node_modules in the run's HOME): an executable file or a file named like code anywhere else, and a link that points outside its own output folder (a virtual environment's link to its Python apart), stop the run, and Python's byte code never lands in the copy, since each part of a run keeps it in its own folder (`PYTHONPYCACHEPREFIX`)."
+      ]
+    },
+    {
+      "id": "contract-run-separate-parts",
+      "status": "enforced",
+      "text": "In a contract run the started app cannot write the copy, the check's files or its results (a try stops it and the run is couldn't tell), and every locked file is hashed again before and after the check.",
+      "tests": [
+        "test_an_app_that_rewrites_the_check_before_it_runs_is_couldnt_tell",
+        "test_an_app_that_rewrites_the_junit_report_while_the_check_runs_is_couldnt_tell",
+        "test_without_the_sandbox_the_hash_recheck_still_catches_a_rewritten_check",
+        "test_a_check_file_changed_while_the_check_runs_is_caught_after_it",
+        "test_control_an_honest_app_writes_its_data_and_temp_and_the_check_passes"
+      ],
+      "claims": [
+        "A started app that tries to write the copy, the run's HOME, the setup or check folders or the check's results by their own paths is stopped at once by the sandbox, and the run is \"Couldn't tell\".",
+        "Every locked file (the check and confirmation files, the check folder, the test runner's settings, the dependency manifests and the piece's own files and tests) is hashed again right before the check starts, right after it ends and after the confirmation, and any change makes the run \"Couldn't tell\", with the sandbox on or off."
+      ]
+    },
+    {
+      "id": "check-dir-locked",
+      "status": "enforced",
+      "text": "Every file in a contract's check folder (action.check_dir) is locked with the project's dependency manifests and lockfiles, no piece may own anything in the check folder, and a contract run refuses work that added or changed a file in it other than the piece's own test files.",
+      "tests": [
+        "test_check_dir_files_and_the_dependency_manifests_are_locked",
+        "test_an_omitted_helper_in_the_check_folder_is_locked_and_a_builder_that_changes_it_stops_the_piece",
+        "test_a_file_the_work_adds_to_the_check_folder_stops_the_contract_runs",
+        "test_control_the_same_work_without_the_added_file_passes",
+        "test_no_piece_may_own_anything_in_the_check_folder"
+      ],
+      "claims": [
+        "The project's dependency manifests and lockfiles (package.json, package-lock.json, pnpm-lock.yaml, yarn.lock, requirements*.txt, pyproject.toml, poetry.lock, Pipfile.lock, go.mod, go.sum, Gemfile.lock) are locked with the check."
+      ]
+    },
+    {
+      "id": "check-import-scan",
+      "status": "enforced",
+      "text": "For a Python check, factory contracts check warns when a locked check file imports a project module that is outside the locked files and is not the code under test.",
+      "tests": [
+        "test_a_python_check_importing_an_unlocked_project_module_gets_a_warning"
+      ],
+      "claims": [
+        "For a Python check, `factory contracts check` warns when a locked check file imports a project module that is outside the locked files and is not the code under test."
+      ]
+    },
+    {
+      "id": "sandbox-macos",
+      "status": "enforced",
+      "text": "On macOS every agent and every project command runs inside Apple's sandbox-exec with rules Factory writes for it: no reading or writing of the Factory home, build folders, gateway key files or private folders (an agent's program may read only what it needs to sign in), writing only in its own copy and temporary folders, no signals outside the sandbox, and for project commands no network beyond this computer and approved hosts.",
+      "tests": [
+        "test_a_builder_cannot_read_the_record_key",
+        "test_a_builder_cannot_append_a_sealed_approval",
+        "test_a_builder_cannot_run_factory_contracts_approve",
+        "test_a_builder_cannot_edit_the_outbox",
+        "test_a_builder_cannot_read_ssh_or_the_machine_settings",
+        "test_a_builder_cannot_signal_factory_or_other_programs",
+        "test_a_builder_writes_only_its_copy_and_its_temporary_folder",
+        "test_a_program_gets_only_the_paths_it_needs_and_never_its_settings",
+        "test_a_check_cannot_reach_the_internet",
+        "test_a_check_cannot_read_the_build_folder",
+        "test_a_check_cannot_read_the_gateway_key_file",
+        "test_a_check_writes_only_its_own_run_folder",
+        "test_a_check_cannot_read_private_folders",
+        "test_only_approved_hosts_are_reached_through_factorys_proxy",
+        "test_a_real_contract_run_passes_inside_the_sandbox",
+        "test_d_an_honest_strong_check_passes_with_both_badges_and_merges"
+      ],
+      "claims": [
+        "Agents and project commands cannot read or change the Factory home: the build folders, the record and its key, the seals, the outbox and your machine settings.",
+        "Agents and project commands cannot read the gateway's key files or your private folders (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.claude`, `~/.codex`, your keychains, browser profiles and the rest of the `sandbox.private` list), apart from the sign-in files of an agent's own program below.",
+        "Agents and project commands can write only in the folder they work in (a piece's own copy, or the folder a contract run made) and their own temporary folders.",
+        "Nothing inside the sandbox can stop or signal Factory or your other programs.",
+        "So an agent cannot read the record key, add a sealed line to the record, approve a contract with `factory contracts approve`, or edit a message in the outbox, and a project check cannot read the build folder or the gateway's key.",
+        "Agents cannot read or change the Factory home or the build folder, so never ask an agent to run `factory` commands; you run them.",
+        "Agents: the same denials, except the exact files their own program needs to sign in; writing only in the folder they work in (never its `.git`) and their own temporary folder; no direct network connection, only Factory's agent proxy to public addresses (chained to the proxy you list in `sandbox.agent_proxy` when you list one), sockets in your home folder closed; no signals outside.",
+        "An agent's own program may read the files it needs to sign in, and never write the files that hold its settings or standing instructions.",
+        "Project commands cannot reach the internet: on this computer they reach only their own run's app, spare ports, gateway and proxy, never ports 4242 and 7878, plus the hosts you approve, over https through Factory's proxy.",
+        "On macOS every agent run (`factory run`, the driver's builders, test writers and checkers, reviewers, the researcher, summaries, preflight's model probes) and every command that runs the project's code (installs, builds, piece checks, the fast tests, every `factory step` except release steps, eval runs and eval measures, `factory run --kind command`, bootstrap's engine-test runs, and every command of a contract run: install, build, setup, start, ready, check and confirm) start inside `/usr/bin/sandbox-exec` with rules Factory writes for that one command (`scripts/sandbox.py`).",
+        "With the sandbox on (the default on macOS), every agent and every project command Factory runs for pieces and contract runs runs inside it and cannot read or write the Factory home, so it cannot reach the record key, the record, the outbox or `factory contracts approve`.",
+        "Project commands: no reading or writing of the Factory home, the build folder, the gateway's key files or the private folders; writing only in the run's own folder, each part of a contract run in its own places (install and build steps in the copy, HOME and their TMPDIR; the setup command there and in the data folder; the started app only in the data folder and its own TMPDIR; the check in the copy, HOME, the data folder, its own TMPDIR and its fresh results folder, which nothing else in the run can write); outbound network only to their own run's ports on this computer, never ports 4242 and 7878, plus the approved hosts over https through Factory's proxy (`HTTPS_PROXY`); no signals to programs outside the sandbox."
+      ]
+    },
+    {
+      "id": "sandbox-no-quiet-fallback",
+      "status": "enforced",
+      "text": "When the sandbox is on and cannot be used, Factory refuses to run the agent or command and says why; only the owner's machine settings can turn it off, with a reason, and the board then says Not sandboxed.",
+      "tests": [
+        "test_a_missing_sandbox_exec_stops_every_command_and_says_so",
+        "test_a_profile_that_does_not_apply_stops_the_command",
+        "test_factory_run_refuses_an_agent_when_the_sandbox_cannot_be_used",
+        "test_only_the_owners_machine_settings_turn_it_off_and_only_with_a_reason",
+        "test_on_by_default_on_macos_and_off_with_bubblewrap_named_on_linux"
+      ],
+      "claims": [
+        "When the sandbox is on and cannot be used (`sandbox-exec` is missing, or a rule set does not apply), Factory refuses to run the agent or the command and says why, with no quiet fallback.",
+        "Only your machine settings file can turn it off, and only with a reason; the board then says Not sandboxed.",
+        "Settings, in your machine settings file `<Factory home>/config.json` only; the same key in a project's `factory.json` is ignored with a warning, so a file an agent could change never loosens the sandbox",
+        "When the sandbox is on and cannot be used (`sandbox-exec` is missing, or a rule set does not apply), Factory refuses: a contract run is \"Couldn't tell\" with the reason and runs no command, an agent launch fails with exit 126, and a piece check, install or fast test run is refused, each with one plain sentence."
+      ]
+    },
+    {
+      "id": "gateway-key-on-stdin",
+      "status": "enforced",
+      "text": "The gateway gets its keys on its standard input from Factory, never in its environment.",
+      "tests": [
+        "test_a_check_cannot_find_the_key_in_the_gateways_environment",
+        "test_the_gateway_starts_with_only_what_it_needs"
+      ],
+      "claims": [
+        "Factory reads the key and hands it to the gateway on its standard input, so the key is never in the gateway's environment."
+      ]
+    },
+    {
+      "id": "outbox-show-message",
+      "status": "enforced",
+      "text": "factory report --show-message prints an outbox message only while the record is whole and the file's fingerprint matches its sealed owner_message line.",
+      "tests": [
+        "test_the_message_factory_wrote_is_shown",
+        "test_a_changed_message_is_refused_right_before_use",
+        "test_a_message_with_no_sealed_line_is_refused",
+        "test_a_message_whose_facts_changed_after_it_was_written_is_refused",
+        "test_control_the_message_is_shown_while_its_facts_hold",
+        "test_a_message_line_without_a_facts_fingerprint_is_refused",
+        "test_the_check_and_the_whole_write_happen_under_a_shared_record_lock",
+        "test_the_direct_report_reads_the_record_and_the_goals_under_one_shared_lock",
+        "test_a_new_message_is_printed_only_through_verified_message_under_the_lock",
+        "test_a_line_added_between_writing_and_printing_keeps_the_stale_message_from_the_owner"
+      ],
+      "claims": [
+        "Read each one right before sending with `factory report --show-message <file>`: it prints the message only when its fingerprint is still the one on its sealed record line and the facts it was written from still hold, and refuses a message changed after Factory wrote it or one whose facts changed since (a later failed check, a reopened call, a changed result).",
+        "It prints the message only when every line of the record is sealed, the chain and its anchor are whole, the file's fingerprint is the one on its sealed `owner_message` line, and the facts recomputed now have the fingerprint that line sealed (`facts_sha256`); a message changed after Factory wrote it, one no sealed line names, or one whose facts changed since it was written (\"the facts changed since this message was written\") is refused and nothing is printed.",
+        "It holds a shared lock on the record from that check through the last byte it prints, so no line can be added to the record in between.",
+        "Every direct report is computed under a shared lock on the record, so its facts and goal results come from one view of it, and the new message is printed only through the check `--show-message` makes, under that lock again, so a line added after the facts were read keeps it from being shown."
+      ]
+    },
+    {
+      "id": "record-anchor",
+      "status": "enforced",
+      "text": "After every append the count of sealed lines and the last seal are kept outside the build folder, and reading the record checks them, so lines removed from its end are found.",
+      "tests": [
+        "test_the_anchor_lives_outside_the_build_folder_and_follows_every_append",
+        "test_removing_the_last_lines_of_the_record_is_found",
+        "test_a_missing_anchor_is_found",
+        "test_a_sealed_line_added_after_the_anchor_is_a_finding",
+        "test_an_append_whose_anchor_cannot_be_written_fails_and_leaves_no_unanchored_line"
+      ],
+      "claims": [
+        "The record's anchor: every append updates, under the record's lock, the number of sealed lines and the last seal in `<Factory home>/anchors/<project>/<build>.json`, outside the build folder; when the anchor cannot be written the append fails loudly and its line is taken back out, so no line is left unanchored.",
+        "Reading the record requires exactly that many sealed lines ending in that seal: lines removed from the end, and sealed lines added after the anchor (by someone holding the record key but not the anchor), are findings, the owner report refuses such a record, and Factory adds nothing more to it."
+      ]
+    },
+    {
+      "id": "record-fails-closed",
+      "status": "enforced",
+      "text": "Every reader that grants or proves something (approvals and waivers, verdicts, goal results, the merge guard, test locks, the board and the owner report) reads the record through one anchor-aware reader that returns nothing when the record or its anchor has any finding; the board then shows one warning instead of results.",
+      "claims": [
+        "When the record and that count disagree, nothing on the record counts: no approval, waiver, result, test lock or merge proof.",
+        "The anchor governs every reading that grants or proves something: approvals and waivers, verdicts, goal results, the merge guard, test locks, the board and the owner report all read the record through one reader (`trusted_record`) that returns no line at all when the record or its anchor has any finding (a missing anchor, a cut or extended tail, a broken chain, an unsealed line), so lines cut from the end never bring an older approval or result back and sealed lines added past the anchor never count; the board then shows one plain warning instead of results."
+      ],
+      "tests": [
+        "test_cutting_the_newest_approval_does_not_bring_the_older_one_back",
+        "test_cutting_a_failed_result_does_not_bring_the_older_pass_back",
+        "test_an_approval_sealed_after_the_anchor_is_not_trusted",
+        "test_a_pass_and_a_verdict_sealed_after_the_anchor_are_not_trusted",
+        "test_a_missing_anchor_gives_no_authority",
+        "test_a_hand_typed_line_gives_no_authority",
+        "test_cutting_a_lock_line_off_the_record_still_refuses",
+        "test_the_board_command_shows_the_one_warning"
+      ]
+    },
+    {
+      "id": "copies-outside-build",
+      "status": "enforced",
+      "text": "Piece copies and contract run copies live outside the build folder and the Factory home; a copy inside the build folder is refused.",
+      "tests": [
+        "test_a_piece_copy_lives_outside_the_build_folder_and_the_factory_home",
+        "test_factory_refuses_a_piece_copy_inside_the_build_folder",
+        "test_the_driver_puts_each_piece_copy_outside_the_build_folder",
+        "test_piece_checks_installs_and_fast_tests_never_get_the_owners_environment"
+      ],
+      "claims": [
+        "Each piece's copy lives outside the build folder and outside the Factory home, in `<Factory home>-copies/<project>/<build>/<piece>`, and contract runs use a fresh folder in the system's temporary folder."
+      ]
+    },
+    {
+      "id": "sandbox-every-project-path",
+      "status": "enforced",
+      "text": "Every path that runs project code runs it inside the project sandbox with the short environment: eval runs (factory eval run), eval measures and every other factory step except release steps, factory run --kind command, bootstrap's engine-test runs; preflight's model probes run under the agent sandbox. None can read the record key or the owner's exported keys.",
+      "tests": [
+        "test_c1_an_eval_run_cannot_read_the_record_key_or_the_owners_keys",
+        "test_c1_an_eval_measure_cannot_read_the_record_key_or_the_owners_keys",
+        "test_c1_bootstrap_runs_the_repositorys_code_inside_the_sandbox",
+        "test_c1_factory_run_kind_command_runs_inside_the_sandbox",
+        "test_c1_a_preflight_model_probe_runs_under_the_agent_profile"
+      ],
+      "claims": [
+        "Every command that runs your project's code runs inside the sandbox with the short environment, except release steps: installs, builds, piece checks, fast tests, every `factory step` except release steps, eval runs and eval measures, `factory run --kind command`, bootstrap's engine-test runs and every command of a contract run.",
+        "Every path that runs project code runs it inside the project sandbox with the short environment, so none can read the record key and none starts with your exported keys in its environment: eval runs (`factory eval run`), eval measures and every other `factory step` except release steps, `factory run --kind command` and bootstrap's engine-test runs; preflight's model probes run under the agent rules."
+      ]
+    },
+    {
+      "id": "release-owner-run-unsafe",
+      "status": "enforced",
+      "text": "Release steps run outside the sandbox only when the owner passes --owner-unsandboxed; their record lines say owner-run and not evidence, they never count as a test result, and the board warns that they ran outside the sandbox.",
+      "tests": [
+        "test_c1_a_release_step_needs_the_owners_flag_and_is_never_evidence"
+      ],
+      "claims": [
+        "Release steps run outside the sandbox only when you add `--owner-unsandboxed` (for example `factory step release.steps.publish --owner-unsandboxed`); their record lines say owner-run and not evidence, they never count as a test result, and the board warns that they ran outside the sandbox.",
+        "Release steps run outside the sandbox only when you pass `--owner-unsandboxed`; their record lines say owner-run and not evidence, they never count as a test result, and the board warns that they ran outside the sandbox.",
+        "Factory refuses a release step without `--owner-unsandboxed`, records it as owner-run and never as evidence, and the board warns that it ran outside the sandbox."
+      ]
+    },
+    {
+      "id": "sandbox-git-metadata",
+      "status": "enforced",
+      "text": "Project commands and agents cannot write the copy's .git file or folder, any .git inside it or above it, the git folder a worktree's .git points to, or move the copy away; Factory's own git commands run outside the sandbox.",
+      "tests": [
+        "test_c2_a_project_command_cannot_write_git_metadata",
+        "test_c2_a_project_command_in_a_copy_is_protected_by_default",
+        "test_c2_an_agent_cannot_write_git_metadata_and_factorys_git_still_works",
+        "test_c2_an_install_that_rewrites_git_stops_the_contract_run"
+      ],
+      "claims": [
+        "Project commands and agents cannot write the copy's `.git` file or folder, any `.git` inside it or above it, or the git folder a worktree's `.git` points to, and cannot move the copy away; Factory's own git commands run outside the sandbox.",
+        "Git metadata: project commands and agents cannot write the copy's `.git` file or folder, any `.git` inside it or above it, or the git folder a worktree's `.git` points to, and cannot move the copy away; Factory's own git commands run outside the sandbox."
+      ]
+    },
+    {
+      "id": "sandbox-own-run-ports",
+      "status": "enforced",
+      "text": "A project command reaches only its own run's ports on this computer (its app, its spare ports, its gateway and its proxy); each gateway and proxy refuses a request without its own run's secret token, so a second run cannot use the first run's gateway or proxy.",
+      "tests": [
+        "test_h3_a_second_run_cannot_reach_the_first_runs_gateway_or_proxy",
+        "test_h3_any_other_port_on_this_computer_is_closed",
+        "test_h3_the_gateway_refuses_a_request_without_its_runs_token",
+        "test_h3_the_proxy_refuses_a_request_without_its_runs_token",
+        "test_this_runs_own_ports_are_reachable_and_factorys_ports_are_not"
+      ],
+      "claims": [
+        "Project commands cannot reach the internet: on this computer they reach only their own run's app, spare ports, gateway and proxy, never ports 4242 and 7878, plus the hosts you approve, over https through Factory's proxy.",
+        "Each gateway and proxy refuses a request without its own run's secret token, so one run cannot use another run's gateway or proxy.",
+        "A project command reaches only its own run's ports on this computer (its app, its spare ports, its gateway and its proxy), and each gateway and proxy refuses a request without its own run's secret token, so a second run cannot use the first run's gateway or proxy."
+      ]
+    },
+    {
+      "id": "sandbox-no-deputies",
+      "status": "enforced",
+      "text": "Inside the sandbox nothing listens on a network port except a project's own app and spare ports and a builder's own private ports, and nothing submits launchd jobs, runs osascript or the schedulers, sends Apple events, opens other apps, uses the clipboard or Spotlight, connects to ssh-agent, gpg-agent or Docker sockets, or (project code, and agents other than the one that signs in with it) uses the keychain service.",
+      "tests": [
+        "test_h4_a_project_listens_only_on_its_own_app_port",
+        "test_h4_an_agent_cannot_listen_on_any_port",
+        "test_h4_no_osascript_and_no_scheduler",
+        "test_h4_no_launchd_job",
+        "test_h4_no_clipboard",
+        "test_h4_no_opening_another_app",
+        "test_h4_sensitive_services_are_refused",
+        "test_h4_no_ssh_agent_or_private_socket",
+        "test_a_builder_cannot_listen_on_a_port_outside_its_set"
+      ],
+      "claims": [
+        "Project commands listen only on their own app port (`FACTORY_PORT`) and spare ports (`FACTORY_SPARE_PORTS`), and agents listen on no network port except a builder on its own private ports (`FACTORY_BUILDER_PORTS`).",
+        "Nothing inside the sandbox can submit launchd jobs, run osascript, cron or at, send Apple events, open other apps, use the clipboard or Spotlight, or connect to your ssh-agent, gpg-agent or Docker sockets, and project code cannot use the keychain service.",
+        "Listening: a project command may listen only on its contract run's app port (`FACTORY_PORT`), its spare ports (`FACTORY_SPARE_PORTS`, three ports separated by commas, given to every project command) and sockets in its own folders; agents listen on no network port except a builder on its own private ports (`FACTORY_BUILDER_PORTS`).",
+        "Helpers outside the sandbox: inside the sandbox nothing submits launchd jobs, runs osascript, cron, at or batch, sends Apple events, opens other apps (LaunchServices), uses the clipboard or Spotlight, or connects to your ssh-agent, gpg-agent or Docker sockets, and project code never uses the keychain service."
+      ]
+    },
+    {
+      "id": "agent-scrubbed-environment",
+      "status": "enforced",
+      "text": "Agents start with a scrubbed environment (no exported service keys, SSH_AUTH_SOCK, cloud settings, FACTORY_HOME or build name; the owner may add names with sandbox.agent_env), and codex may read only ~/.codex itself, auth.json and config.toml and write only installation_id.",
+      "tests": [
+        "test_h5_an_agent_starts_with_no_exported_keys_or_agent_sockets",
+        "test_h5_the_owner_can_add_a_name_an_agent_program_needs",
+        "test_h5_codex_reads_only_its_sign_in_and_settings_and_writes_only_its_installation_id"
+      ],
+      "claims": [
+        "For Claude Code that is two keychain files; Codex may read the `~/.codex` folder itself, `auth.json` and `config.toml` (read, not replace), and may write only `installation_id` there.",
+        "Agents start with a short environment: no exported service keys, `SSH_AUTH_SOCK`, cloud settings, `FACTORY_HOME` or build name.",
+        "The agent's environment: agents start with a scrubbed environment (no exported service keys, `SSH_AUTH_SOCK`, cloud settings, `FACTORY_HOME` or build name), and you may add names with `sandbox.agent_env`.",
+        "Codex may read only the `~/.codex` folder itself, `auth.json` and `config.toml`, and write only `installation_id`."
+      ]
+    },
+    {
+      "id": "release-machine-only",
+      "status": "enforced",
+      "text": "Release commands come only from the owner's machine settings file, under the project folder's path; a project's release block is ignored with a warning, and preflight --release, like every release step, needs --owner-unsandboxed.",
+      "claims": [
+        "Release commands (`release.preflight`, `release.steps` and `release.smoke`) come only from your machine settings file, listed under the project folder's full path; a `release` block in a project's `factory.json` is ignored with a warning, and `factory preflight --release` also needs `--owner-unsandboxed`.",
+        "Release commands (`release.preflight`, `release.steps` and `release.smoke`) come only from your machine settings file, under the project folder's full path, for example `\"release\": {\"/Users/you/code/app\": {\"preflight\": [...], \"steps\": [...], \"smoke\": [...]}}`; a `release` block in a project's `factory.json` is ignored with a warning, so a file anyone working on the project could change never names a command Factory runs outside the sandbox.",
+        "The release login checks of `factory preflight --release` also run outside the sandbox, as your own user, so `factory preflight --release` refuses to run them without `--owner-unsandboxed` too."
+      ],
+      "tests": [
+        "test_preflight_release_never_runs_a_command_from_the_project_file",
+        "test_a_release_step_from_the_project_file_never_runs",
+        "test_control_the_owners_machine_release_check_runs_only_with_the_owners_flag",
+        "test_control_the_owners_machine_release_step_runs_with_the_owners_flag",
+        "test_release_commands_for_another_folder_do_not_apply_here"
+      ]
+    },
+    {
+      "id": "sandbox-agent-no-loopback",
+      "status": "enforced",
+      "text": "Agents connect nowhere directly: only Factory's agent proxy, which refuses this computer's own addresses and every loopback, private and link-local address, a local model server, an owner-listed proxy, the ports the owner lists and a builder's own private ports, so a token read from a run's programs cannot be used against its gateway, proxy or app.",
+      "claims": [
+        "Agents cannot connect anywhere directly: they reach the internet only through Factory's agent proxy, which refuses this computer's own addresses and every loopback, private and link-local address, and on this computer only a local model server (Ollama's 11434), the ports you list in `sandbox.agent_ports` and, for a builder, its own private ports, so an agent that reads a run's token from that run's programs still cannot use its gateway or proxy.",
+        "No port on this computer is open to an agent except a local model server (Ollama's 11434), its own Factory agent proxy, the ports you list in `sandbox.agent_ports` and, for a builder, its own private ports, never ports 4242 and 7878, and no other address is open to it directly, so an agent that reads a run's token from that run's programs still cannot use its gateway or proxy, or reach a contract run's app through any address of this computer.",
+        "Seatbelt names no address but localhost and every address, so the private, link-local and loopback ranges are closed through the proxy instead: Factory's agent proxy opens a tunnel only to a public address, and refuses this computer's own addresses (read from its network interfaces, IPv4 and IPv6, with 0.0.0.0 and ::) and every loopback, private, link-local, shared or reserved address, whatever name leads there, and connects only to the address it checked; Factory's proxy for project commands refuses an approved host with such an address the same way."
+      ],
+      "tests": [
+        "test_an_agent_with_a_stolen_token_cannot_use_the_runs_gateway_or_proxy",
+        "test_an_agent_cannot_reach_any_run_port_on_this_computer",
+        "test_control_an_agent_still_reaches_a_local_port_the_owner_allows",
+        "test_an_agent_cannot_reach_an_app_on_this_computers_own_address",
+        "test_an_agent_cannot_reach_this_computer_through_the_any_addresses",
+        "test_an_agent_cannot_connect_directly_to_a_private_or_link_local_address",
+        "test_a_local_proxy_named_only_in_the_environment_is_not_opened",
+        "test_control_a_proxy_the_owner_lists_in_the_machine_settings_is_used",
+        "test_control_an_agent_reaches_factorys_own_proxy_and_its_local_model_server_port",
+        "test_factorys_agent_proxy_refuses_every_local_and_private_destination",
+        "test_the_projects_host_proxy_refuses_an_approved_host_that_is_local",
+        "test_a_second_concurrent_builder_cannot_connect_to_it",
+        "test_no_other_agent_reaches_it_through_this_computers_network_address"
+      ]
+    },
+    {
+      "id": "check-reads-only-what-is-under-test",
+      "status": "enforced",
+      "text": "With the sandbox on, a contract run's check cannot read the files its piece owns that are not the goal's subject.files, so a builder-owned helper outside the code under test cannot decide the result.",
+      "claims": [
+        "With the sandbox on, the check of a contract that names `subject.files` cannot read the other files its piece owns: a Seatbelt rule in the check's own profile refuses them, so a helper the builder owns that is not the code under test cannot decide the result, while the check folder, the locked files, the piece's tests, the subject files, the language runtime, the system and the files in the dependency folders that no piece owns stay readable."
+      ],
+      "tests": [
+        "test_a_builder_owned_helper_outside_subject_files_cannot_decide_the_check",
+        "test_the_check_profile_denies_reading_the_helper_with_a_real_seatbelt_rule",
+        "test_control_a_helper_named_in_subject_files_is_read_and_honest_work_passes",
+        "test_control_without_subject_files_every_owned_file_is_under_test"
+      ]
+    },
+    {
+      "id": "contract-run-one-name-per-file",
+      "status": "enforced",
+      "text": "In a contract run every file in the copy, the data folder, the run's HOME and the results folder has one name: a hard link, the same file twice by device and inode, a locked file replaced by another, or a replaced folder stops the run, after every setup step and before and after the check.",
+      "claims": [
+        "The sandbox goes by path, and one file can have two names (a hard link), so after every install, build and setup step, right before the check, right after it and after the confirmation, a file in the copy, the data folder, the run's HOME or the results folder with more than one name, the same file (device and inode) found twice across those folders, a locked file replaced by another file with the same bytes, or one of those folders replaced makes the run \"Couldn't tell\", with the sandbox on or off."
+      ],
+      "tests": [
+        "test_a_locked_helper_hard_linked_into_the_data_folder_and_edited_by_the_app_never_passes",
+        "test_two_names_for_one_file_across_the_runs_folders_are_refused",
+        "test_control_honest_dependencies_and_an_honest_app_still_pass"
+      ]
+    },
+    {
+      "id": "contract-run-fresh-root",
+      "status": "enforced",
+      "text": "After the setup steps of a contract run, Factory stops the setup processes it finds still running from the staging folder and builds a new folder no setup step could write, from git's own bytes and the sealed setup output and data snapshot copied byte for byte; the app, the check and the confirmation run only there, on new ports.",
+      "claims": [
+        "When the install, build and setup steps end, Factory moves their staging folder aside, stops every process it finds still running from it (by process id: its working folder, program or an open file is in the staging folder; never by name), and builds a new folder that, with the sandbox on, no setup step could ever write, from the commit's files written from git's own bytes and modes and the sealed setup output and the sealed data snapshot copied byte for byte, never linked; the app, the check and the confirmation run only there, on new ports."
+      ],
+      "tests": [
+        "test_a_detached_setup_process_that_swaps_the_subject_during_the_check_never_passes",
+        "test_a_detached_setup_process_hidden_from_the_scan_still_cannot_change_the_run_folder",
+        "test_the_run_folder_is_new_and_the_setup_profile_cannot_write_it_even_through_the_staging_path",
+        "test_control_an_honest_setup_with_dependency_output_still_passes_from_the_new_root",
+        "test_control_honest_plain_data_is_sealed_named_in_setup_output_and_the_run_passes"
+      ]
+    },
+    {
+      "id": "contract-run-process-limit-said",
+      "status": "enforced",
+      "text": "A result and the owner's report say plainly that a setup process that escaped could not be ruled out whenever a contract run found one still running after setup or could not look.",
+      "claims": [
+        "A setup process that left the staging folder completely is not found, but with the sandbox on it can write nothing the check reads and cannot listen on the run's ports; it could still call the run's gateway, so a result and the owner's report say plainly that a setup process that escaped could not be ruled out whenever Factory found one or could not look."
+      ],
+      "tests": [
+        "test_a_detached_setup_process_that_swaps_the_subject_during_the_check_never_passes",
+        "test_a_detached_setup_process_hidden_from_the_scan_still_cannot_change_the_run_folder",
+        "test_a_run_that_found_setup_processes_is_said_plainly_to_the_owner",
+        "test_a_run_that_could_not_look_for_setup_processes_is_said_plainly_to_the_owner",
+        "test_with_the_sandbox_off_the_owner_is_told_the_run_folder_could_still_be_changed",
+        "test_control_runs_that_looked_and_found_none_carry_no_process_limit",
+        "test_control_an_honest_setup_with_dependency_output_still_passes_from_the_new_root"
+      ]
+    },
+    {
+      "id": "check-closes-owned-dependency-files",
+      "status": "enforced",
+      "text": "The check cannot read a tracked file its piece owns in node_modules, .venv or venv outside subject.files, and factory contracts check refuses a plan where a piece owns files in a dependency folder its goal's subject.files does not name.",
+      "claims": [
+        "Red team 9: the files the piece owns are taken from the tree under test itself, so a tracked file the piece owns in node_modules, .venv or venv is closed like any other, and `factory contracts check` refuses a plan where a piece owns files in a dependency folder that its goal's `subject.files` does not name."
+      ],
+      "tests": [
+        "test_a_tracked_owned_helper_in_each_dependency_folder_cannot_decide_the_check",
+        "test_control_a_dependency_helper_named_in_subject_files_is_read_and_honest_work_passes",
+        "test_a_piece_that_owns_files_in_a_dependency_folder_outside_subject_files_is_refused",
+        "test_control_an_owned_dependency_file_named_in_subject_files_is_accepted"
+      ]
+    },
+    {
+      "id": "agent-owner-proxy-chained",
+      "status": "enforced",
+      "text": "An owner-listed agent proxy is never open to agents directly: Factory's agent proxy checks every destination and chains to the owner's proxy at its exact address for the checked address.",
+      "claims": [
+        "A proxy you list in `sandbox.agent_proxy` is never open to agents directly: Factory's agent proxy makes the same checks and then asks your proxy, at its exact address, for the very address it checked.",
+        "Red team 9: the agent's sandbox never opens your proxy's port, on this computer or any other address; Factory's agent proxy makes every check above, resolves the name itself and asks your proxy, at the exact address you listed (with the user and password in it, if any), for a tunnel to the very address it checked, never the name."
+      ],
+      "tests": [
+        "test_a_local_owner_proxy_is_not_open_to_the_agent_directly",
+        "test_an_owner_proxy_on_another_address_opens_no_port_on_any_address",
+        "test_factorys_relay_chains_to_the_owner_proxy_and_still_refuses_local_destinations",
+        "test_control_a_proxy_the_owner_lists_in_the_machine_settings_is_used"
+      ]
+    },
+    {
+      "id": "contract-run-data-sealed",
+      "status": "enforced",
+      "text": "In a contract run, of the install, build and setup steps only the setup command may write the data folder, and only plain data: it is snapshotted when setup ends (path, sha256, mode and link target of files and links; folders by path), code, executables, special files and links named like code or pointing outside it are refused, and the snapshot is sealed in setup-output.json, copied into the run folder with the sealed copier and named by a pass.",
+      "claims": [
+        "The install and build steps' sandbox denies the data folder (`FACTORY_DATA`), and with the sandbox off anything they leave there stops the run; when the contract's setup command ends, Factory snapshots the data folder (path, sha256, mode and link target of every file and link; folders are recorded by path and made again with Factory's usual folder mode), stops the run on code, an executable file, a special file, or a link named like code or pointing outside the data folder, seals the snapshot in `setup-output.json`, copies only that snapshot into the new folder, and a pass names it."
+      ],
+      "tests": [
+        "test_a_build_step_that_writes_a_helper_into_the_data_folder_is_refused",
+        "test_an_install_step_that_writes_the_data_folder_is_refused_even_plain_data",
+        "test_with_the_sandbox_off_a_build_step_that_writes_the_data_folder_is_still_refused",
+        "test_the_build_profile_does_not_name_the_data_folder_as_writable_and_traps_it",
+        "test_a_setup_step_that_writes_a_code_file_into_data_is_refused",
+        "test_a_setup_step_that_writes_an_executable_into_data_is_refused",
+        "test_a_link_in_data_that_points_outside_it_is_refused",
+        "test_control_honest_plain_data_is_sealed_named_in_setup_output_and_the_run_passes"
+      ]
+    },
+    {
+      "id": "builder-private-ports",
+      "status": "enforced",
+      "text": "Each builder call gets its own private ports (FACTORY_BUILDER_PORTS) to start and try the app it builds; only its own sandbox may listen on them or reach them, no other agent, project command or contract run can, and they never overlap a contract run's ports, also when the builders run from different Factory homes: the reservations are kept once per user for the whole computer.",
+      "tests": [
+        "test_each_builder_gets_its_own_free_private_ports_in_its_environment",
+        "test_a_builder_starts_a_tiny_http_server_on_its_first_private_port_and_curls_it",
+        "test_a_second_concurrent_builder_cannot_connect_to_it",
+        "test_no_other_agent_reaches_it_through_this_computers_network_address",
+        "test_a_test_writer_or_checker_agent_cannot_connect_to_it",
+        "test_a_project_command_cannot_connect_to_it_even_when_handed_the_port",
+        "test_a_builder_cannot_listen_on_a_port_outside_its_set",
+        "test_builder_ports_never_overlap_the_ports_contract_runs_get",
+        "test_concurrent_reservations_never_share_a_port_and_a_port_in_use_is_skipped",
+        "test_a_port_given_back_rests_while_others_are_free_and_a_dead_holder_is_taken_back",
+        "test_the_owner_cannot_open_a_builder_port_to_every_agent",
+        "test_control_a_test_writer_gets_no_private_ports_and_cannot_listen",
+        "test_the_port_book_is_one_private_folder_outside_every_factory_home",
+        "test_two_factory_homes_reserving_at_the_same_time_never_get_the_same_port",
+        "test_a_builder_from_one_factory_home_cannot_reach_a_builder_port_of_another_home"
+      ],
+      "claims": [
+        "A builder may start the app it is building and try it: each builder call gets three private ports of its own (`FACTORY_BUILDER_PORTS`), picked free when it starts and written on its call line, and no other agent, project command or contract run can reach them or listen on them.",
+        "Builder ports lie below the ports the system hands out, so a contract run's ports and a builder's ports never overlap.",
+        "Only that builder's sandbox may listen on them and reach them; every other profile (other builders, test writers, checkers, reviewers, project commands and contract runs) drops that whole range, also when it is handed one of those ports, and `sandbox.agent_ports` may not name one.",
+        "The range lies below 49152, where the system hands out every contract run's app, spare, gateway and proxy ports, and Factory never picks a run port inside it, so the two never overlap.",
+        "The ports are reserved in one book for all your Factory homes (`~/Library/Application Support/factory/ports` on macOS, mode 700), so two builders never get the same port, even when they run from different Factory homes.",
+        "Two builders never get the same private port, also when they run from different Factory homes: the lock and the reservation book are kept once per user for the whole computer, never in a Factory home (`~/Library/Application Support/factory/ports` on macOS, or `factory-ports-<uid>` in the system's temporary folder when that cannot be made, mode 700, closed to every sandbox), and every profile but the owning builder's drops the whole range, whichever Factory home started it."
+      ]
+    },
+    {
+      "id": "builder-leftovers-stopped",
+      "status": "enforced",
+      "text": "When a builder call ends, Factory stops what it started by process id, never by name: its process group, then the sandboxed processes that started after the call and work in, or hold a file in, its copy or temporary folder, or hold one of its private ports; a port anything still holds stays reserved, and a copy whose leftovers could not all be stopped is not merged until it is clean.",
+      "tests": [
+        "test_a_builder_call_tries_its_app_and_factory_stops_what_it_started",
+        "test_a_leftover_that_setsids_and_chdirs_to_root_holding_a_file_and_its_port_is_stopped",
+        "test_a_leftover_that_closes_every_file_and_only_holds_its_port_is_found_by_the_port_scan",
+        "test_a_port_anything_still_holds_is_kept_reserved_with_the_reason_and_never_handed_out",
+        "test_the_copy_is_not_merged_until_what_the_builder_left_is_gone",
+        "test_the_driver_does_not_merge_a_copy_a_builder_leftover_may_still_change",
+        "test_control_once_the_copy_is_clean_the_driver_merges_it"
+      ],
+      "claims": [
+        "When the call ends, Factory stops what the builder started, by process id and never by name: its process group, then every sandboxed process that started after the call and works in its copy or temporary folder, has a file open there, or listens on or is connected to one of its ports.",
+        "A port that anything still holds is not given back, and a copy whose leftovers could not all be found or stopped is not merged until it is clean.",
+        "A builder may run its project's own commands in its copy (for example `npm run dev` or `python app.py`) under its agent rules to try the app; when its call ends Factory stops what it started by process id, never by name: its whole process group, then every process of yours that started after the call did, runs inside a sandbox and works in its copy or its temporary folder, has a file open in them (`lsof -t +D`, limited to those two folders) or listens on or is connected to one of its private ports (`lsof -t -i TCP:<port>`, and UDP), looked for again until none is left, and the closing line says what was stopped (`builder_left_running`).",
+        "So a process that leaves the builder's process group with setsid and changes its working folder is still found by the file in its copy or the port it holds.",
+        "Then each port is checked once more: a port that anything still holds, or that lsof could not check, is not given back but kept reserved with the reason (`ports_kept` on the closing line, `kept` in the port book), and no builder gets it until lsof finds nothing on it.",
+        "When a leftover could not be found or stopped, the closing line says so (`builder_left_running.clean` false, with `why`), and the driver does not merge that piece's copy: before each merge it looks again, by process id, and stops what that call left; it merges once nothing is left, and otherwise waits and tells you why.",
+        "A builder may start the app it builds on its `FACTORY_BUILDER_PORTS` to try it (on 127.0.0.1), and Factory stops everything it started when its call ends."
+      ]
+    }
+  ]
+}

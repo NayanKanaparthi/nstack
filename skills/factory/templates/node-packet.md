@@ -1,6 +1,6 @@
 # Packet: <piece id> <piece name>, try <n>
 
-You are the maker for this piece. Build only this piece. Do not edit files outside the list below.
+You are the maker for this piece. Build only this piece. The rules for your role are in the kit's rule list (run `factory rules list`, or read `rules.json` in the kit). They are not repeated here.
 
 ## Goal
 
@@ -10,8 +10,6 @@ The acceptance criteria this piece must meet, in plain words.
 
 - path/one
 - path/two
-
-Everything else is read-only. Locked tests are inputs, never yours.
 
 ## Spec slice
 

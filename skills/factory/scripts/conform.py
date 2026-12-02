@@ -33,13 +33,18 @@ def _read_jsonl(path):
 
 def _norm_call(value):
     """The driver names builder calls <piece>.builder.<n>; the plan calls that role maker."""
-    import re
-    return re.sub(r"\.builder\.(\d+)$", r".maker.\1", value)
+    return lib.norm_call(value)
 
 
 def _call_id(row):
     value = row.get("call")
     return _norm_call(value) if isinstance(value, str) and value else None
+
+
+def kit_summary_call(row):
+    """True for the kit's own helper calls (the summary writer): never planned, never a gap.
+    The same rule as factory check (factorylib.kit_helper_call)."""
+    return lib.kit_helper_call(row)
 
 
 def compare(expected_rows, trace_rows):
@@ -61,7 +66,7 @@ def compare(expected_rows, trace_rows):
             order.append(key)
         else:
             spans[key].update({k: v for k, v in row.items() if v is not None})
-    logged = [spans[k] for k in order if _call_id(spans[k])]
+    logged = [spans[k] for k in order if _call_id(spans[k]) and not kit_summary_call(spans[k])]
 
     seen = {}
     for call in logged:
@@ -113,7 +118,13 @@ def main(argv):
         "items": [lib.departure_text(item) for item in dep["items"]],
         "unexplained_items": [lib.departure_text(item) for item in dep["unexplained_items"]],
     }
-    ok = not (missing or unplanned or duplicate or unfinished or deviations["unexplained"])
+    proof = __import__("proof")
+    contract_counts = proof.record_counts([r for r in trace_rows if isinstance(r, dict)], proof.plan_goal_map(bdir))
+    unproven = list((contract_counts or {}).get("merged_without_proof") or [])
+    lockmod = __import__("lock")
+    locked = [lockmod.problem_text(item) for item in lockmod.hand_problems(bdir)]
+    ok = not (missing or unplanned or duplicate or unfinished or deviations["unexplained"] or unproven
+              or locked)
     result = {
         "build": "%s/%s" % (chosen.project, chosen.id),
         "ok": ok,
@@ -123,16 +134,25 @@ def main(argv):
         "duplicate": duplicate,
         "unfinished": unfinished,
         "deviations": deviations,
+        "contracts": contract_counts,
+        "locked_tests_changed": locked,
     }
     if want_json:
         sys.stdout.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
     else:
         out = ["Plan compared with the record for %s: %s" % (result["build"], "conforms" if ok else "does not conform")]
         out.append("  " + ", ".join("%s %d" % (k, v) for k, v in counts.items()))
+        out.append("  " + lib.CALL_COUNT_NOTE)
         for title, items in (("missing", missing), ("unplanned", unplanned),
                              ("duplicate", duplicate), ("unfinished", unfinished)):
             for item in items:
                 out.append("  %s: %s" % (title, item))
+        if contract_counts:
+            out.append("  " + proof.counts_text(contract_counts))
+            for item in unproven:
+                out.append("  merged without proof: %s" % item)
+        for item in locked:
+            out.append("  locked test changed: %s" % item)
         out.append("  rule departures: %d (%d unexplained)" % (deviations["total"], deviations["unexplained"]))
         for item in deviations["items"]:
             out.append("    " + item)

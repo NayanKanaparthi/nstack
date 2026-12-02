@@ -7,9 +7,11 @@ scheduling, records, ownership, restart and exit reasons are decided here.
 Python 3.9 standard library only.
 """
 
+import fcntl
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -59,6 +61,46 @@ def _tail(text, count=TESTS_TAIL):
     return "\n".join(str(text or "").splitlines()[-count:])
 
 
+def launch_reason(detail):
+    """The plain reason a launch failed, from the recorded launch note: the kit's own refusal line
+    when there is one (for example a role with no effort), else the program's last words."""
+    text = " ".join(str(detail or "").split())
+    if not text:
+        return ""
+    found = text.rfind("factory: ")
+    if found >= 0:
+        text = text[found + len("factory: "):]
+    else:
+        head = re.match(r"^launch of (\S+) for \S+ ended with exit (\S+): (.*)$", text)
+        if head:
+            text = "the %s program ended with exit %s (%s)" % (head.group(1), head.group(2), head.group(3))
+    return text.strip().rstrip(".")
+
+
+_EFFORT_RE = re.compile(r"\brole ([A-Za-z0-9_-]+) has (?:no|a blank) effort\b")
+
+
+def launch_question(name, reason, plain_check=None):
+    """A plain owner question for a piece that could not start, short enough for the gate."""
+    effort = _EFFORT_RE.search(reason or "")
+    plain_reasons = []
+    if effort:
+        plain_reasons.append("the %s role has no effort setting" % effort.group(1).replace("-", " "))
+    elif reason.startswith("the ") and " program ended with exit " in reason:
+        plain_reasons.append(reason.split(" (", 1)[0])
+    if reason:
+        plain_reasons.append(reason[:160])
+    plain_reasons.append("its settings stopped the launch")
+    for why in plain_reasons:
+        text = "%s could not start: %s. Fix the settings, then ask for another try." % (name, why)
+        if len(text) <= 300 and (plain_check is None or not plain_check(text)):
+            return text
+    return "%s could not start. Fix the settings, then ask for another try." % name
+
+
+LAUNCH_RECOMMEND = "Fix the settings, then reopen the piece and run the build again."
+
+
 class _Driver(object):
     def __init__(self, spec, hooks):
         self.spec = spec
@@ -77,6 +119,8 @@ class _Driver(object):
         self.own_calls = bool(getattr(hooks, "records_own_calls", False))
         self.maker_numbers = self._seed_numbers()
         self.unblocks = self._unblock_counts()
+        self.contract_waits = {}  # piece -> plain reason its contracts are not approved (checked live)
+        self.leftover_waits = {}  # piece -> plain reason its copy is not merged yet: a builder left something running
 
     # -- records -----------------------------------------------------------
 
@@ -313,7 +357,7 @@ class _Driver(object):
         base = self.head_commit()
         worktree = self.worktrees.get(piece)
         if worktree is None:
-            destination = str(self.build_dir / "work" / piece)
+            destination = str(importlib.import_module("copies").copy_folder(self.build_dir, piece))
             worktree = self.hooks.create_worktree(piece, base, destination)
             self.worktrees[piece] = worktree
         round_number = self.top_round(piece) + 1
@@ -374,6 +418,7 @@ class _Driver(object):
                        if not (r.get("kind") == "verdict" and r.get("verdict") == "approved")]
         for record in records:
             self.ingest(record, done=done)
+        self.summaries()
         verdict_here = [r for r in records if r.get("kind") == "verdict"]
         number = self.top_round(piece)
         if failed_launch:  # a launch that never ran is not a round: no verdict, the stop is on record
@@ -381,8 +426,12 @@ class _Driver(object):
                 reason = "stopped_by_owner" if outcome.get("owner_stop") else "launch_failed"
                 self.add("loop_stop", node=piece, reason=reason, detail=str(failed_launch)[:400],
                          round=number, group=[piece] + self.dependents(piece))
+                if reason == "launch_failed":
+                    self.ask_launch_question(piece, failed_launch)
             return
         stopped_here = any(r.get("kind") == "loop_stop" for r in records)
+        if outcome.get("contract_block") and not verdict_here:
+            return  # no agent ran: the piece waits for the owner's approval, asked in start_ready
         if not verdict_here and not outside and not (stopped_here and self.is_held(piece)):
             number = outcome.get("round") if isinstance(outcome.get("round"), int) else number + 1
             self.add("verdict", node=piece, round=number, verdict=outcome.get("verdict") or "rejected",
@@ -403,6 +452,26 @@ class _Driver(object):
             self.add("loop_stop", node=piece, reason=outcome["loop_stop"], group=group)
         elif not any(r.get("kind") == "loop_stop" for r in records):
             self.retry_or_stop(piece)
+
+    def plain_name(self, piece):
+        specs = self.spec.get("loop_specs") if isinstance(self.spec.get("loop_specs"), dict) else {}
+        return (specs.get(piece) or {}).get("plain_name") or self.by_id[piece].get("plain_name") or piece
+
+    def ask_launch_question(self, piece, detail):
+        """A failed launch waits for the owner like any other stop: one question through the gate."""
+        opener = getattr(self.hooks, "open_question", None)
+        if not callable(opener):
+            return
+        check = None
+        try:
+            check = importlib.import_module("factorylib").plain_check
+        except Exception:
+            pass
+        question = launch_question(self.plain_name(piece), launch_reason(detail), check)
+        try:
+            opener(piece, question, LAUNCH_RECOMMEND)
+        except Exception:  # the stop is already on record; a lost question must not end the driver
+            pass
 
     def reject_own(self, piece, outcome, outside):
         number = self.top_round(piece) or outcome.get("round") or 1
@@ -436,12 +505,48 @@ class _Driver(object):
                     queue.append(dep)
         return [p["id"] for p in self.pieces if p["id"] in needed and self.is_held(p["id"])]
 
+    def proof_problem(self, piece):
+        """The merge guard (Factory v3): a plain reason when a goal of the piece has not passed its
+        contract (or been waived by the owner) for exactly the approved files, else None."""
+        guard = getattr(self.hooks, "proof_problem", None)
+        if not callable(guard):
+            return None
+        return guard(piece, (self.latest_verdict(piece) or {}).get("content_hash"))
+
+    def leftover_problem(self, piece):
+        """Red team 12, M1: a plain reason when a builder call of the piece left something running that Factory
+        could not find or stop (looked for again now), else None. The copy is not merged until it is clean."""
+        check = getattr(self.hooks, "leftover_problem", None)
+        found = check(piece) if callable(check) else None
+        if found:
+            self.leftover_waits[piece] = str(found)
+        else:
+            self.leftover_waits.pop(piece, None)
+        return found
+
     def merge_and_test(self, piece, worktree, paths, merged=None):
         if merged is None and self.red_pieces(piece):
             return  # never stack new work on a project whose tests are failing; it waits, approved
+        if merged is None and self.leftover_problem(piece):
+            return  # never merge a copy a builder's leftover may still change; it waits, approved, and is asked again
         if merged is None:
-            commit = self.hooks.merge_files(piece, worktree, paths)
-            self.add("merge", node=piece, commit=commit, paths=list(paths))
+            problem = self.proof_problem(piece)
+            if problem:
+                self.add("verdict", node=piece, round=self.top_round(piece), verdict="rejected", judged_by="kit",
+                         rubric_pass=[], rubric_fail=["PROOF"], sent_back=[problem])
+                return
+        if merged is None:
+            try:
+                commit = self.hooks.merge_files(piece, worktree, paths)
+            except Exception as exc:
+                if not getattr(exc, "merge_refused", False):
+                    raise
+                # the files about to be merged are not exactly the tested ones: nothing was merged
+                self.add("verdict", node=piece, round=self.top_round(piece), verdict="rejected", judged_by="kit",
+                         rubric_pass=[], rubric_fail=["PROOF"], sent_back=[str(exc)])
+                return
+            self.add("merge", node=piece, commit=commit, paths=list(paths),
+                     content_hash=(self.latest_verdict(piece) or {}).get("content_hash"))
         else:
             commit = merged
         began = self._now()
@@ -479,8 +584,8 @@ class _Driver(object):
                 for line in self.lines:
                     if line.get("kind") == "drive_start" and line.get("node") == pid and line.get("base"):
                         base = line["base"]
-                worktree = self.hooks.create_worktree(pid, base or self.head_commit(),
-                                                      str(self.build_dir / "work" / pid))
+                worktree = self.hooks.create_worktree(pid, base or self.head_commit(), str(
+                    importlib.import_module("copies").copy_folder(self.build_dir, pid)))
                 self.worktrees[pid] = worktree
             paths = list(self.hooks.changed_paths(pid, worktree))
             outside = self.outside_paths(pid, paths)
@@ -504,6 +609,22 @@ class _Driver(object):
             shutdown()  # no loop thread may start another launch, and no child is left alive
             self.running.clear()
 
+    def contract_block(self, piece):
+        """None, or why the piece's contracts are not approved as they are now (read live each time)."""
+        check = getattr(self.hooks, "contract_block", None)
+        found = check(piece) if callable(check) else None
+        if not found:
+            self.contract_waits.pop(piece, None)
+            return None
+        self.contract_waits[piece] = found.get("reason") if isinstance(found, dict) else str(found)
+        asker = getattr(self.hooks, "open_contract_question", None)
+        if callable(asker) and isinstance(found, dict) and found.get("question"):
+            try:
+                asker(piece, found["question"])
+            except Exception:  # the wait is on the board either way; a lost question must not end the driver
+                pass
+        return found
+
     def start_ready(self):
         ready = [p["id"] for p in self.pieces if self.startable(p["id"])]
         ready.sort(key=lambda pid: (-self.unblocks[pid], self.order[pid]))
@@ -511,6 +632,8 @@ class _Driver(object):
         for piece in ready:
             if len(self.running) >= self.limit:
                 break
+            if self.contract_block(piece):
+                continue  # no agent starts before the owner approved this piece's contracts as they are
             self.start_piece(piece)
             started.append(piece)
         return started
@@ -534,19 +657,37 @@ class _Driver(object):
                 elif reason == "stopped_by_owner":
                     parts.append("%s was stopped by you" % pid)
                 elif reason == "launch_failed":
-                    parts.append("%s stopped because its launch failed" % pid)
+                    why_text = launch_reason(why[-1].get("detail")) if why else ""
+                    parts.append("%s stopped because its launch failed%s" % (
+                        pid, " (%s)" % why_text if why_text else ""))
                 else:
-                    parts.append("%s stopped on a loop rule%s" % (pid, " (%s)" % reason if reason else ""))
+                    detail = (why[-1].get("why") if why else None) or ""
+                    parts.append("%s stopped on a loop rule%s%s" % (
+                        pid, " (%s)" % reason if reason else "",
+                        ". What went wrong in the last try: %s" % str(detail).rstrip(".") if detail else ""))
+            elif pid in self.contract_waits and not self.is_approved(pid):
+                parts.append("%s waits for you to approve its contracts (%s)" % (pid, self.contract_waits[pid]))
             elif self.is_approved(pid):
                 blockers = self.red_pieces(pid)
                 parts.append("%s is approved but not merged%s" % (
-                    pid, " because the tests fail after %s" % ", ".join(blockers) if blockers else ""))
+                    pid, " because the tests fail after %s" % ", ".join(blockers) if blockers
+                    else " because %s" % self.leftover_waits[pid] if pid in self.leftover_waits else ""))
             else:
                 waits = [d for d in (piece.get("depends_on") or []) if not self.is_done(d)]
                 parts.append("%s waits on %s" % (pid, ", ".join(waits) or "an owner decision"))
         return "waiting for the owner: " + "; ".join(parts)
 
+    def summaries(self, final=False):
+        """Plain summaries for the tries so far (the hook runs them in the background)."""
+        writer = getattr(self.hooks, "write_summaries", None)
+        if callable(writer):
+            try:
+                writer(final=final)
+            except Exception:  # summaries are for reading; they never stop a build
+                pass
+
     def result(self, code, message):
+        self.summaries(final=True)
         return {"exit_code": code, "message": message.replace("\n", " ").strip(), "records": self.lines,
                 "piece_states": {p["id"]: self.state_of(p["id"]) for p in self.pieces}}
 
@@ -825,7 +966,16 @@ def _build_of_dir(build):
 def _drive_cmd(args):
     workspace = importlib.import_module("workspace")
     spec, hooks, build = workspace.build_driver_spec(_flag(args, "--build"), os.getcwd())
-    result = run_driver(spec, hooks)
+    # held while the driver runs: the owner's approvals and waivers are refused meanwhile (contracts.py)
+    lock = os.open(str(Path(build.dir) / "driver.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            pass  # another driver of this build holds it: approvals are refused either way
+        result = run_driver(spec, hooks)
+    finally:
+        os.close(lock)
     print("factory: " + result["message"])
     return result["exit_code"]
 

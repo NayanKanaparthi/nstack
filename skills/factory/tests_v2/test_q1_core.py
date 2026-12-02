@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from tests_v2 import v3_support  # noqa: E402
 
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -74,19 +75,20 @@ class Q1Case(unittest.TestCase):
             "notify": {"channels": []},
             "limits": {"max_agents": 3},
             "tests": {"fast": {"cmd": "/usr/bin/true", "timeout_s": 2}},
-            "release": {
-                "steps": [{
-                    "name": "publish", "work_id": "work-good", "timeout_s": 2,
-                    "cmd": "%s -c \"from pathlib import Path; Path(r'%s').write_text('released')\""
-                           % (PYTHON, self.release_marker),
-                }],
-            },
             "timers": {"default_cmd_timeout_s": 2, "kill_grace_s": 0.1,
                        "notify_desktop_s": 0.2, "notify_command_s": 0.2},
         }
         self.write_config()
         self.write_json(self.state / "config.json", {
             "private_patterns_file": str(self.patterns),
+            # release commands come only from the owner's machine settings file (red team 7, C4)
+            "release": {str(self.project): {
+                "steps": [{
+                    "name": "publish", "work_id": "work-good", "timeout_s": 2,
+                    "cmd": "%s -c \"from pathlib import Path; Path(r'%s').write_text('released')\""
+                           % (PYTHON, self.release_marker),
+                }],
+            }},
         })
         self.prompt = self.tmp / "prompt.txt"
         self.prompt.write_text("Check the Q1 fixture.\n")
@@ -98,6 +100,7 @@ class Q1Case(unittest.TestCase):
             "FACTORY_OSASCRIPT_BIN": "/usr/bin/true",
             "PYTHONDONTWRITEBYTECODE": "1",
         })
+        v3_support.let_stand_ins_write(self.state, self.tmp)
 
     def tearDown(self):
         self._temporary.cleanup()
@@ -161,7 +164,7 @@ class ActualModelRecordTests(Q1Case):
 
 class ReleaseOrderTests(Q1Case):
     def release(self):
-        return self.run_factory("step", "release.steps.publish")
+        return self.run_factory("step", "release.steps.publish", "--owner-unsandboxed")
 
     def open_release_gate(self, work_id):
         opened = self.run_factory(
@@ -235,6 +238,12 @@ class ReleaseOrderTests(Q1Case):
         for label, arrange in cases:
             with self.subTest(label=label):
                 (self.build / "trace.jsonl").write_text("")
+                # a fresh record for each case: its anchor goes too, or Factory refuses to add to a record cut
+                # short of its anchor (red team 6, M1)
+                lib = self.load_factorylib()
+                for leftover in (lib.anchor_path(self.build), self.build / "record.anchored"):
+                    if leftover.exists():
+                        leftover.unlink()
                 if arrange:
                     arrange()
                 result = self.release()

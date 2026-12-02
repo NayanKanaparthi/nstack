@@ -141,8 +141,9 @@ class DashboardTestCase(FactoryTestCase):
         name = "factory_dashboard_server_test_%d" % id(self)
         spec = importlib.util.spec_from_file_location(name, str(path))
         module = importlib.util.module_from_spec(spec)
-        with mock.patch.dict(os.environ, self.env, clear=True):
-            spec.loader.exec_module(module)
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(sys, "dont_write_bytecode", True):
+            spec.loader.exec_module(module)  # no cache left in the kit's dashboard folder on a cold start
         return module
 
     def serve_in_thread(self):
@@ -438,6 +439,8 @@ class DashboardServerTests(DashboardTestCase):
                         "planned module missing: skills/factory/dashboard/server.py")
         self.install_fixture("alpha")
         self.install_fixture("beta", build="beta")
+        cache = DASHBOARD / "__pycache__"
+        cache_before = sorted(path.name for path in cache.iterdir()) if cache.is_dir() else None
         before = (tree_snapshot(self.factory_home), tree_snapshot(self.home),
                   snapshot_without_script_caches(KIT_DIR))
         env = dict(self.env)
@@ -456,7 +459,9 @@ class DashboardServerTests(DashboardTestCase):
         after = (tree_snapshot(self.factory_home), tree_snapshot(self.home),
                  snapshot_without_script_caches(KIT_DIR))
         self.assertEqual(after, before)
-        self.assertFalse((DASHBOARD / "__pycache__").exists())
+        # The server wrote no cache of its own. A cache another test's in-process import left there
+        # earlier (a cold start without a bytecode cache setting) is not the server's doing.
+        self.assertEqual(sorted(path.name for path in cache.iterdir()) if cache.is_dir() else None, cache_before)
 
     def test_T_DB_13_all_write_methods_are_read_only(self):
         """T-DB-13: known and unknown non-read methods return the same 405."""
@@ -586,7 +591,7 @@ class DashboardServerTests(DashboardTestCase):
             }) + "\n")
         payload = json.loads(self.request(port, "GET", "/api/factory?build=demo/alpha")[2])
         self.assertEqual(payload["board"]["recent"][0]["plain"],
-                         "A builder finished an attempt on Newest activity.")
+                         "A builder finished a try on Newest activity.")
 
     def test_T_DB_23_json_escapes_markup_and_ampersands(self):
         """T-DB-23: raw API bytes contain no HTML delimiters while JSON round-trips text."""
@@ -662,10 +667,13 @@ class DashboardFileTests(DashboardTestCase):
                      "http://", "https://", "nav a")
         for item in forbidden:
             self.assertNotIn(item, text)
-        required = ("'factory-intro'", "INTRO_OUT_MS = 1150", "INTRO_END_MS = 1500",
-                    "INTRO_MAX_MS = 2000", "INTRO_SKIP_MS = 150", "prefers-reduced-motion",
+        required = ("'factory-intro'", "INTRO_OUT_MS = 3000", "INTRO_END_MS = 3400",
+                    "INTRO_MAX_MS = 4000", "Play the intro again", "INTRO_SKIP_MS = 150", "prefers-reduced-motion",
                     "by Nayan Kanaparthi", "'/api/factory'", "history.replaceState", "document.title",
-                    "Reply in your Claude Code session", "Built, waiting for a check")
+                    "To answer, go back to your Claude Code chat and say what you want.",
+                    "Built, not reviewed yet",
+                    "No builds yet. In Claude Code, say: Use the factory to build <what you want>.",
+                    "This page shows one build: what needs you, how far along it is, and every piece the AI is building.")
         for item in required:
             self.assertIn(item, text)
 

@@ -38,12 +38,22 @@ def _fast_cmd(cfg):
     return cmd if isinstance(cmd, (str, list)) and cmd else FAST_TESTS_DEFAULT
 
 
+class MergeRefused(RuntimeError):
+    """The merge would not be exactly the tested files: nothing is merged, the piece is sent back."""
+
+    merge_refused = True
+
+
 class _Stopped(Exception):
     """The driver was asked to stop: no new launch may start."""
 
 
 class _LaunchFailed(Exception):
     """A launch exited non-zero. That is a failed launch on the record, not a round."""
+
+
+class _InstallFailed(Exception):
+    """The project's install step failed in the merge candidate, so the fast tests could not run."""
 
 
 class _OwnerStopped(_LaunchFailed):
@@ -142,23 +152,63 @@ class _LoopHooks(object):
                 "stderr": err, "company": role_company(owner.cfg, role)}
 
     def run_check(self, _node, round_number):
+        """The piece's own check, in its copy. Red team 4, item 4: the contract runner's short environment
+        (never the owner's), FACTORY_RESULTS in a fresh temporary folder outside the build folder, and no
+        run at all when a project file links into the build folder or the command names it."""
+        copies = importlib.import_module("copies")
         cmd = self.spec.get("check_cmd") or ""
-        done = subprocess.run(cmd, shell=True, cwd=self.owner.worktrees.get(self.piece, self.owner.repo),
-                              capture_output=True, text=True, timeout=1800)
-        output = (done.stdout or "") + (done.stderr or "")
-        result = {"output": output, "exit_code": done.returncode}
+        names = list(self.spec.get("criteria") or [])
+        folder = self.owner.worktrees.get(self.piece, self.owner.repo)
+        problem = copies.build_folder_problem(folder, self.owner.build_dir, [cmd])
+        folders = None
+        if not problem:
+            try:
+                folders = copies.command_folder(self.owner.build_dir, prefix="factory-check-")
+            except copies.OutsideProblem as exc:
+                problem = str(exc)
+        if problem:
+            return {"output": "Factory refused to run the piece's check: %s.\n" % problem, "exit_code": 126,
+                    "passed": [], "failed": names, "unnamed": False}
+        report = folders["results"]
+        box = None
+        try:
+            try:
+                args, shell, env, box = copies.boxed(cmd, folder, folders, self.owner.build_dir, self.owner.cfg,
+                                                     {"FACTORY_RESULTS": str(report)}, "the piece's check")
+            except importlib.import_module("sandbox").SandboxError as exc:
+                return {"output": "Factory refused to run the piece's check: %s\n" % exc, "exit_code": 126,
+                        "passed": [], "failed": names, "unnamed": False}
+            done = subprocess.run(args, shell=shell, cwd=folder, capture_output=True, text=True, timeout=1800,
+                                  env=env)
+            output = (done.stdout or "") + (done.stderr or "")
+            result = {"output": output, "exit_code": done.returncode}
+            junit = self.owner.read_results(report, names)
+        finally:
+            if box is not None:
+                box.close()
+            copies.drop_folder(folders)
+        if junit is not None:  # the check wrote a JUnit report: it decides, in any language
+            result.update({"passed": junit["passed"], "failed": junit["failed"], "unnamed": junit["unnamed"],
+                           "output": output.rstrip("\n") + "\n" + "\n".join(junit["lines"]) + "\n"})
+            output = result["output"]
         if round_number == 0:
             return result  # the tests-first baseline, before any build
         outside = self.owner.outside_paths(self.piece)
         if outside:
             # the own-files check happens inside the round, before any approval can be written
             self.own_outside = outside
-            names = list(self.spec.get("criteria") or [])
-            ok = [c for c in names if any(c in ln and ln.rstrip().endswith("ok") for ln in output.splitlines())]
+            if junit is not None:
+                ok = list(junit["passed"])
+            else:
+                ok = [c for c in names if any(c in ln and ln.rstrip().endswith("ok") for ln in output.splitlines())]
             self.owner.own_passing[self.piece] = ok
             result.update({"passed": [], "failed": names,
                            "output": output.rstrip("\n") + "\n" + self.own_text(outside) + "\n"})
         return result
+
+    def prepare_copy(self, _node, moment):
+        """Before the tests-first step and every round: the latest finished work, then the packages."""
+        return self.owner.prepare_copy(self.piece, moment)
 
     def stop_process(self, pid):
         self.owner.stop_process_group(pid)
@@ -174,16 +224,27 @@ class _LoopHooks(object):
         self.owner.collect(self.piece, {"kind": "test_lock", "node": self.piece, "path": path, "sha256": sha256})
 
     def open_decision(self, question):
-        lib = importlib.import_module("factorylib")
-        try:
-            subprocess.run([sys.executable, str(SCRIPT_DIR / "factory.py"), "gate", "open", "--name",
-                            "%s stopped" % self.piece, "--question", str(question), "--recommend",
-                            "Give it more rounds or stop it.", "--node", self.piece, "--build",
-                            self.owner.build_name], capture_output=True, text=True, timeout=60,
-                           env=dict(os.environ, FACTORY_BUILD=self.owner.build_name,
-                                    FACTORY_ONE_WAIT_LINE="1"))
-        except (OSError, subprocess.SubprocessError, lib.FactoryError):
-            pass
+        open_gate(self.owner.build_name, self.piece, question, "Give it more tries, or stop it.")
+        return None
+
+    def contract_block(self, node):
+        return self.owner.contract_block(self.piece)
+
+    def contract_gate(self, node, round_number, content_hash):
+        """Factory runs every goal this piece owns against its approved contract (proof.run_gate)."""
+        return self.owner.contract_gate(self.piece, round_number, content_hash)
+
+
+def open_gate(build_name, piece, question, recommend, name=None):
+    """Open one owner question on a stopped piece through `factory gate open` (the one gate path)."""
+    lib = importlib.import_module("factorylib")
+    try:
+        return subprocess.run([sys.executable, str(SCRIPT_DIR / "factory.py"), "gate", "open", "--name",
+                               name or "%s stopped" % piece, "--question", str(question), "--recommend",
+                               str(recommend), "--node", piece, "--build", build_name],
+                              capture_output=True, text=True, timeout=60,
+                              env=dict(os.environ, FACTORY_BUILD=build_name, FACTORY_ONE_WAIT_LINE="1"))
+    except (OSError, subprocess.SubprocessError, lib.FactoryError):
         return None
 
 
@@ -201,9 +262,108 @@ class RealHooks(object):
         self.threads, self.results, self.buffers = {}, {}, {}
         self.counts = {}
         self.own_passing = {}
+        self.installed, self.install_made = {}, {}  # per piece: install inputs, what the install added
         self.stopping = False
         self.lock = threading.RLock()
         self.started_at = time.time()
+
+    def open_question(self, piece, question, recommend):
+        """The driver's question for a piece that could not start (same gate path as other stops)."""
+        return open_gate(self.build_name, piece, question, recommend)
+
+    # -- contracts (Factory v3): approved before a piece starts, run by Factory before approval -----
+
+    def plan_folder(self):
+        sched = importlib.import_module("sched")
+        return sched._plan_dir(Path(self.repo), self.cfg)
+
+    def _goals(self, piece):
+        plan = (self.spec.get("loop_specs") or {}).get(piece) or {}
+        return list(plan.get("criteria") or [])
+
+    def contract_block(self, piece):
+        """None, or {"reason", "question"} when the piece's contracts are not approved as they are now."""
+        proof = importlib.import_module("proof")
+        plan = (self.spec.get("loop_specs") or {}).get(piece) or {}
+        return proof.block_reason(self.build_dir, self.plan_folder(), self._goals(piece), self.cfg,
+                                  plan.get("plain_name"))
+
+    def open_contract_question(self, piece, question):
+        """Ask the owner once: no second question while one about this piece's contracts is open."""
+        lib = importlib.import_module("factorylib")
+        name = "%s contracts" % piece
+        for span in lib.read_build(self.build_dir)["spans"]:
+            if span.get("kind") == "wait" and span.get("gate") == name and span.get("status") == "running":
+                return None
+        return open_gate(self.build_name, piece, question,
+                         "Read them with factory contracts show, then approve them if they are right.", name=name)
+
+    def contract_gate(self, piece, round_number, content_hash):
+        proof = importlib.import_module("proof")
+        plan = (self.spec.get("loop_specs") or {}).get(piece) or {}
+        ctx = {"build_dir": str(self.build_dir), "repo": self.repo, "worktree": self.worktrees.get(piece, self.repo),
+               "folder": str(self.plan_folder()), "settings": self.cfg, "node": piece,
+               "plain_name": plan.get("plain_name"), "goals": self._goals(piece),
+               "owned": list(plan.get("owns_files") or []), "tests": list(plan.get("test_files") or []),
+               "round": round_number, "content_hash": content_hash,
+               "install_output": self.install_output(piece)}
+        return proof.run_gate(ctx)
+
+    def install_output(self, piece):
+        """What the install step added in the piece's copy that still counts as install output: never
+        tested as the piece's files and never merged (red team 4, item 1)."""
+        worktree = self.worktrees.get(piece)
+        if not worktree:
+            return []
+        return importlib.import_module("copies").install_output(self.install_made.get(piece), worktree)
+
+    def proof_problem(self, piece, content_hash):
+        """The merge guard: None when every goal of the piece has a current result (passed for the contract
+        approved as it is now, or waived by the owner's current decision) for exactly these files, and for
+        exactly the tree the copy holds now (red team 3, item 5: no result without a tested tree counts)."""
+        proof = importlib.import_module("proof")
+        tree = None
+        worktree = self.worktrees.get(piece)
+        if worktree:
+            try:
+                tree = proof.candidate_commit(worktree, self.install_output(piece))[1]
+            except proof.GateProblem:
+                tree = None
+        return proof.proof_problem(self.build_dir, piece, self._goals(piece), content_hash, self.plan_folder(),
+                                   tree)
+
+    def leftover_problem(self, piece):
+        """Red team 12, M1: the merge waits while a builder call of the piece left something running that Factory
+        could not find or stop (agents.builder_leftover_problem looks again, by process id); None when clean."""
+        return importlib.import_module("agents").builder_leftover_problem(self.build_dir, piece)
+
+    # -- plain summaries -----------------------------------------------------
+
+    def write_summaries(self, final=False):
+        """Start `factory plain` for this build in the background, so every try gets a plain summary
+        on the board while the build runs. One at a time; never blocks or fails the build.
+        Does nothing without a summaries role in factory.json."""
+        roles = self.cfg.get("roles") if isinstance(self.cfg.get("roles"), dict) else {}
+        role = roles.get("summaries")
+        if not isinstance(role, dict) or not role.get("runner"):
+            return None
+        with self.lock:
+            proc = getattr(self, "_plain_proc", None)
+            if proc is not None and proc.poll() is None:
+                self._plain_again = True
+                return proc
+            self._plain_again = False
+            argv = [sys.executable, str(SCRIPT_DIR / "factory.py"), "plain", "--build", self.build_name,
+                    "--limit", "200" if final else "40"]
+            try:
+                folder = self.build_dir / "messages"
+                folder.mkdir(parents=True, exist_ok=True)
+                with open(str(folder / "plain-summaries.log"), "a") as log:
+                    self._plain_proc = subprocess.Popen(argv, cwd=self.repo, stdin=subprocess.DEVNULL,
+                                                        stdout=log, stderr=subprocess.STDOUT)
+            except (OSError, ValueError):
+                self._plain_proc = None
+            return self._plain_proc
 
     # -- records -----------------------------------------------------------
 
@@ -291,6 +451,12 @@ class RealHooks(object):
 
     def create_worktree(self, piece, base_commit, destination):
         dest = Path(destination)
+        runner = importlib.import_module("runner")
+        if runner.inside_folder(dest, self.build_dir):
+            # the build folder holds the record and its key; no agent or project command works in it
+            raise RuntimeError("could not make the work copy for %s: %s is inside the build folder; piece copies "
+                               "live in %s" % (piece, dest, importlib.import_module("copies").copies_root(
+                                   self.build_dir)))
         if (dest / ".git").exists():
             self.worktrees[piece] = str(dest)
             # the copy is still on the commit it was made from: that is its real starting point
@@ -300,6 +466,8 @@ class RealHooks(object):
             return str(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         branch = "factory-%s-%s" % (self.build_name.replace("/", "-"), piece)
+        # a new copy starts from the latest integrated commit at the moment the piece starts
+        base_commit = importlib.import_module("copies").newest_start(self.repo, base_commit)
         done = _git(self.repo, "worktree", "add", "-B", branch, str(dest), str(base_commit or "HEAD"))
         if done.returncode:
             raise RuntimeError("could not make the work copy for %s: %s" % (piece, done.stderr.strip()))
@@ -319,6 +487,75 @@ class RealHooks(object):
             _git(worktree, "merge", "--abort")
             return
         self.bases[piece] = main
+
+    # -- step 2: results in any language, installed packages, the latest finished work ------------
+
+    def results_path(self, piece, round_number):
+        return importlib.import_module("copies").results_path(self.build_dir, piece, round_number)
+
+    def read_results(self, path, criteria):
+        return importlib.import_module("copies").read_results(path, criteria)
+
+    def _plain_name(self, piece):
+        return ((self.spec.get("loop_specs") or {}).get(piece) or {}).get("plain_name") or piece
+
+    def prepare_copy(self, piece, moment):
+        """None when the copy holds the latest finished work and the installed packages; else the
+        stop for the loop: {"reason", "question", "why"}."""
+        copies = importlib.import_module("copies")
+        worktree = self.worktrees.get(piece)
+        if not worktree:
+            return None
+        mine = self.changed_paths(piece, worktree)
+        new_base, problem = copies.bring_up_to_date(self.repo, worktree, self.bases.get(piece), mine,
+                                                    self._plain_name(piece))
+        if problem:
+            return problem
+        if new_base:
+            self.bases[piece] = new_base
+        cmd, timeout = copies.install_setting(self.cfg)
+        if not cmd:
+            return None
+        inputs = copies.install_inputs(worktree, cmd)
+        if self.installed.get(piece) == inputs:
+            return None
+        lib = importlib.import_module("factorylib")
+        start = lib.now()
+        plan = (self.spec.get("loop_specs") or {}).get(piece) or {}
+        protected = (list(plan.get("owns_files") or []) + list(plan.get("test_files") or [])
+                     + list(plan.get("check_files") or []))
+        result = copies.run_install(worktree, cmd, timeout, protected=protected, build_dir=self.build_dir,
+                                    cfg=self.cfg)
+        refused = result.get("refused") or []
+        good = result["exit_code"] == 0 and not result["timed_out"] and not refused and not result.get("outside")
+        text = cmd if isinstance(cmd, str) else " ".join(str(x) for x in cmd)
+        tail = "\n".join((result["output"] or "").strip().splitlines()[-copies.INSTALL_TAIL:])
+        if refused:
+            plain = ("The project's install step changed the project's own files in this piece's copy, not only "
+                     "the installed packages, so the piece stopped.")
+        elif result.get("outside"):
+            plain = "Factory refused the install because something points into its build folder, so the piece stopped."
+        else:
+            plain = ("The project's packages were installed in this piece's copy." if good else
+                     "The project's install step failed in this piece's copy, so the piece stopped.")
+        fields = {"kind": "command", "actor": "orchestrator", "node": piece, "step": "install", "cmd": text,
+                  "status": "done" if good else "failed", "exit_code": result["exit_code"],
+                  "timed_out": result["timed_out"], "time_limit_s": timeout, "duration_s": result["seconds"],
+                  "start": start, "end": lib.now(), "notes": tail[-600:], "started_by": "drive", "plain": plain}
+        if refused:
+            fields["changed_files"] = ["%s (%s)" % (name, why) for name, why in refused][:20]
+        if not good:
+            fields.update({"stop_reason": "error", "failure_class": "env-tooling"})
+        self.record(fields)
+        self.install_made.setdefault(piece, {}).update(result["made"])
+        if result.get("outside"):
+            return copies.install_outside_problem(self._plain_name(piece), result)
+        if refused:
+            return copies.install_changed_problem(self._plain_name(piece), cmd, result)
+        if not good:
+            return copies.install_problem(self._plain_name(piece), cmd, result)
+        self.installed[piece] = inputs
+        return None
 
     def passing_criteria(self, piece):
         """Criteria whose own test passed in the round that was rejected for OWN."""
@@ -340,6 +577,10 @@ class RealHooks(object):
         for line in status.stdout.splitlines():
             if len(line) > 3:
                 names.add(line[3:].split(" -> ")[-1].strip('"'))
+        made = self.install_made.get(piece)
+        if made:  # what the install step added (node_modules/, .venv/) is never the piece's work
+            copies = importlib.import_module("copies")
+            names = set(n for n in names if not copies.made_by_install(made, worktree, n))
         return sorted(n for n in names if not JUNK_RE.search(n))
 
     def _candidate_mark(self):
@@ -375,8 +616,99 @@ class RealHooks(object):
             self._remove_candidate_dir(held["dir"], held.get("root"))
             self._candidate_mark().write_text("{}", encoding="utf-8")
 
+    def _approved_hash(self, piece):
+        """The content hash on the piece's newest verdict, when that verdict is an approval (sealed lines)."""
+        lib = importlib.import_module("factorylib")
+        found = None
+        for line in lib._trusted_lines(self.build_dir):
+            if line.get("kind") == "verdict" and line.get("node") == piece:
+                found = line
+        if found is None or found.get("verdict") != "approved":
+            return None
+        return found.get("content_hash")
+
+    def _snapshot_hash(self, piece, commit):
+        """The content hash of exactly the files in `commit`, checked out on their own (never the live copy)."""
+        loop = importlib.import_module("loop")
+        plan = (self.spec.get("loop_specs") or {}).get(piece) or {}
+        root = tempfile.mkdtemp(prefix="factory-merge-check-")
+        folder = os.path.join(root, "c")
+        try:
+            made = _git(self.repo, "worktree", "add", "--detach", folder, commit)
+            if made.returncode:
+                raise MergeRefused("Factory could not check out the files it was about to merge (%s)"
+                                   % made.stderr.strip()[:200])
+            return loop.content_hash(folder, list(plan.get("owns_files") or []), list(plan.get("test_files") or []))
+        finally:
+            self._remove_candidate_dir(folder, root)
+
+    @staticmethod
+    def _entries(repo, treeish, paths=None):
+        """{path: (mode, object)} of a commit or tree (only `paths` when given). Raises MergeRefused."""
+        done = _git(repo, "ls-tree", "-r", "-z", "--full-tree", treeish)
+        if done.returncode:
+            raise MergeRefused("Factory could not read the files of %s (%s)" % (treeish[:12], done.stderr.strip()[:200]))
+        out = {}
+        for item in done.stdout.split("\0"):
+            if not item:
+                continue
+            meta, name = item.split("\t", 1)
+            mode, _kind, obj = meta.split()
+            if paths is None or name in paths:
+                out[name] = (mode, obj)
+        return out
+
+    def _changed_between(self, base, tree):
+        """Every path that differs between the piece's starting commit and the tested tree. Raises MergeRefused."""
+        done = subprocess.run(["git", "-C", str(self.repo), "diff", "--name-only", "-z", "--no-renames",
+                               "--no-ext-diff", base, tree], capture_output=True, timeout=120)
+        if done.returncode:
+            raise MergeRefused("Factory could not compare the tested files with where the piece started (%s)"
+                               % done.stderr.decode("utf-8", "replace").strip()[:200])
+        return [x.decode("utf-8", "replace") for x in done.stdout.split(b"\0") if x]
+
     def merge_files(self, piece, worktree, paths):
-        """Build a candidate (main plus the piece) in a temporary work copy. Main does not move here."""
+        """Build a candidate (main plus exactly the tested files of the piece) in a temporary work copy.
+
+        Red team 3, items 3 and 4. Immediately before merging: take the piece's files as a commit, hash
+        exactly those files again and require the approved verdict's hash and every goal result's hash (and
+        the tree the contract runs tested); then apply the git diff of that commit (deletions, file modes and
+        links as they are, never followed), check every git step, and compare the candidate's files with the
+        tested ones before anything is recorded. Main does not move here. Raises MergeRefused."""
+        proof = importlib.import_module("proof")
+        try:
+            snapshot, tree = proof.candidate_commit(worktree, self.install_output(piece))
+        except proof.GateProblem as exc:
+            raise MergeRefused("Factory could not take the piece's files to merge them (%s)" % exc)
+        approved = self._approved_hash(piece)
+        now = self._snapshot_hash(piece, snapshot)
+        if not approved or not now or now != approved:
+            raise MergeRefused("PROOF: nothing was merged, because the piece's files changed after they were "
+                               "approved and checked (or their fingerprint is missing), so they are not the files "
+                               "that passed.")
+        problem = proof.proof_problem(self.build_dir, piece, self._goals(piece), now, self.plan_folder(), tree)
+        if problem:
+            raise MergeRefused(problem)
+        base = self.bases.get(piece)
+        if not base:
+            found = _git(worktree, "merge-base", "HEAD", _git(self.repo, "rev-parse", "HEAD").stdout.strip())
+            base = found.stdout.strip() if found.returncode == 0 else None
+        if not base:
+            raise MergeRefused("Factory could not find where the piece's copy started, so nothing was merged")
+        # red team 4, item 1: every change the contract runs tested must be merged. A tested change that is not
+        # among the files to merge (install output that changed a project file, a file left out) stops the merge.
+        tested = self._changed_between(base, tree)
+        dropped = sorted(set(tested) - set(paths))
+        if dropped:
+            shown = ", ".join(dropped[:3]) + (" and %d more" % (len(dropped) - 3) if len(dropped) > 3 else "")
+            raise MergeRefused("PROOF: nothing was merged, because the contract runs tested changes that would "
+                               "not be merged (%s), so the merge would not be the tested work." % shown)
+        literal = [":(literal)%s" % p for p in paths]
+        diff = subprocess.run(["git", "-C", str(self.repo), "diff", "--binary", "--full-index", "--no-renames",
+                               "--no-ext-diff", "--no-textconv", base, snapshot, "--"] + literal,
+                              capture_output=True, timeout=120) if paths else None
+        if diff is not None and diff.returncode:
+            raise MergeRefused("Factory could not read the piece's changes (%s)" % diff.stderr.decode("utf-8", "replace")[:200])
         self._drop_candidate()
         self.clean_leftover_candidate()
         head = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
@@ -387,17 +719,36 @@ class RealHooks(object):
         if made.returncode:
             self._remove_candidate_dir(cand, folder)
             raise RuntimeError("could not make the candidate for %s: %s" % (piece, made.stderr.strip()))
-        for relative in paths:
-            source = Path(worktree) / relative
-            target = Path(cand) / relative
-            if source.is_file():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(source), str(target))
-        if paths:
-            _git(cand, "add", "-A", "--", *paths)
-        _git(cand, "-c", "user.name=factory", "-c", "user.email=factory" + chr(64) + "localhost.invalid",
-             "commit", "-q", "-m", "factory: %s approved" % piece)
-        commit = _git(cand, "rev-parse", "HEAD").stdout.strip()
+
+        def refuse(text):
+            self._remove_candidate_dir(cand, folder)
+            self._candidate_mark().write_text("{}", encoding="utf-8")
+            raise MergeRefused(text)
+
+        if diff is not None and diff.stdout:
+            applied = subprocess.run(["git", "-C", cand, "apply", "--index", "--binary", "--whitespace=nowarn", "-"],
+                                     input=diff.stdout, capture_output=True, timeout=120)
+            if applied.returncode:
+                refuse("Factory could not apply the piece's tested changes to the project (%s)"
+                       % applied.stderr.decode("utf-8", "replace").strip()[:200])
+        done = _git(cand, "-c", "user.name=factory", "-c", "user.email=factory" + chr(64) + "localhost.invalid",
+                    "commit", "-q", "--allow-empty", "--no-verify", "-m", "factory: %s approved" % piece)
+        if done.returncode:
+            refuse("Factory could not record the merge (%s)" % done.stderr.strip()[:200])
+        found = _git(cand, "rev-parse", "--verify", "HEAD")
+        if found.returncode or not found.stdout.strip():
+            refuse("Factory could not read the merge it made")
+        commit = found.stdout.strip()
+        expected = self._entries(self.repo, head)
+        every = sorted(set(paths) | set(tested))
+        tested_entries = self._entries(self.repo, tree, every)
+        for name in every:
+            if name in tested_entries:
+                expected[name] = tested_entries[name]
+            else:
+                expected.pop(name, None)
+        if self._entries(self.repo, commit) != expected:
+            refuse("PROOF: nothing was merged, because the merged files would not be exactly the tested files")
         self.candidate = {"piece": piece, "dir": cand, "root": folder, "commit": commit}
         return commit
 
@@ -405,14 +756,42 @@ class RealHooks(object):
 
     def run_fast_tests(self, times=1):
         """Run the fast tests on the candidate if one is waiting; only a pass moves main forward."""
+        copies = importlib.import_module("copies")
         held = getattr(self, "candidate", None)
         cmd = _fast_cmd(self.cfg)
+        where = held["dir"] if held else self.repo
+        folders = None
         try:
-            done = subprocess.run(cmd, shell=isinstance(cmd, str), cwd=held["dir"] if held else self.repo,
-                                  capture_output=True, text=True, timeout=900)
+            outside = copies.build_folder_problem(where, self.build_dir, [cmd])
+            if outside:
+                raise _InstallFailed("Factory refused to run the fast tests: %s." % outside)
+            prepared = copies.install_for_tests(self.cfg, held["dir"], self.build_dir) if held else None
+            if prepared:  # the candidate copy needs the project's packages too; without them, no test ran
+                raise _InstallFailed(prepared)
+            try:
+                folders = copies.command_folder(self.build_dir, prefix="factory-fast-")
+            except copies.OutsideProblem as exc:
+                raise _InstallFailed("Factory refused to run the fast tests: %s." % exc)
+            # the contract runner's short environment, never the owner's (red team 4, item 4), inside
+            # Factory's sandbox when it is on
+            try:
+                args, shell, env, box = copies.boxed(cmd, where, folders, self.build_dir, self.cfg,
+                                                     what="the fast tests")
+            except importlib.import_module("sandbox").SandboxError as exc:
+                raise _InstallFailed(str(exc))
+            try:
+                done = subprocess.run(args, shell=shell, cwd=where, capture_output=True, text=True,
+                                      timeout=900, env=env)
+            finally:
+                if box is not None:
+                    box.close()
             code, output = done.returncode, (done.stdout or "") + (done.stderr or "")
+        except _InstallFailed as exc:
+            code, output = 1, str(exc)
         except (FileNotFoundError, PermissionError) as exc:
             code, output = 127, str(exc)
+        finally:
+            copies.drop_folder(folders)
         if code == 127:
             output = output.rstrip() + "\nfast tests command was not found"
         if held:
@@ -551,6 +930,8 @@ class RealHooks(object):
                    "content_hash": final.get("content_hash"), "records": records, "already_recorded": True}
         if result.get("loop_stop"):
             outcome["loop_stop"] = result["loop_stop"]
+        if result.get("contract_block"):
+            outcome["contract_block"] = result["contract_block"]
         if result.get("launch_failed"):
             outcome["verdict"] = "rejected"
             outcome["launch_failed"] = result["launch_failed"]
@@ -596,6 +977,49 @@ def _read_proofs(repo):
     return found
 
 
+def _read_contract_words(repo, cfg):
+    """{goal: one line from its contract} for the test writer: claim, what must be seen, how it is judged."""
+    sched = importlib.import_module("sched")
+    try:
+        data = json.loads((sched._plan_dir(Path(repo), cfg) / "CONTRACTS.json").read_text(encoding="utf-8"))
+        items = [c for c in data.get("contracts") or [] if isinstance(c, dict)]
+    except (OSError, ValueError, AttributeError):
+        return {}
+    out = {}
+    for item in items:
+        goal = item.get("goal")
+        if not isinstance(goal, str):
+            continue
+        expect = item.get("expect") if isinstance(item.get("expect"), dict) else {}
+        judge = item.get("judge") if isinstance(item.get("judge"), dict) else {}
+        action = item.get("action") if isinstance(item.get("action"), dict) else {}
+        parts = [str(item.get("claim") or "").strip()]
+        must = [str(x) for x in expect.get("must") or [] if x]
+        if must:
+            parts.append("Must see: %s." % "; ".join(must))
+        must_not = [str(x) for x in expect.get("must_not") or [] if x]
+        if must_not:
+            parts.append("Must not see: %s." % "; ".join(must_not))
+        if judge.get("how"):
+            parts.append("Judged by: %s" % judge["how"])
+        if action.get("check_cmd"):
+            parts.append("Factory runs: %s (the tests must write a JUnit XML report to $FACTORY_RESULTS when it is set)."
+                         % (action["check_cmd"] if isinstance(action["check_cmd"], str) else " ".join(action["check_cmd"])))
+        out[goal] = " ".join(p for p in parts if p)[:800]
+    return out
+
+
+def _read_check_files(repo, cfg):
+    """{goal: [project files its check and confirmation run]}: locked with the tests (red team 3, item 6)."""
+    sched = importlib.import_module("sched")
+    contracts = importlib.import_module("contracts")
+    try:
+        items = contracts.contract_list(contracts.load_contracts(sched._plan_dir(Path(repo), cfg)))
+    except Exception:
+        return {}
+    return {item["goal"]: contracts.contract_files(item, repo) for item in items if isinstance(item.get("goal"), str)}
+
+
 def role_company(cfg, role):
     """The company of the model a role uses, read from the models list of the settings (None if unknown)."""
     roles = cfg.get("roles") if isinstance(cfg, dict) and isinstance(cfg.get("roles"), dict) else {}
@@ -606,6 +1030,14 @@ def role_company(cfg, role):
         if isinstance(item, dict) and item.get("name") == name and item.get("company"):
             return str(item["company"])
     return None
+
+
+def role_runner(cfg, role):
+    """The runner name a role uses first, read from the roles block of the settings (None if unknown)."""
+    roles = cfg.get("roles") if isinstance(cfg, dict) and isinstance(cfg.get("roles"), dict) else {}
+    entry = roles.get(ROLE_ARG.get(role, role))
+    runner = entry.get("runner") if isinstance(entry, dict) else None
+    return runner if isinstance(runner, str) and runner else None
 
 
 def build_driver_spec(build_arg, cwd):
@@ -627,6 +1059,8 @@ def build_driver_spec(build_arg, cwd):
     kit = lib.kit_dir()
     spec_pieces, loop_specs = [], {}
     proofs = _read_proofs(repo)
+    contract_words = _read_contract_words(repo, cfg)
+    check_files = _read_check_files(repo, cfg)
     for piece in pieces:
         lists, fields = piece["lists"], piece["fields"]
         spec_pieces.append({"id": piece["id"], "depends_on": lists["depends_on"], "owns_files": lists["owns_files"],
@@ -636,11 +1070,17 @@ def build_driver_spec(build_arg, cwd):
             "plain_name": fields.get("plain_name") or piece["id"],
             "criteria": {c: goals.get(c, c) for c in lists["criteria"]},
             "criteria_proof": {c: proofs[c] for c in lists["criteria"] if c in proofs},
+            "criteria_contract": {c: contract_words[c] for c in lists["criteria"] if c in contract_words},
             "max_rounds": fields.get("max_rounds", 5), "max_minutes": fields.get("max_minutes", 60),
             "no_progress_rounds": fields.get("no_progress_rounds", 2), "check_cmd": fields.get("check_cmd"),
             "owns_files": lists["owns_files"], "test_files": lists["test_files"],
+            # the piece's own test files are locked when they are written (often in the check folder, which every
+            # check names since red team 7, H1), so they are not locked here before the test writer runs
+            "check_files": sorted({f for c in lists["criteria"] for f in check_files.get(c, [])}
+                                  - set(lists["test_files"])),
             "tests_by": fields.get("tests_by"), "purpose": fields.get("purpose"),
             "builder_company": role_company(cfg, "maker"),
+            "builder_runner": role_runner(cfg, "maker"),
             "checker_company": role_company(cfg, "stuck-diagnosis"),
             "dependents": [p["id"] for p in pieces if piece["id"] in p["lists"]["depends_on"]]}
     head = _git(repo, "rev-parse", "HEAD").stdout.strip()

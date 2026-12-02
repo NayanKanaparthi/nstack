@@ -7,7 +7,7 @@ import stat
 import time
 from pathlib import Path
 
-from tests.common import (DEFAULT_PROJECT_CONFIG, FactoryTestCase, PYTHON,
+from tests.common import (DEFAULT_PROJECT_CONFIG, FactoryTestCase, PYTHON, SANDBOX_TEST_SETTINGS,
                           read_jsonl, write_json)
 
 
@@ -19,9 +19,9 @@ class PreflightTests(FactoryTestCase):
         self.config.update({
             "constitution": "CONSTITUTION.md",
             "roles": {
-                "maker": {"runner": "claude", "model": "maker-model"},
+                "maker": {"runner": "claude", "model": "maker-model", "effort": "low"},
                 "reviewer": {
-                    "runner": "codex", "model": "review-model",
+                    "runner": "codex", "model": "review-model", "effort": "low",
                     "fallback": [
                         {"runner": "opencode", "model": "opencode/free-model"},
                         {"runner": "opencode", "model": "ollama/local-model"},
@@ -40,7 +40,6 @@ class PreflightTests(FactoryTestCase):
             },
             "preflight": {"limits": {"claude": 5, "codex": 5,
                                       "opencode": 5, "cursor": 5}},
-            "release": {"preflight": [], "steps": [], "smoke": []},
         })
         write_json(self.project / "factory.json", self.config)
         build = self.factory_home / "runs" / "toy" / "preflight-case"
@@ -124,12 +123,16 @@ class PreflightTests(FactoryTestCase):
         self.assertIn("Ready.", healthy.stdout)
         self.assertIn("remaining credit", healthy.stdout.lower())
 
-        self.config["release"]["preflight"] = [
+        # red team 7, C4: release login checks come only from the owner's machine settings file, per project
+        # folder, and run only with --owner-unsandboxed
+        machine_path = self.factory_home / "config.json"
+        machine = json.loads(machine_path.read_text()) if machine_path.is_file() else {}
+        machine["release"] = {str(self.project): {"preflight": [
             {"name": "clean", "cmd": "printf 'clean output\\n'", "timeout_s": 5},
             {"name": "broken", "cmd": "printf 'last failure line\\n'; exit 1", "timeout_s": 5},
-        ]
-        self.write_config()
-        release = self.run_factory("preflight", "--release", "--no-notify-test", env=env)
+        ]}}
+        write_json(self.factory_home / "config.json", machine)
+        release = self.run_factory("preflight", "--release", "--owner-unsandboxed", "--no-notify-test", env=env)
         self.assertEqual(release.returncode, 1)
         self.assertRegex(release.stdout, r"PASS\s+release:clean")
         self.assertRegex(release.stdout, r"FAIL\s+release:broken")
@@ -204,10 +207,10 @@ class PreflightTests(FactoryTestCase):
             "claude": 0.3, "codex": 0.3, "opencode": 0.3, "cursor": 0.3,
         }
         self.config["roles"] = {
-            "one": {"runner": "claude", "model": "one"},
-            "two": {"runner": "codex", "model": "two"},
-            "three": {"runner": "opencode", "model": "three"},
-            "four": {"runner": "cursor", "model": "four"},
+            "one": {"runner": "claude", "model": "one", "effort": "low"},
+            "two": {"runner": "codex", "model": "two", "effort": "low"},
+            "three": {"runner": "opencode", "model": "three", "effort": "low"},
+            "four": {"runner": "cursor", "model": "four", "effort": "low"},
         }
         self.config["vendors"] = {"required": [], "optional": []}
         self.write_config()
@@ -237,7 +240,7 @@ class PreflightTests(FactoryTestCase):
             with self.subTest(runner=runner, index=index):
                 fake = self.fake_program("exact-%d" % index, body)
                 model = "probe-%d" % index
-                self.config["roles"] = {"probe": {"runner": runner, "model": model}}
+                self.config["roles"] = {"probe": {"runner": runner, "model": model, "effort": "low"}}
                 self.config["vendors"] = {"required": [], "optional": []}
                 self.write_config()
                 variable = "FACTORY_%s_BIN" % runner.upper()
@@ -265,9 +268,10 @@ class PreflightTests(FactoryTestCase):
         self.config["roles"] = {}
         self.config["vendors"] = {"required": ["opencode"], "optional": []}
         self.config["runners"]["opencode"]["probe_model"] = "opencode/free-model"
-        write_json(self.factory_home / "config.json", {
+        # the probe runs inside Factory's agent sandbox (red team 6, C1): the stand-in may write in the test folder
+        write_json(self.factory_home / "config.json", dict(SANDBOX_TEST_SETTINGS(self.tmp), **{
             "runners": {"opencode": {"bin_glob": str(versions / "*" / "opencode")}}
-        })
+        }))
         self.write_config()
         found = self.run_factory("preflight", "--only", "vendor:opencode",
                                  "--no-notify-test")

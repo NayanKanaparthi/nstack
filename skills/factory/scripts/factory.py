@@ -56,9 +56,14 @@ COMMAND_HELP = (
     ("lock", "lock the test files"),
     ("conform", "check the build against the rules"),
     ("notice", "send a notice to the owner"),
-    ("rules", "list the rules the kit enforces"),
+    ("rules", "the kit's rules: list, audit (which are on trust, and when each was last broken)"),
     ("guard", "block edits outside a piece's files"),
     ("bootstrap", "check the pieces built by hand: run-check, audit"),
+    ("contracts", "each goal's acceptance contract: check, show, approve, waive, run"),
+    ("services", "check the outside services the gateway carries"),
+    ("breaks", "preview the small deliberate breaks Factory makes to test a check"),
+    ("research", "look up how others solve a problem: options with sources and one recommendation"),
+    ("report", "the facts for the owner, and a check of a draft message against them"),
 )
 # One fixed table from command to file. A part that is not built yet says so, and a file added
 # later is found without changing this file (G0.2).
@@ -66,8 +71,78 @@ SEAMS = {
     "graph": "sched", "next": "sched", "loop": "loopview", "reopen": "loop",
     "start": "drive", "drive": "drive", "stop": "drive", "tests": "workspace",
     "roles": "roles", "lock": "lock", "conform": "conform", "notice": "notices",
-    "rules": "rules", "guard": "guard", "bootstrap": "bootstrap",
+    "rules": "rules", "guard": "guard", "bootstrap": "bootstrap", "contracts": "contracts",
+    "breaks": "mutate",
 }
+SEAMS["services"] = "gateway"
+SEAMS["research"] = "research"
+SEAMS["report"] = "report"
+# Help for the engine commands, printed by factory itself: asking for help never runs a command.
+SEAM_HELP = {
+    "graph": ("factory graph check [plan folder or GRAPH.yaml] [--json]",
+              "Read the plan (GOALS.md and GRAPH.yaml) and report every problem in plain words."),
+    "next": ("factory next [--json] [--build project/id]",
+             "List which pieces are ready to start, running, or waiting. Needs a build (factory new)."),
+    "loop": ("factory loop [--json] [--build project/id]",
+             "Show each piece's tries: what was built, which goals passed or failed, what was sent back."),
+    "reopen": ("factory reopen <piece> --reason \"why\" [--build project/id]",
+               "Give a stopped or finished piece another go. Then run factory drive again."),
+    "start": ("factory start [--build project/id]",
+              "Run the driver in the background. It starts ready pieces, three at most, until all are done "
+              "or something needs you."),
+    "drive": ("factory drive [--build project/id]",
+              "Run the driver here until every piece is done (exit 0), something needs you (exit 3), "
+              "or you stop it (exit 4)."),
+    "stop": ("factory stop --driver [--build project/id]",
+             "Stop the running driver on purpose. Pieces in progress stop too."),
+    "tests": ("factory tests [--times N] [--build project/id]",
+              "Run the project's fast tests and record the result."),
+    "conform": ("factory conform [--json] [--build project/id]",
+                "Compare the plan with what really happened: what was skipped, what was added, "
+                "and every departure from the rules."),
+    "lock": ("factory lock [add <file>... --node <piece> | change <file> --node <piece> --reason \"why\" "
+             "--ruling <planner call> --writer-call <test writer call>] [--build project/id]",
+             "List the locked test files and whether each one is still unchanged. On a build run by hand, "
+             "add locks test files, and change is the only way to change one: after a planner call that rules "
+             "the test wrong and a test writer call that edits it."),
+    "rules": ("factory rules list [--status enforced|on-trust] [--json] | audit [--json]",
+              "The kit's rules: which ones code enforces (and the named tests that check each) and which are on "
+              "trust. audit lists every rule on trust with the last time an incident broke it."),
+    "roles": ("factory roles check",
+              "Check which model each role uses and that the settings are valid."),
+    "bootstrap": ("factory bootstrap run-check <piece> --round N | audit [--before <piece>] | tests-first",
+                  "Checks for pieces that were built by hand."),
+    "contracts": ("factory contracts check|show|approve|waive|run (see factory contracts help)",
+                  "Each goal's acceptance contract in CONTRACTS.json: check that it is whole, show it in plain "
+                  "words, approve or waive it (owner only), or run one goal's check for real on one commit."),
+    "breaks": ("factory breaks preview <file>... [--root DIR] [--seed S] [--limit N] [--exclude PATH] "
+               "[--keep-print] [--json]",
+               "List the small deliberate breaks Factory would make in these files to see whether a check "
+               "notices them. Test files are never broken. Changes nothing."),
+}
+SEAM_HELP["research"] = (
+    "factory research \"<question>\" [--for plan | --for piece <id>] [--goal <goal id>] "
+    "[--build project/id] [--timeout S]",
+    "Ask the researcher role to look up, on the web, how others solve this. The question must be listed under "
+    "\"research\" in a goal's contract that the owner approved; only that question and the goal's approved "
+    "claim are sent, to the researcher's model company and the web services it uses. It returns 2 to 4 options "
+    "with sources and one recommendation, saved as research/<id>.md in the build folder. A source counts only "
+    "when the researcher's tool trace shows it fetched the page; others are shown as not confirmed.")
+SEAM_HELP["report"] = (
+    "factory report --for owner [--json] [--message [--dry-run]] [--build project/id] | --check-message <file>",
+    "--for owner prints the facts computed from the sealed record: counts, models by role, the company behind "
+    "each review and how it ended, test results, goal results, what was not checked, departures and the flags. "
+    "It refuses when any record line is not sealed or was changed. --message writes the message to the owner "
+    "from a fixed template filled from those facts and saves it in the build's outbox folder; only messages made "
+    "this way go there. --check-message checks a draft and never saves it: each number must match the field it "
+    "names, model names must be in the facts, and claim words such as independent, all tests pass, proven, "
+    "verified, done, ready to ship or secure, and their synonyms, need their flag.")
+SEAM_HELP["services"] = (
+    "factory services check [--connect] [--json]",
+    "List each outside service in the settings: whether the gateway can carry it (anything it cannot carry "
+    "is listed as not routed), where its key comes from and whether it is there, and its call limit. "
+    "--connect also makes a real connection to each one, without the key.")
+
 MODULES = {
     "run": ("agents", "agents.py"), "step": ("agents", "agents.py"), "wait": ("agents", "agents.py"),
     "gate": ("agents", "agents.py"), "check": ("agents", "agents.py"),
@@ -170,6 +245,10 @@ def _split_list(text):
 # factory init
 # ---------------------------------------------------------------------------
 
+INIT_NEXT = "Next: open factory.json and set tests.fast.cmd, then run factory preflight."
+NEW_NEXT = "Next: run factory drive, or ask Claude to run the build. Watch it with factory dashboard."
+
+
 def cmd_init(argv):
     p = _parser("init", "Write factory.json in the current folder from the kit's template.")
     p.add_argument("--project", help="project name (default: the folder name)")
@@ -205,7 +284,7 @@ def cmd_init(argv):
         print("factory.json ok")
         return lib.EXIT.OK
     print("factory.json written for project %s" % name)
-    print("Next: factory new <build-id> --title \"...\"")
+    print(INIT_NEXT)
     return lib.EXIT.OK
 
 
@@ -224,12 +303,18 @@ def _parse_stop(text):
     return {"label": label.strip(), "at": lib.from_epoch(epoch)}
 
 
+def _normalize_graph(text):
+    """Dash-per-line lists rewritten on one line, the same way `factory graph check` reads them."""
+    return importlib.import_module("sched").normalize_lists(text)
+
+
 def _graph_pieces(path, skip):
     """Piece ids of a GRAPH.yaml by plain line matching (no YAML library). See SPEC 4.2."""
     try:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         _fail(lib.EXIT.MISSING, "graph file not found: %s" % path, "graph file not found")
+    text = _normalize_graph(text)
     pieces = []
     in_nodes = False
     current = None
@@ -280,7 +365,7 @@ def _graph_plan(path, skip, allowed):
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         _fail(lib.EXIT.MISSING, "graph file not found: %s" % path, "graph file not found")
-    plan, problems = lib.graph_plan(text, skip, allowed)
+    plan, problems = lib.graph_plan(_normalize_graph(text), skip, allowed)
     if problems:
         _fail(lib.EXIT.USAGE, "the graph file has problems:\n  - " + "\n  - ".join(problems),
               "graph file has problems")
@@ -296,6 +381,17 @@ def _store_plan(build_dir, plan):
     _path, notice = lib.write_plan(build_dir, plan)
     if notice:
         print(notice, file=sys.stderr)
+
+
+CONTRACTS_NEEDED = "Write CONTRACTS.json for every goal; see factory contracts help"
+
+
+def _require_contracts(graph_path):
+    """Factory v3: a plan the engine runs needs CONTRACTS.json next to GRAPH.yaml. No setting turns this off."""
+    folder = Path(graph_path).parent
+    if not (folder / "CONTRACTS.json").is_file():
+        _fail(lib.EXIT.NO, "the plan folder %s has no CONTRACTS.json. %s." % (folder, CONTRACTS_NEEDED),
+              "plan has no contracts")
 
 
 def _seed_expected(build_dir, pieces):
@@ -350,6 +446,8 @@ def cmd_new(argv):
               "has a headline and stop times.", "--adopt needs a title and a stop time")
     pieces = _graph_pieces(args.from_graph, set(args.skip)) if args.from_graph else None
     plan = _graph_plan(args.from_graph, set(args.skip), allowed) if args.from_graph else None
+    if args.from_graph:
+        _require_contracts(args.from_graph)
 
     build_dir = lib.build_dir_of(project, args.build_id)
     trace = build_dir / "trace.jsonl"
@@ -407,6 +505,7 @@ def cmd_new(argv):
         _seed_expected(build_dir, pieces)
     _store_plan(build_dir, plan)
     print(build_dir)
+    print(NEW_NEXT, file=sys.stderr)  # stdout stays the build folder alone, for scripts that read it
     return lib.EXIT.OK
 
 
@@ -541,6 +640,10 @@ def _log_start(args):
               "told is on record.", "agent call without call id or input")
     text = _read_text_input(args.input, "--input") if args.input is not None else None
     build = lib.select_build(args)
+    if args.kind == "agent_call" and args.actor == "checker" and (SCRIPT_DIR / "lock.py").is_file():
+        refused = importlib.import_module("lock").refusal(build.dir, "sent to the checker")
+        if refused:
+            _fail(lib.EXIT.NO, refused, "a locked test changed")
     fields.update({"kind": args.kind, "actor": args.actor, "status": "running", "start": lib.now()})
     span_id = lib.append(build.dir, fields, {"in": text} if text is not None else None)
     print(span_id)
@@ -571,8 +674,16 @@ def _log_end(args):
             _fail(lib.EXIT.MISSING, "No entry with that id in this build: %s" % args.span_id, "unknown span id")
         if span.get("status") != "running":
             _fail(lib.EXIT.NO, "That entry is already closed: %s" % args.span_id, "span already closed")
+        rule_fields = {}
+        if span.get("kind") == "incident":
+            rule_fields = _incident_rule(args.rule or span.get("rule"), args.rule_status, args.rule_test)
+            rule_fields["rule"] = rule_fields["rule_id"]
+        elif args.rule or args.rule_status or args.rule_test:
+            _fail(lib.EXIT.USAGE, "--rule, --rule-status and --rule-test are for closing an incident; %s is not "
+                  "one" % args.span_id, "rule flags on a span that is not an incident")
         end = lib.now()
         fields = _closing_fields(args)
+        fields.update(rule_fields)
         fields.update({"span_id": args.span_id, "status": status, "end": end})
         extra, notices = _plain_fields(args, status, span.get("kind"))
         fields.update(extra)
@@ -625,6 +736,26 @@ def _is_builder(name):
     return text.startswith(BUILDER_ACTORS)
 
 
+INCIDENT_HOW = ("an incident is closed only with a rule id and that rule's status: --rule <id> from "
+                "factory rules list (its status comes from the list), or a new id with --rule-status on-trust "
+                "(only rules on the list can be enforced)")
+
+
+def _incident_rule(rule_id, status, test):
+    """The rule fields an incident is closed with (issue 34), or a plain refusal that writes nothing."""
+    if not (SCRIPT_DIR / "rules.py").is_file():
+        _fail(lib.EXIT.USAGE, "the rule list (scripts/rules.py) is not installed, so an incident cannot be "
+              "closed. Nothing was written.", "rule list not installed")
+    rules = importlib.import_module("rules")
+    if rule_id is None or not str(rule_id).strip():
+        _fail(lib.EXIT.USAGE, "%s. The rule id is missing. Nothing was written." % INCIDENT_HOW,
+              "incident without rule")
+    try:
+        return rules.incident_rule(rule_id, status, test)
+    except ValueError as exc:
+        _fail(lib.EXIT.USAGE, "%s. Nothing was written." % exc, "incident rule not valid")
+
+
 def _call_actor(build_dir, call):
     actor = None
     for line in lib.raw_lines(build_dir):
@@ -639,6 +770,9 @@ VERDICT_FIELDS = (("node", "node"), ("round", "round"), ("verdict", "verdict"),
 def _record_fields(args):
     """Fields of the record kinds (G0.1, G0.3). Raises a plain refusal when a field is missing."""
     fields = {}
+    if args.kind == "incident" and (args.rule is None or not str(args.rule).strip()):
+        _fail(lib.EXIT.USAGE, "%s. The rule id is missing. Nothing was written." % INCIDENT_HOW,
+              "incident without rule")
     if args.kind in DEPARTURE_KINDS:
         for name, flag in DEPARTURE_FIELDS:
             value = getattr(args, name)
@@ -647,6 +781,8 @@ def _record_fields(args):
                       % (args.kind, flag, name), "%s without %s" % (args.kind, name))
         for name in ("rule", "expected", "actual", "decided_by", "reason", "owner_told", "approved_by"):
             fields[name] = getattr(args, name)
+        if args.kind == "incident":
+            fields.update(_incident_rule(args.rule, args.rule_status, args.rule_test))
     elif args.kind == "verdict":
         if _is_builder(args.actor):
             _fail(lib.EXIT.USAGE, "a builder (%s) cannot write a verdict. Nothing was written." % args.actor,
@@ -755,6 +891,9 @@ def cmd_log(argv):
     end.add_argument("--notes")
     end.add_argument("--tokens-in", dest="tokens_in", type=int)
     end.add_argument("--tokens-out", dest="tokens_out", type=int)
+    end.add_argument("--rule", help="closing an incident: the rule id it broke (factory rules list)")
+    end.add_argument("--rule-status", dest="rule_status")
+    end.add_argument("--rule-test", dest="rule_test")
     _plain_flags(end)
     end.add_argument("--build")
 
@@ -775,7 +914,7 @@ def cmd_log(argv):
     event.add_argument("--output")
     for flag in ("rule", "expected", "actual", "decided-by", "reason", "owner-told", "approved-by",
                  "judged-by", "started-by", "content-hash", "reviewed-tree", "loop-stop", "sent-back",
-                 "result", "before", "receipt", "via"):
+                 "result", "before", "receipt", "via", "rule-status", "rule-test"):
         event.add_argument("--" + flag, dest=flag.replace("-", "_"))
     event.add_argument("--round", type=int)
     event.add_argument("--pid", type=int)
@@ -812,6 +951,9 @@ def render_status(data):
         nearest = min(upcoming, key=lambda stop: stop["mins_left"])
         head.append("%s in %s" % (nearest["label"], lib.words_for_duration(nearest["mins_left"] * 60)))
     lines = ["   ".join(head)]
+    goals = data.get("goals") or {}
+    if goals.get("summary"):
+        lines.append("GOALS  " + goals["summary"]["text"])
     for warning in data["warnings"]:
         lines.append("WARNING " + warning)
     waiting = data["waiting_on_you"]
@@ -841,6 +983,11 @@ def render_status(data):
         for row in rows:
             cells = [row[i].ljust(widths[i]) for i in range(6)] + [row[6]]
             lines.append("  " + "   ".join(cells).rstrip())
+    if goals.get("items"):
+        lines += ["", "GOAL RESULTS (checked by Factory itself)"]
+        for item in goals["items"]:
+            lines.extend(goal_status_lines(item))
+        lines.append("  " + goals["pass_means"])
     evals = data.get("evals") or []
     if evals:
         rows = [(item["name"], "%d of %d right (%d%%)" % (
@@ -851,6 +998,28 @@ def render_status(data):
         for row in rows:
             lines.append("  " + "   ".join([row[i].ljust(widths[i]) for i in range(3)] + [row[3]]).rstrip())
     return "\n".join(lines)
+
+
+def goal_status_lines(item):
+    """One goal for the terminal: id, result in plain words, badges, then the claim."""
+    result = item["result_label"]
+    if item["result"] == "couldnt_tell" and item["reasons"]:
+        result += ": " + "; ".join(item["reasons"][:2])
+    elif item["result"] == "not_checked" and (item.get("waiver") or {}).get("reason"):
+        result += ": " + item["waiver"]["reason"]
+    elif item["result"] == "failed":
+        bad = [run for run in item["runs"] if run["tone"] == "bad"]
+        if bad:
+            result += ": " + bad[0]["text"][0].lower() + bad[0]["text"][1:]
+    badges = ", ".join(badge["label"] for badge in item["badges"])
+    out = ["  %s  %s%s" % (item["id"], result, "   " + badges if badges else "")]
+    if item.get("claim"):
+        out.append("        Claim: %s" % item["claim"])
+    for line in item["count_lines"]:
+        out.append("        " + line)
+    for note in item.get("notes") or []:
+        out.append("        Note: " + note)
+    return out
 
 
 def cmd_status(argv):
@@ -941,14 +1110,17 @@ def _parse_leftovers(values):
     return list(found.items())
 
 
-def _open_work(spans, board_data):
-    """What is still open, read from the log as written: (questions, calls, pieces)."""
+def _open_work(spans, board_data, settled=()):
+    """What is still open, read from the log as written: (questions, calls, pieces).
+    Questions in settled were answered by later events (see factorylib.settled_waits)."""
     names = {piece["id"]: piece["name"] for piece in board_data["plan"]["pieces"]}
     questions = [span.get("gate") or "Decision" for span in spans
                  if span.get("kind") == "wait" and span.get("status") == "running"
-                 and span.get("waiting_on") == "human"]
+                 and span.get("waiting_on") == "human" and span.get("span_id") not in settled]
     calls = []
     for span in spans:
+        if span.get("actor") == "summaries":
+            continue  # the summary writer is not build work: it never keeps a build from closing
         if span.get("kind") in ("agent_call", "command") and span.get("status") == "running":
             node = span.get("node") if isinstance(span.get("node"), str) else None
             name = names.get(node)
@@ -973,6 +1145,11 @@ def cmd_finish(argv):
     leftovers = _parse_leftovers(args.leftover)
     build = lib.select_build(args)
     notices = []
+    if (SCRIPT_DIR / "agents.py").is_file():  # a summary call left open past its limit is closed as timed out
+        try:
+            importlib.import_module("agents").close_overdue_summaries(build.dir)
+        except ImportError:
+            pass
     with lib.transaction(build.dir) as tx:
         spans = tx.read()["spans"]
         if lib._finish_marker(spans) is not None:
@@ -980,7 +1157,7 @@ def cmd_finish(argv):
             return lib.EXIT.OK
         stamp = lib.now()
         board_data = lib.board(build.dir, stamp)
-        questions, calls, pieces = _open_work(spans, board_data)
+        questions, calls, pieces = _open_work(spans, board_data, lib.settled_waits(build.dir, spans))
         known = {item["id"]: "call" for item in calls}
         known.update({item["id"]: "piece" for item in pieces if item["id"] not in known})
         for ident, _reason in leftovers:
@@ -1025,6 +1202,9 @@ def cmd_finish(argv):
         record = {"status": "done", "end": end, "plain": plain, "plain_source": source,
                   "leftovers": [{"id": ident, "kind": known[ident], "reason": reason}
                                 for ident, reason in leftovers]}
+        summary = (board_data.get("goals") or {}).get("summary")
+        if summary:
+            record["goals_summary"] = summary["text"]
         features = [span for span in spans if span.get("kind") == "feature"]
         if features:
             tx.add(dict(record, span_id=features[-1]["span_id"]))
@@ -1036,6 +1216,8 @@ def cmd_finish(argv):
         print(notice, file=sys.stderr)
     print("Finished %s/%s." % (build.project, build.id) if not leftovers else
           "Finished %s/%s. Left open: %d, reasons recorded." % (build.project, build.id, len(leftovers)))
+    if summary:
+        print("Goals: " + summary["text"])
     return lib.EXIT.OK
 
 
@@ -1048,11 +1230,26 @@ LOCAL["dashboard"] = cmd_dashboard
 LOCAL["finish"] = cmd_finish
 
 
+def _installed(name):
+    """True when the file behind a command is in this kit (a planned part may not be built yet)."""
+    if name in SEAMS:
+        return (SCRIPT_DIR / (SEAMS[name] + ".py")).is_file()
+    if name in MODULES:
+        return (SCRIPT_DIR / MODULES[name][1]).is_file()
+    return True
+
+
 def print_help(stream):
     stream.write("factory %s: the factory kit. Usage: python3 factory.py <command> [args]\n\n" % lib.VERSION)
     stream.write("Commands:\n")
+    planned = []
     for name, text in COMMAND_HELP:
-        stream.write("  %-13s %s\n" % (name, text))
+        if _installed(name):
+            stream.write("  %-13s %s\n" % (name, text))
+        else:
+            planned.append(name)
+    if planned:
+        stream.write("\nPlanned, not installed yet: %s.\n" % ", ".join(planned))
     stream.write("\nRun 'factory <command> --help' for the flags of one command.\n")
 
 
@@ -1097,6 +1294,11 @@ def _run(command, argv):
     if command in READS_CONFIG:
         lib.load_config_full(Path(os.getcwd()))
     if command in SEAMS:
+        head = argv[:argv.index("--")] if "--" in argv else argv
+        if any(part in ("-h", "--help") for part in head):
+            usage, text = SEAM_HELP.get(command, ("factory %s" % command, dict(COMMAND_HELP).get(command, "")))
+            print("usage: %s\n\n%s" % (usage, text))
+            return lib.EXIT.OK
         return _dispatch_seam(command, SEAMS[command], argv)
     if command == "run" and "--role" in (argv[:argv.index("--")] if "--" in argv else argv):
         return _dispatch_seam("run --role", "roles", list(argv))
