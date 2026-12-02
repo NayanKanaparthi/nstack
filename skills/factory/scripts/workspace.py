@@ -267,6 +267,12 @@ class RealHooks(object):
         self.lock = threading.RLock()
         self.started_at = time.time()
 
+    def piece_done(self, piece, commit):
+        """A piece is merged and its tests passed: start the explorer on it in the background when the settings
+        ask for it (explore.after_goals). Its findings are never a goal result."""
+        return importlib.import_module("explore").launch_after_done(self.build_dir, self.build_name, self.repo,
+                                                                    self.cfg, piece, commit)
+
     def open_question(self, piece, question, recommend):
         """The driver's question for a piece that could not start (same gate path as other stops)."""
         return open_gate(self.build_name, piece, question, recommend)
@@ -1074,8 +1080,13 @@ def build_driver_spec(build_arg, cwd):
     contract_words = _read_contract_words(repo, cfg)
     contract_kinds = _read_contract_kinds(repo, cfg)
     check_files = _read_check_files(repo, cfg)
+    explore = importlib.import_module("explore")
     for piece in pieces:
         lists, fields = piece["lists"], piece["fields"]
+        # a new test the owner accepted from an explorer finding (explore.accept --as test): one more test file
+        explorer_tests = explore.accepted_tests(build.dir, piece["id"])
+        lists = dict(lists, test_files=list(lists["test_files"]) + [
+            t["path"] for t in explorer_tests if t["path"] not in lists["test_files"]])
         spec_pieces.append({"id": piece["id"], "depends_on": lists["depends_on"], "owns_files": lists["owns_files"],
                             "test_files": lists["test_files"], "criteria": lists["criteria"],
                             "max_rounds": fields.get("max_rounds")})
@@ -1095,6 +1106,7 @@ def build_driver_spec(build_arg, cwd):
             "check_files": sorted({f for c in lists["criteria"] for f in check_files.get(c, [])}
                                   - set(lists["test_files"])),
             "tests_by": fields.get("tests_by"), "purpose": fields.get("purpose"),
+            "explorer_tests": explorer_tests,
             "builder_company": role_company(cfg, "maker"),
             "builder_runner": role_runner(cfg, "maker"),
             "checker_company": role_company(cfg, "stuck-diagnosis"),

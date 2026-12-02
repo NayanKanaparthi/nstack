@@ -1356,9 +1356,19 @@ class _Loop(object):
             if contract:
                 lines.append("  Contract (Factory runs this check itself and breaks the code on purpose to see "
                              "that the tests notice): %s" % contract)
-        if self.test_files:
+        locked = [path for path in self.test_files if path in self.locks]
+        if self.test_files and locked:
+            lines.append("These test files are locked already; do not change them:")
+            lines += ["- %s" % path for path in locked]
+            lines.append("Write the new tests in exactly these files, and no others:")
+            lines += ["- %s" % path for path in todo]
+        elif self.test_files:
             lines.append("Write the tests in exactly these files, and no others:")
             lines += ["- %s" % path for path in self.test_files]
+        for task in self.spec.get("explorer_tests") or []:
+            # a problem Factory's explorer found using the app, which the owner accepted as a new test (explore.py)
+            if isinstance(task, dict) and task.get("path") in todo:
+                lines.append("The owner accepted this problem as a new test: %s" % str(task.get("task"))[:1500])
         if self.owned:
             lines.append("The builder will write the code for this piece in these files, and only these:")
             lines += ["- %s" % path for path in self.owned]

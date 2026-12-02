@@ -66,6 +66,7 @@ COMMAND_HELP = (
     ("breaks", "preview the small deliberate breaks Factory makes to test a check"),
     ("research", "look up how others solve a problem: options with sources and one recommendation"),
     ("report", "the facts for the owner, and a check of a draft message against them"),
+    ("explore", "let an AI explorer use the app like a person; its findings become proposed tests, never a pass"),
 )
 # One fixed table from command to file. A part that is not built yet says so, and a file added
 # later is found without changing this file (G0.2).
@@ -79,6 +80,7 @@ SEAMS = {
 SEAMS["services"] = "gateway"
 SEAMS["research"] = "research"
 SEAMS["report"] = "report"
+SEAMS["explore"] = "explore"
 # Help for the engine commands, printed by factory itself: asking for help never runs a command.
 SEAM_HELP = {
     "graph": ("factory graph check [plan folder or GRAPH.yaml] [--json]",
@@ -139,6 +141,14 @@ SEAM_HELP["report"] = (
     "this way go there. --check-message checks a draft and never saves it: each number must match the field it "
     "names, model names must be in the facts, and claim words such as independent, all tests pass, proven, "
     "verified, done, ready to ship or secure, and their synonyms, need their flag.")
+SEAM_HELP["explore"] = (
+    "factory explore <piece> [--commit C] [--timeout S] | list [--json] | accept <finding> --by owner --note \"...\" "
+    "--as amendment|test [--goal G1.1]  [--build project/id]",
+    "Start the piece's app from a fresh copy of the merged code on a private port and let the explorer role (Claude "
+    "with only a headless browser tool) use it like a person, from the owner's approved contracts. Each problem it "
+    "reports is sealed as a finding: what it did, what it expected, what happened, a proposed test and a screenshot. "
+    "A finding never changes a goal result. accept (owner only) turns one into a proposed contract change or a new "
+    "test for the test writer.")
 SEAM_HELP["services"] = (
     "factory services check [--connect] [--json]",
     "List each outside service in the settings: whether the gateway can carry it (anything it cannot carry "
@@ -1018,6 +1028,8 @@ def render_status(data):
         for item in goals["items"]:
             lines.extend(goal_status_lines(item))
         lines.append("  " + goals["pass_means"])
+    if data.get("explorer_findings"):
+        lines.extend(importlib.import_module("explore").status_lines(data["explorer_findings"]))
     evals = data.get("evals") or []
     if evals:
         rows = [(item["name"], "%d of %d right (%d%%)" % (
