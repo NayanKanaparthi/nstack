@@ -866,6 +866,16 @@ def accepted_tests(build_dir, piece):
     return out
 
 
+def _in_head(repo, path):
+    """True when the project's last commit holds `path` (git cat-file; False when git cannot tell)."""
+    try:
+        done = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", "HEAD:%s" % path], capture_output=True,
+                              timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
 def test_path_for(piece_plan_item, finding_id):
     """The new test file for an accepted finding: next to the piece's first test file, same extension."""
     tests = [t for t in piece_plan_item.get("test_files") or [] if isinstance(t, str) and t.strip()]
@@ -943,6 +953,13 @@ def accept(build, repo, finding_id, route, goal, by, note):
         raise Problem("a new test needs the existing goal it belongs to: give --goal with one of %s. Nothing was "
                       "written." % ", ".join(plan["criteria"]))
     path = test_path_for(plan, finding_id)
+    if path is not None:
+        # a new file, never one that is in the project already (issue 27: nothing that was there is overwritten)
+        stem, ext = os.path.splitext(path)
+        number = 2
+        while os.path.lexists(os.path.join(str(repo), path)) or _in_head(repo, path):
+            path = "%s_%d%s" % (stem, number, ext)
+            number += 1
     if path is None:
         raise Problem("piece %s has no test files in the plan, so there is nowhere to add a test: accept it as a "
                       "contract change instead (--as amendment). Nothing was written." % item["piece"])

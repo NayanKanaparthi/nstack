@@ -3127,6 +3127,11 @@ _PLAN_STAMPED_RE = re.compile(r"^plan-(\d{8}T\d{6}Z)(?:-(\d+))?\.json$")
 CHECKER_ROLES = ("checker", "plan-reviewer", "public-reviewer", "final-reviewer", "judge")
 TEST_ROLES = ("test-writer",)
 NON_PIECE_ROLES = ("orchestrator", "summaries")
+# the explorer (explore.py): its calls carry the piece they explore, but a finding is never a verdict
+EXPLORER_ROLES = ("explorer",)
+EXPLORER_LABEL = "Explored the app"
+EXPLORER_RUNNING_TEXT = "The explorer is using the app like a person to look for problems."
+EXPLORER_THEN = "What it found are proposed tests for you, never a pass or a fail."
 
 # How `factory check` and `factory conform` count agent calls (one rule for both).
 KIT_HELPER_ACTORS = ("summaries",)
@@ -3656,9 +3661,19 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
     names = {p["id"]: p["name"] for p in listed}
     ids = set(names)
 
+    # an owner's "open it again" (factory reopen, or an explorer finding accepted as a new test) after a piece's
+    # last call: the piece runs again, so it is not done (record order, so a reopen in the same second still counts)
+    reopened_at = {}
+    for index, span in enumerate(spans):
+        if span.get("kind") == "deviation" and span.get("failure_class") == "reopened" \
+                and isinstance(span.get("node"), str):
+            reopened_at[span["node"]] = index
+
     # pass 1: the state of every piece
     def state_of_piece(node):
-        calls = by_node.get(node, [])
+        # the explorer's calls are never a verdict and never the piece's own work (explore.py): they do not change
+        # its state
+        calls = [c for c in by_node.get(node, []) if c["role"] not in EXPLORER_ROLES]
         if node in waiting_nodes:
             return "needs_you"
         if not calls:
@@ -3674,6 +3689,8 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
             tail = [c for c in calls if c["counted"]]
             if not (tail and tail[-1]["cls"] == "checker" and verdict_of(tail[-1], None) == "approved"):
                 return "stopped"
+        if reopened_at.get(node, -1) > calls[-1]["index"]:
+            return "waiting"
         counted = [c for c in calls if c["counted"]]
         if not counted:
             return "stopped"
@@ -3727,13 +3744,17 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
         deps = [d for d in piece["depends_on"] if d in ids]
         waits_for = [d for d in deps if piece_state.get(replaced_by.get(d, d)) != "done"] if state == "waiting" else []
         # counts and labels
-        builders = [c for c in calls if c["cls"] == "builder" and not c["tests"]]
+        builders = [c for c in calls if c["cls"] == "builder" and not c["tests"] and c["role"] not in EXPLORER_ROLES]
         test_calls = [c for c in calls if c["tests"]]
         checkers = [c for c in calls if c["cls"] == "checker"]
         grouped = any(c["group"] for c in builders)
         seen_groups, attempt_no, review_no = {}, 0, 0
         seen_test_groups, tests_no = {}, 0
         for c in calls:
+            if c["role"] in EXPLORER_ROLES:
+                # the explorer used the app like a person (explore.py): never a try of the piece, never a verdict
+                c["label"] = "Exploring the app" if c["state"] == "running" else EXPLORER_LABEL
+                continue
             if c["tests"]:
                 if not c["counted"]:
                     c["label"] = "Tests, ended early"
@@ -3800,7 +3821,10 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
                     span = dict(span, plain_source="reason")
                 elif span.get("plain"):
                     plain_text = EARLY_NO_REASON_TEXT
-            if c["state"] == "running":
+            if c["state"] == "running" and c["role"] in EXPLORER_ROLES:
+                text = EXPLORER_RUNNING_TEXT
+                source = "auto"
+            elif c["state"] == "running":
                 text = "The builder is working on it." if c["cls"] == "builder" \
                     else "The checker is reading the work and looking for problems."
                 source = "auto"
@@ -3810,7 +3834,9 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
             else:
                 text, source = PLAIN_MISSING_TEXT, "missing"
             next_step = span.get("next_step") if isinstance(span.get("next_step"), str) and span.get("next_step") else None
-            if c["state"] == "running":
+            if c["role"] in EXPLORER_ROLES:
+                then = EXPLORER_THEN
+            elif c["state"] == "running":
                 if c["tests"]:
                     then = "Next: the builder starts once the tests are written."
                 else:
@@ -5404,6 +5430,11 @@ SAFETY_OLDER = "Factory cannot say how the tests in this build ran, because it w
 # does not match its anchor.
 ANCHOR_ERA_START = "2026-11-30T00:00:00Z"
 ANCHOR_ERA_KINDS = GOAL_LINE_KINDS + (OWNER_REQUEST_KIND, AGENT_STEP_KIND, REFUSAL_KIND)
+# and the kinds only the same kit writes in its other parts: the explorer (explore.py), the strengthening rounds
+# (loop.py), the spending rules and usage answers (spend.py) and the owner's decisions (decide.py)
+ANCHOR_ERA_KINDS += ("explorer_run", "explorer_finding", "explorer_accept", "tests_strengthened", "spend_rules",
+                     "usage_stop", "spend_answer", "spend_fallback_used", "owner_decision",
+                     "owner_decision_confirm")
 _ERA_TIME_FIELDS = ("ts", "start", "end", "event")
 ERA_CURRENT, ERA_OLDER, ERA_NO_ANCHOR = "current", "older", "missing_anchor"
 OLDER_LABEL = "Made with an older Factory"

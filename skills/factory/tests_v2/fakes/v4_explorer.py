@@ -16,6 +16,7 @@ tool calls, and a result event holding the answer.
     good       two findings, the first with a screenshot it saved in the browser's output folder
     none       no findings
     nobrowser  one finding, but no browser action in its trace
+    usage      stops at once the way Claude Code does at a usage limit (exit 1, "usage limit reached")
 """
 
 import json
@@ -48,6 +49,10 @@ def connects(port):
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "good"
     prompt = sys.stdin.read()
+    if mode == "usage":
+        print(json.dumps({"type": "result", "subtype": "error", "is_error": True,
+                          "result": "Claude AI usage limit reached|1796300000"}))
+        return 1
     config = json.loads(flag("--mcp-config") or "{}")
     server = (config.get("mcpServers") or {}).get("playwright") or {}
     args = server.get("args") or []
@@ -84,10 +89,15 @@ def main():
                              "proposed_test": "A double click on Add shows the same count as the saved list.",
                              "screenshot": None})
     if mode != "nobrowser":
-        for name, given in (("browser_navigate", {"url": "http://127.0.0.1:%s/" % port}),
-                            ("browser_type", {"text": ""}), ("browser_take_screenshot", {"filename": "empty-name.png"})):
+        for number, (name, given) in enumerate((("browser_navigate", {"url": "http://127.0.0.1:%s/" % port}),
+                                                ("browser_type", {"text": ""}),
+                                                ("browser_take_screenshot", {"filename": "empty-name.png"}))):
+            # each tool use has an id and a result, as Claude prints them, so Factory records one step for each
             print(json.dumps({"type": "assistant", "message": {"content": [
-                {"type": "tool_use", "name": "mcp__playwright__" + name, "input": given}]}}))
+                {"type": "tool_use", "id": "toolu_v4_%d" % number, "name": "mcp__playwright__" + name,
+                 "input": given}]}}))
+            print(json.dumps({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "toolu_v4_%d" % number, "content": "done"}]}}))
     print(json.dumps({"type": "result", "subtype": "success", "result": json.dumps({"findings": findings})}))
     return 0
 

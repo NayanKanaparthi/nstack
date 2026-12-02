@@ -1611,7 +1611,7 @@
         "test_old_sealed_build_shows_no_checked_results"
       ],
       "claims": [
-        "Builds made before Factory anchored its records: a build whose record has no anchor at all (no anchor file and no `record.anchored` marker), whose lines all predate 2026-11-30, and that holds none of the line kinds only the anchoring kit writes (`contract_run`, `contract_approval`, `goal_result`, `owner_request`, `agent_step`, `refusal`) shows on the dashboard as \"Made with an older Factory\": its plain status is read from the record as it is, marked \"Not verified\", and the board shows no goal result, pass or badge from it."
+        "Builds made before Factory anchored its records: a build whose record has no anchor at all (no anchor file and no `record.anchored` marker), whose lines all predate 2026-11-30, and that holds none of the line kinds only the anchoring kit writes (`contract_run`, `contract_approval`, `goal_result`, `owner_request`, `agent_step`, `refusal`, the explorer's `explorer_run`, `explorer_finding` and `explorer_accept`, `tests_strengthened`, the spending lines `spend_rules`, `usage_stop`, `spend_answer` and `spend_fallback_used`, and `owner_decision` and `owner_decision_confirm`) shows on the dashboard as \"Made with an older Factory\": its plain status is read from the record as it is, marked \"Not verified\", and the board shows no goal result, pass or badge from it."
       ]
     },
     {
@@ -1632,7 +1632,8 @@
       "tests": [
         "test_new_build_with_its_anchor_deleted_still_warns",
         "test_new_build_with_its_anchor_and_marker_deleted_still_warns",
-        "test_an_anchor_era_line_kind_makes_a_record_new"
+        "test_an_anchor_era_line_kind_makes_a_record_new",
+        "test_each_line_kind_only_the_new_kit_writes_makes_a_record_new"
       ],
       "claims": [
         "A record with no anchor that is newer than that, or that holds one of those kinds, shows the warning about a record changed outside Factory, like any record that does not match its anchor."
@@ -1850,7 +1851,11 @@
         "test_a_project_kept_on_the_desktop_still_works_from_its_copy",
         "test_the_tools_an_agent_needs_still_work_inside_the_sandbox",
         "test_every_agent_prompt_carries_the_stay_in_your_folder_block",
-        "test_G3_3_prompt_starts_with_exact_fixed_boundary_and_notifications_are_off"
+        "test_G3_3_prompt_starts_with_exact_fixed_boundary_and_notifications_are_off",
+        "test_the_explorer_profile_keeps_its_port_and_the_personal_area_denies",
+        "test_a_split_profile_keeps_the_personal_area_denies",
+        "test_the_test_writer_prompts_start_with_the_machine_rules",
+        "test_the_explorer_prompt_starts_with_the_machine_rules"
       ],
       "claims": [
         "Agents and project commands cannot read your personal areas (Desktop, Documents, Downloads, Pictures, Movies, Music, the Library folder with iCloud Drive, the Trash and other volumes), so a search of your home folder or the whole disk finds nothing there and shows no privacy prompt; they may still read their own folders, the git folder their copy points to, the kit and the tool folders they need.",
@@ -1888,7 +1893,8 @@
         "test_the_owners_save_rules_allow_the_listed_role_down_to_its_floor",
         "test_a_settings_change_after_approval_that_lowers_a_role_is_refused",
         "test_spending_rules_are_the_owners_only",
-        "test_preflight_says_plainly_where_remaining_usage_cannot_be_read"
+        "test_preflight_says_plainly_where_remaining_usage_cannot_be_read",
+        "test_an_explorer_stopped_by_a_usage_limit_opens_the_owner_s_question"
       ],
       "claims": [
         "When a model call stops for a usage limit, Factory launches nothing smaller and skips no step: it opens one plain question with your choices (wait until the reset time when it is known, allow a named fallback once, raise the limit, or stop) and records your answer.",
@@ -1905,11 +1911,38 @@
         "test_the_role_word_table",
         "test_a_launch_relying_on_a_decision_is_refused_for_a_role_it_does_not_cover",
         "test_a_settings_entry_relying_on_a_decision_is_refused_until_the_owner_confirms",
-        "test_status_and_the_owner_report_echo_what_was_recorded"
+        "test_status_and_the_owner_report_echo_what_was_recorded",
+        "test_the_owner_s_words_can_name_the_explorer"
       ],
       "claims": [
         "`factory decide` keeps your words and covers only the roles they name (builder, planner, checker and so on) or that you confirm yourself; a role it does not name is refused and a ready question for you is printed.",
         "A launch or a role's settings that rely on a decision are refused for a role it does not cover, and `factory status` and the owner report show each decision in your words with what it covers."
+      ]
+    },
+    {
+      "id": "explorer-not-a-piece-try",
+      "status": "enforced",
+      "text": "An explorer call shows under the piece it explored as Explored the app, is never counted as a builder try and never changes the piece's state; a piece opened again after its last call is waiting to run again, not done, so a closed build with one never says Done.",
+      "tests": [
+        "test_an_explorer_run_on_a_done_part_leaves_it_done",
+        "test_a_part_opened_again_for_an_accepted_finding_after_the_close_never_says_done",
+        "test_control_a_reopen_before_the_last_approval_leaves_the_part_done"
+      ],
+      "claims": [
+        "On the board, the explorer's call shows under the piece it explored as \"Explored the app\", never as another try of the builder, and it never changes that piece's state; a piece opened again after its last call (`factory reopen`, or a finding accepted as a new test) waits to run again and is not counted as done, so a closed build with one never says Done."
+      ]
+    },
+    {
+      "id": "explorer-test-never-replaces",
+      "status": "enforced",
+      "text": "A test accepted from an explorer finding is a new file (the next free name when its name is taken) and the merge refuses it when it would replace a file from before the build; the plan's own test files may still be replaced by a strengthening round.",
+      "tests": [
+        "test_an_accepted_test_gets_a_new_file_name_when_its_name_is_taken",
+        "test_an_accepted_explorer_test_never_replaces_a_file_that_was_there",
+        "test_a_test_file_from_before_the_build_made_stronger_still_merges"
+      ],
+      "claims": [
+        "A test you accept from an explorer finding is always a new file: when its name is taken, the next free name is used, and the merge never lets it replace a file that was there; a strengthening round may still replace a test file the plan gives the piece, also one that was in the project before the build."
       ]
     }
   ]

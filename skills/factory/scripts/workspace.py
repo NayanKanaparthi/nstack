@@ -693,7 +693,10 @@ class RealHooks(object):
             return ("KEEP: nothing was merged, because Factory could not tell which files were there before this "
                     "build, so it cannot show that the merge deletes or replaces none of them.")
         plan = (self.spec.get("loop_specs") or {}).get(piece) or {}
-        allowed = list(plan.get("owns_files") or []) + list(plan.get("test_files") or [])
+        # a test the owner accepted from an explorer finding is a NEW file (explore.accept): it never takes the
+        # place of a file that was there, so only the plan's own test files are allowed to replace one
+        accepted = {t.get("path") for t in plan.get("explorer_tests") or [] if isinstance(t, dict)}
+        allowed = list(plan.get("owns_files") or []) + [p for p in plan.get("test_files") or [] if p not in accepted]
         covers = importlib.import_module("drive")._covers
         wanted = set(names)
         old = self._entries(self.repo, before, wanted)

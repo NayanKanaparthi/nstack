@@ -505,12 +505,17 @@ class RealExplorer(Home):
 
     def plan(self):
         subject = dict(v3.contract()["subject"], kind="web")
+        # a web goal needs a browser test or the owner's reason (fv4-u-tests); this fixture's check is the item
+        # service's own Python check, and what is under test here is the explorer, so the owner gives the reason
+        action = dict(v3.contract()["action"], browser_waiver="The explorer test checks the explorer, not this "
+                                                              "fixture's own check, which is a Python check.")
         return v3.contracts_file(
             v3.contract(claim="A person adds a guest by typing a name in the form and pressing Add guest; the guest is "
                               "then listed under Guests, saved.", subject=subject,
                         expect={"must": ["The typed name is listed under Guests after Add guest"],
-                                "must_not": ["A guest in the list that nobody typed"]}),
-            v3.contract("G1.2", claim="Adding the same guest twice lists that guest twice.", subject=subject))
+                                "must_not": ["A guest in the list that nobody typed"]}, action=action),
+            v3.contract("G1.2", claim="Adding the same guest twice lists that guest twice.", subject=subject,
+                        action=action))
 
     def test_claude_with_the_playwright_browser_finds_a_planted_problem(self):
         if not shutil.which("claude") or not shutil.which("npx"):

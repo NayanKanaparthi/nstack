@@ -51,6 +51,7 @@ ROLE_WORDS = {
     "public-reviewer": ("public reviewer",),
     "summaries": ("summaries", "summary writer", "summary writers"),
     "researcher": ("researcher", "researchers"),
+    "explorer": ("explorer", "explorers"),
 }
 ALL_ROLES_WORDS = ("every role", "all roles", "all the roles", "every agent", "all agents", "all the agents")
 

@@ -677,9 +677,10 @@ def cmd_run_role(argv):
     os.environ[NOTIFY_ENV[0]] = NOTIFY_ENV[1]
     try:
         if session is not None:
+            # the explorer works in its own session folder; a usage stop is the owner's question like any other
             spec["cwd"] = session["work"]
-            return agents._execute(build, spec, finalize)
-        if text_only:
+            code = agents._execute(build, spec, finalize)
+        elif text_only:
             with tempfile.TemporaryDirectory(prefix="factory-research-" if args.research else "factory-text-only-") as empty:
                 spec["cwd"] = empty
                 code = agents._execute(build, spec, finalize)
