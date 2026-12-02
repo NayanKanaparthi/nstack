@@ -547,8 +547,11 @@ def cmd_run_role(argv):
             server = design.references_server(cfg)
         except design.Problem as exc:
             _fail(lib.EXIT.USAGE, "%s. Not launched." % exc, "design reference server not usable")
-        argv_out = design.designer_argv(argv_out, server)
-        design_extra = {"design": "designer", "references_mcp": server["name"], "references_url": server["url"]}
+        shown = sorted(str(p) for p in Path(args.images).iterdir() if p.suffix.lower() == ".png") \
+            if args.images and Path(args.images).is_dir() else []
+        argv_out = design.designer_argv(argv_out, server, images=bool(shown))
+        design_extra = {"design": "designer", "references_mcp": server["name"], "references_url": server["url"],
+                        "images": len(shown)}
     elif args.design == "review":
         images = sorted(str(p) for p in Path(args.images).iterdir() if p.suffix.lower() == ".png")
         try:
@@ -559,6 +562,9 @@ def cmd_run_role(argv):
     elif _is_claude(runner_name, argv_out):
         argv_out = _with_web_tools_only(argv_out) if args.research else _with_empty_tools(argv_out)
     prompt = MACHINE_BOUNDARY_TEXT + BOUNDARY_SEPARATOR + user_text
+    if args.design == "references" and design_extra.get("images"):
+        # the designer sees the pages as they are now as images in its one message: no file tool is needed
+        prompt = design.stream_input(prompt, shown)
 
     build = lib.select_build(args)
     if args.cwd and not Path(args.cwd).is_dir():

@@ -81,13 +81,18 @@ REFERENCE_SERVERS = {
 DEFAULT_SCREENSHOT_CMD = ["playwright", "screenshot", "--browser", "chromium", "--viewport-size", "1280,900",
                           "--full-page", "{url}", "{out}"]
 DEFAULTS = {"on": True, "references_mcp": "screenrove", "pages": ["/"], "screenshot_cmd": DEFAULT_SCREENSHOT_CMD,
+            "check_cmd": None, "playwright_module": None, "node": None,
             "designer_timeout_s": 900, "review_timeout_s": 900, "ready_timeout_s": 60, "shot_timeout_s": 120}
+MIN_CONTRAST = 4.5  # WCAG AA for normal text: the main action's text against its background
+FADED_OPACITY = 0.6
+MAX_IMAGE_BYTES = 3500000  # a screenshot the designer is shown must stay under the model's image limit
 MIN_REFERENCES = 3
 MAX_REFERENCES = 6
 MAX_BRIEF_CHARS = 8000
 MAX_LOOK_CHARS = 5000
 MAX_PAGES = 6
-BRIEF_SECTIONS = ("References", "Layout", "Type scale", "Spacing", "Colours", "States", "Avoid")
+BRIEF_SECTIONS = ("References", "Main action", "Must keep", "Layout", "Type scale", "Spacing", "Colours", "States",
+                  "Avoid")
 STYLE_SUFFIXES = (".css", ".scss", ".sass", ".less")
 STYLE_NAMES = ("tailwind.config.js", "tailwind.config.ts", "tailwind.config.cjs", "theme.json", "tokens.json",
                "design-tokens.json")
@@ -95,7 +100,7 @@ SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "bu
 # Claude flags a design launch drops: they could open files, commands or other tools, or more servers.
 _DROP_ONE = ("--tools", "--allowedtools", "--allowed-tools", "--disallowedtools", "--disallowed-tools",
              "--permission-mode", "--add-dir", "--mcp-config", "--settings", "--agents", "--plugin-dir",
-             "--output-format")
+             "--output-format", "--input-format")
 _DROP_FLAG = ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--verbose",
               "--strict-mcp-config")
 CHECKLIST = (
@@ -213,11 +218,34 @@ def _strip(cmd):
     return out
 
 
-def designer_argv(cmd, server):
-    """A Claude designer launch: no built-in tools, only the one reference server and its listed tools."""
-    return _strip(cmd) + ["--tools", "", "--strict-mcp-config", "--mcp-config", mcp_config(server),
-                          "--allowedTools", ",".join(allowed_tools(server)),
-                          "--output-format", "stream-json", "--verbose"]
+def designer_argv(cmd, server, images=False):
+    """A Claude designer launch: no built-in tools, only the one reference server and its listed tools. With
+    images (screenshots of the project's pages as they are now), the prompt goes in as one stream-json message
+    holding the text and the images, so the designer sees them without any file tool."""
+    out = _strip(cmd) + ["--tools", "", "--strict-mcp-config", "--mcp-config", mcp_config(server),
+                         "--allowedTools", ",".join(allowed_tools(server)),
+                         "--output-format", "stream-json", "--verbose"]
+    if images:
+        out += ["--input-format", "stream-json"]
+    return out
+
+
+def stream_input(text, images):
+    """One stream-json user message: the prompt text, then each screenshot as an image block (PNG, base64).
+    A screenshot over MAX_IMAGE_BYTES is left out and the text says so."""
+    import base64
+    content = [{"type": "text", "text": text}]
+    left_out = []
+    for path in images:
+        data = Path(path).read_bytes()
+        if len(data) > MAX_IMAGE_BYTES:
+            left_out.append(os.path.basename(str(path)))
+            continue
+        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                                    "data": base64.b64encode(data).decode("ascii")}})
+    if left_out:
+        content[0]["text"] += "\n(Screenshots left out because they are too large: %s.)\n" % ", ".join(left_out)
+    return json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
 
 
 def reviewer_cmd_key(runner_name):
@@ -325,17 +353,27 @@ def existing_look(copy, limit=MAX_LOOK_CHARS):
 
 
 DESIGNER_ASK = """You are the designer for one piece of a software build. Before anyone builds it, you write a short
-design brief so the screens do not look generic or AI-made. You have exactly one tool server: a library of real
-product screens ({server}). Use it; do not invent references.
+design brief so the screens do not look generic or AI-made, and so they do the job the owner asked for. You have
+exactly one tool server: a library of real product screens ({server}). Use it; do not invent references.
 
 How to work:
-1. Search the library for screens that solve the same problem as this piece (search by screen type and by the
+1. Read what the owner asked for, the plan, the piece's purpose and every goal below. The brief serves them: it may
+   change how things look, never what the page must show or let a person do.
+2. Search the library for screens that solve the same problem as this piece (search by screen type and by the
    names of well-designed products in the same field). Search with general words only, for example "settings page",
    "empty task list" or a product name. Never send this project's own names, text or data to the library.
-2. Look at your best 3 to 6 picks with the image tool, and read each product's measured design guide when the
+3. Look at your best 3 to 6 picks with the image tool, and read each product's measured design guide when the
    library has one (fonts, sizes, colours, corners, spacing). The measured guides are the most useful part.
-3. Write the brief. Use the project's existing look where one is given below: keep its colours and type unless
-   they cause one of the problems you are told to avoid, and say so when you change something.
+4. Write the brief. Use the project's existing look where one is given below (its style files, and screenshots of
+   its pages as they are now when they are attached): keep its colours and type unless they cause one of the
+   problems you are told to avoid, and say so when you change something.
+
+Rules for the brief:
+- Name the page's one main action (the thing a person comes to do, for example a button that adds a task) with the
+  exact words on it. It must stay clearly active: a filled or strongly outlined control, its text at least 4.5 times
+  the contrast of its background, never grey, faded or looking disabled. Factory checks this on the built page.
+- Keep every piece of information the goals and the owner's words need, for example a table's columns with their
+  headers so a person can scan it. Quieter styling is fine; dropping what people need to read is not.
 
 Answer with the brief only, in this exact shape (plain words, no em dashes):
 
@@ -344,6 +382,11 @@ Answer with the brief only, in this exact shape (plain words, no em dashes):
 1. <Product, screen>: <full link from the library>
    Take: <the ideas taken from it>
 (3 to 6 references, each with its full link exactly as the library gave it)
+## Main action
+Label: <the exact words on the main action>
+<where it sits and how it looks: clearly active, never grey or faded>
+## Must keep
+<the information and controls the goals and the owner's words need, for example the table's columns and headers>
 ## Layout
 ## Type scale
 ## Spacing
@@ -356,19 +399,77 @@ too many cards, generic hero copy, and anything else you saw in weak references)
 """
 
 
-def designer_prompt(name, purpose, criteria, look, server):
-    lines = [DESIGNER_ASK.format(server=server["name"]).rstrip(), "", "The piece: %s" % name]
+def designer_prompt(name, purpose, criteria, look, server, owner=None, plan=None, goals=None, pages=None):
+    """The designer's prompt. owner: the owner's own words for the build; plan: the plan's own words; goals: one line
+    per goal from its contract (claim, what must be seen); pages: the pages whose screenshots are attached."""
+    lines = [DESIGNER_ASK.format(server=server["name"]).rstrip(), ""]
+    if owner:
+        lines += ["What the owner asked for, in their own words: %s" % " ".join(str(owner).split())[:800], ""]
+    if plan:
+        lines += ["The plan, in its own words: %s" % " ".join(str(plan).split())[:800], ""]
+    lines.append("The piece: %s" % name)
     if purpose:
         lines.append("What it is for: %s" % str(purpose)[:400])
-    lines.append("What it must do (its goals):")
+    lines.append("What it must do (every goal of the piece):")
     for cid, text in sorted((criteria or {}).items()):
-        lines.append("- %s" % str(text)[:300])
+        extra = (goals or {}).get(cid)
+        lines.append("- %s%s" % (str(text)[:300], (" (%s)" % extra[:500]) if extra else ""))
     lines.append("")
     if look:
         lines += ["The project's existing look (its style files, as they are now):", "", look, ""]
     else:
         lines += ["The project has no style files yet, so there is no existing look to keep.", ""]
+    if pages:
+        lines += ["Attached: screenshots of the piece's pages as they are now, before this build (%s). Keep what works "
+                  "there; the brief may change the rest." % ", ".join(pages), ""]
+    else:
+        lines += ["No screenshot of the pages as they are now could be taken (the app does not run yet).", ""]
     return "\n".join(lines) + "\n"
+
+
+def owner_words(build_dir):
+    """The owner's own words for the build: the latest sealed owner_request line, else the build's title."""
+    for line in reversed(lib._trusted_lines(build_dir)):
+        if line.get("kind") == "owner_request":
+            for key in ("text", "request", "words", "asked"):
+                if isinstance(line.get(key), str) and line[key].strip():
+                    return line[key].strip()
+    try:
+        info = json.loads((Path(build_dir) / "build.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    title = info.get("title") if isinstance(info, dict) else None
+    if isinstance(title, str) and title.strip() and title.strip() != info.get("id"):
+        return "The build is called: %s" % title.strip()
+    return None
+
+
+def plan_words(folder):
+    """The plan's own words: the text of GOALS.md outside its tables and headings (at most 800 characters)."""
+    try:
+        text = (Path(folder) / "GOALS.md").read_text(encoding="utf-8")
+    except (OSError, TypeError):
+        return None
+    kept = [line.strip() for line in text.splitlines()
+            if line.strip() and not line.lstrip().startswith(("#", "|", "```"))]
+    return " ".join(kept)[:800] or None
+
+
+def goal_words(contracts):
+    """{goal: its contract's claim and what must be seen}, for the designer."""
+    out = {}
+    for item in contracts or []:
+        if not isinstance(item, dict) or not isinstance(item.get("goal"), str):
+            continue
+        parts = [str(item.get("claim") or "").strip()]
+        expect = item.get("expect") if isinstance(item.get("expect"), dict) else {}
+        must = [str(x) for x in expect.get("must") or [] if x]
+        if must:
+            parts.append("must see: %s" % "; ".join(must))
+        text = ". ".join(p for p in parts if p)
+        if text:
+            out[item["goal"]] = text
+    return out
 
 
 def _content_text(content):
@@ -460,6 +561,8 @@ def read_brief(text, trace, server):
     for title in BRIEF_SECTIONS:
         if not _section(text, title):
             problems.append("the brief has no %s section" % title)
+    if _section(text, "Main action") and not main_action_label(text):
+        problems.append('the Main action section has no "Label:" line with the exact words on it')
     refs = _links(_section(text, "References") or "")
     if not MIN_REFERENCES <= len(refs) <= MAX_REFERENCES:
         problems.append("the brief names %d references with links; it must name %d to %d"
@@ -487,13 +590,120 @@ def brief_file_name(copy):
     return BRIEF_SPARE_NAME
 
 
+def main_action_label(brief):
+    """The exact words on the page's one main action, from the brief's "Label:" line (None when it has none)."""
+    section = _section(brief, "Main action") or ""
+    match = re.search(r"(?im)^\s*label\s*:\s*(.+?)\s*$", section)
+    if not match:
+        return None
+    label = match.group(1).strip().strip("\"'`*").strip()
+    return label[:80] or None
+
+
 def builder_lines(brief):
     """The lines every builder prompt of a design piece carries."""
     if not brief:
         return []
-    return ["", "Design brief (Factory's designer wrote it from real references; it is also in %s in your copy, "
-                "which is Factory's file: do not edit it). Build the look it describes, and keep every goal working:"
-            % BRIEF_NAME, "", brief.strip(), ""]
+    out = ["", "Design brief (Factory's designer wrote it from real references; it is also in %s in your copy, "
+               "which is Factory's file: do not edit it). Build the look it describes, keep every goal working, and "
+               "keep everything its Must keep section lists:" % BRIEF_NAME, "", brief.strip(), ""]
+    label = main_action_label(brief)
+    if label:
+        out += ["The page's one main action is \"%s\": use exactly those words on it and keep it clearly active, never "
+                "disabled, grey or faded, with its text at least %s:1 against its background. After the goals pass, "
+                "Factory checks this on the running page and tells the owner when it does not hold."
+                % (label, MIN_CONTRAST), ""]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# the main action check: plain code, no AI (computed styles read by scripts/design_check.js)
+# ---------------------------------------------------------------------------
+
+_RGB_RE = re.compile(r"rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)(?:[\s,/]+([\d.]+%?))?\s*\)")
+
+
+def parse_rgb(text):
+    """(r, g, b, alpha) from a computed colour such as "rgb(1, 2, 3)" or "rgba(1, 2, 3, 0.5)"; None otherwise."""
+    match = _RGB_RE.search(str(text or ""))
+    if not match:
+        return None
+    alpha = match.group(4)
+    if alpha is None:
+        a = 1.0
+    elif alpha.endswith("%"):
+        a = float(alpha[:-1]) / 100.0
+    else:
+        a = float(alpha)
+    return float(match.group(1)), float(match.group(2)), float(match.group(3)), max(0.0, min(1.0, a))
+
+
+def _over(top, below):
+    r, g, b, a = top
+    return (r * a + below[0] * (1 - a), g * a + below[1] * (1 - a), b * a + below[2] * (1 - a))
+
+
+def _luminance(rgb):
+    def channel(value):
+        c = value / 255.0
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = (channel(x) for x in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(color, backgrounds):
+    """The WCAG contrast ratio of the text colour over the backgrounds, given from the element up to the page (each
+    see-through one laid over the next; white under them all)."""
+    base = (255.0, 255.0, 255.0)
+    for item in reversed(list(backgrounds or [])):
+        found = parse_rgb(item)
+        if found:
+            base = _over(found, base)
+    text = parse_rgb(color) or (0.0, 0.0, 0.0, 1.0)
+    shown = _over(text, base)
+    light, dark = sorted((_luminance(shown), _luminance(base)), reverse=True)
+    return (light + 0.05) / (dark + 0.05)
+
+
+def judge_main_action(label, by_page):
+    """{"label", "ok", "notes", "pages"}: whether the main action is visible, not disabled, not faded and has a text
+    contrast of at least MIN_CONTRAST on the pages checked. Plain code with no AI. A note is for the owner; it is
+    never a goal result."""
+    notes, pages = [], {}
+    found_on = []
+    for page, found in (by_page or {}).items():
+        if not isinstance(found, dict):
+            notes.append('the check of the main action "%s" could not run on %s' % (label, page))
+            pages[page] = {"checked": False}
+            continue
+        if not found.get("found"):
+            pages[page] = {"checked": True, "found": False}
+            continue
+        found_on.append(page)
+        ratio = contrast(found.get("color"), found.get("backgrounds"))
+        own = []
+        if not found.get("visible", True):
+            own.append("is not visible")
+        if found.get("disabled") or str(found.get("aria_disabled")).lower() == "true":
+            own.append("is disabled")
+        if found.get("pointer_events") == "none":
+            own.append("cannot be clicked (pointer-events none)")
+        try:
+            opacity = float(found.get("opacity", 1))
+        except (TypeError, ValueError):
+            opacity = 1.0
+        if opacity < FADED_OPACITY:
+            own.append("looks faded (opacity %.2g), so it looks disabled" % opacity)
+        if found.get("cursor") == "not-allowed":
+            own.append("looks disabled (its pointer says not allowed)")
+        if ratio < MIN_CONTRAST:
+            own.append("has a text and background contrast of %.1f:1, below %s:1, so it can look disabled"
+                       % (ratio, MIN_CONTRAST))
+        pages[page] = {"checked": True, "found": True, "contrast": round(ratio, 2), "problems": own}
+        notes += ['the main action "%s" on %s %s' % (label, page, text) for text in own]
+    if by_page and not found_on and all(v.get("checked") for v in pages.values()):
+        notes.append('the main action "%s" was not found on %s' % (label, ", ".join(by_page)))
+    return {"label": label, "ok": not notes, "notes": notes, "pages": pages}
 
 
 def _sha(data):
@@ -614,22 +824,27 @@ def make_brief(ctx):
         _record(build_dir, dict(base, result="skipped", server=server["name"], note=note))
         return {"result": "skipped", "brief": None, "copy_file": None, "message": note}
     look = existing_look(copy) if copy else ""
-    prompt = designer_prompt(ctx.get("plain_name") or piece, ctx.get("purpose"), ctx.get("criteria"), look, server)
+    folder = _folder(build_dir, piece)
+    number = _next(folder, "brief", ".md")
+    existing = existing_pages(ctx, folder / ("existing-%d" % number)) if copy else {"shots": [], "problems": []}
+    prompt = designer_prompt(ctx.get("plain_name") or piece, ctx.get("purpose"), ctx.get("criteria"), look, server,
+                             owner=ctx.get("owner_words") or owner_words(build_dir), plan=ctx.get("plan_words"),
+                             goals=goal_words(ctx.get("goal_contracts") or ctx.get("contracts")),
+                             pages=[s["page"] for s in existing["shots"]])
     found = list(lib.scan_text(prompt, cfg.get("private_patterns_file")))
     if found:
         note = "the designer was not started: the privacy scan found %s in what it would be sent" % ", ".join(
             sorted(set(found)))
         _record(build_dir, dict(base, result="skipped", server=server["name"], note=note))
         return {"result": "skipped", "brief": None, "copy_file": None, "message": note}
-    folder = _folder(build_dir, piece)
-    number = _next(folder, "brief", ".md")
     prompt_path = folder / ("designer-prompt-%d.md" % number)
     with open(str(prompt_path), "x", encoding="utf-8") as handle:
         handle.write(prompt)
     call = "%s.%s.%d" % (piece, DESIGNER, number)
     timeout = settings(cfg).get("designer_timeout_s") or DEFAULTS["designer_timeout_s"]
     started = time.monotonic()
-    code, out, err = _launch(ctx, DESIGNER, prompt_path, call, "references", timeout)
+    images = (folder / ("existing-%d" % number)) if existing["shots"] else None
+    code, out, err = _launch(ctx, DESIGNER, prompt_path, call, "references", timeout, images=images)
     trace = parse_stream(out, server["name"])
     answer = trace["answer"] if trace["answer"] is not None else out
     read = read_brief(answer, trace, server)
@@ -660,9 +875,35 @@ def make_brief(ctx):
                             references=read["references"], confirmed=read["confirmed"],
                             not_confirmed=read["not_confirmed"], queries=queries,
                             other_tools=trace["other_tools"], file=rel, sha256=sha, copy_file=name,
+                            main_action=main_action_label(read["brief"]),
+                            existing_pages=[{"page": x["page"], "file": "%s/%s/existing-%d/%s" % (
+                                FOLDER, folder.name, number, os.path.basename(x["file"])), "sha256": x["sha256"]}
+                                for x in existing["shots"]],
+                            existing_note="; ".join(existing["problems"])[:300] or None,
                             seconds=seconds, end=lib.now(), note=note))
     brief = read["brief"].rstrip() + "\n" if result in ("done", "incomplete") else None
     return {"result": result, "brief": brief, "copy_file": name, "message": note, "trace": trace}
+
+
+def design_subject(contracts):
+    """The subject (start command and ready check) of the first design contract that starts an app, else {}."""
+    for item in contracts or []:
+        if isinstance(item.get("subject"), dict) and item["subject"].get("start_cmd"):
+            return item["subject"]
+    return {}
+
+
+def existing_pages(ctx, folder):
+    """Screenshots of the piece's pages as they are now, before the build, on the same sandboxed private-port path
+    as the review. Pages that do not answer yet are left out; nothing is shown when the app does not run."""
+    cfg = ctx.get("cfg") or {}
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        return take_screenshots(cfg, ctx["build_dir"], ctx["copy"], design_subject(ctx.get("contracts")),
+                                pages_of(ctx.get("contracts") or [], cfg), folder, existing=True)
+    except Exception as exc:  # noqa: BLE001  the designer still works from the goals and the style files
+        return {"shots": [], "problems": ["the pages could not be shown (%s)" % type(exc).__name__]}
 
 
 # ---------------------------------------------------------------------------
@@ -742,6 +983,25 @@ def _stop(proc):
             pass
 
 
+def _check_page(cfg, shot_box, folders, url, label, limit):
+    """The main action's computed styles on one page (scripts/design_check.js), read inside the screenshot sandbox,
+    which may reach only the app's private port. A dict from the page, or {"why": ...} when it could not run."""
+    words, extra, why = check_argv(cfg, url, label)
+    if words is None:
+        return {"why": why}
+    try:
+        done = subprocess.run(shot_box.wrap(words) if shot_box else words, cwd=str(folders["shot-tmp"]),
+                              env=shot_env(folders["shot-home"], folders["shot-tmp"], extra), capture_output=True,
+                              text=True, timeout=limit, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"why": "the main action check could not run (%s)" % type(exc).__name__}
+    found = _last_json(done.stdout)
+    if done.returncode != 0 or found is None:
+        return {"why": "the main action check could not run (exit %s): %s" % (
+            done.returncode, lib.redact((done.stderr or done.stdout or "").strip())[-200:])}
+    return found
+
+
 def _slug(page, index):
     text = re.sub(r"[^A-Za-z0-9]+", "-", page.strip("/")).strip("-")[:40] or "home"
     return "%02d-%s.png" % (index + 1, text)
@@ -761,10 +1021,166 @@ def shot_env(home, tmp, extra=None):
     return env
 
 
-def take_screenshots(cfg, build_dir, copy, subject, pages, out_dir, port=None):
+CHECK_SCRIPT = SCRIPT_DIR / "design_check.js"
+
+
+def _python_playwright_driver():
+    """The Node runtime and playwright package bundled with Python's Playwright (the `playwright` command), if any."""
+    found = shutil.which("playwright")
+    if not found:
+        return None
+    try:
+        with open(os.path.realpath(found), "rb") as handle:
+            first = handle.readline().decode("utf-8", "replace").strip()
+    except OSError:
+        return None
+    if not first.startswith("#!"):
+        return None
+    interpreter = first[2:].strip().split()[0]
+    try:
+        done = subprocess.run([interpreter, "-c", "import os, playwright; print(os.path.dirname(playwright.__file__))"],
+                              capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    driver = Path(done.stdout.strip() or "/nonexistent") / "driver"
+    if done.returncode == 0 and (driver / "node").is_file() and (driver / "package").is_dir():
+        return str(driver / "node"), str(driver / "package")
+    return None
+
+
+def playwright_tools(cfg):
+    """(node program, playwright package folder, None) for the main action check, or (None, None, why not).
+
+    From the settings design.node and design.playwright_module, else FACTORY_PLAYWRIGHT_MODULE with node on the
+    PATH, else the Node runtime and package bundled with Python's Playwright (the `playwright` command)."""
+    conf = settings(cfg)
+    module = conf.get("playwright_module") or os.environ.get("FACTORY_PLAYWRIGHT_MODULE")
+    node = conf.get("node") or shutil.which("node")
+    if module and node and Path(module).is_dir():
+        return node, module, None
+    bundled = _python_playwright_driver()
+    if bundled:
+        return bundled[0], bundled[1], None
+    return None, None, "Playwright for the main action check was not found (set design.playwright_module)"
+
+
+def check_argv(cfg, url, label):
+    """The command that reads the main action's computed styles, and its extra environment; (None, env, why) when
+    it cannot run. design.check_cmd (with {url} and {label}) replaces the built-in one."""
+    own = settings(cfg).get("check_cmd")
+    if isinstance(own, list) and own:
+        return [_subst(x, {"url": url, "label": label}) for x in own], {}, None
+    node, module, why = playwright_tools(cfg)
+    if node is None:
+        return None, {}, why
+    return [node, str(CHECK_SCRIPT), url, label], {"FACTORY_PLAYWRIGHT_MODULE": module}, None
+
+
+def _last_json(text):
+    for line in reversed((text or "").splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(value, dict):
+                return value
+    return None
+
+
+def _page_answers(url, existing):
+    """True when the page answers like a page of the app (status 200, not a folder listing). Only for the look of
+    the pages as they are now: a page that is not there yet is not shown to the designer."""
+    if not existing:
+        return True
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=5) as answer:
+            body = answer.read(400000).decode("utf-8", "replace")
+            if answer.status != 200 or "Directory listing for" in body:
+                return False
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+    return page_may_show_something(body)
+
+
+def page_may_show_something(html):
+    """False for a page whose HTML shows no words and runs no script: it is blank, and a blank screenshot tells the
+    designer nothing. A page with a script may draw its words later, so its screenshot decides (png_is_blank)."""
+    if re.search(r"(?i)<script\b", html or ""):
+        return True
+    text = re.sub(r"(?is)<(head|style|noscript|template)\b.*?</\1\s*>", " ", html or "")
+    text = re.sub(r"(?s)<[^>]*>", " ", text)
+    return bool(re.search(r"[^\W_]", text))
+
+
+def png_is_blank(data):
+    """True when a PNG screenshot is one colour from edge to edge (8-bit greyscale, RGB or RGBA, not interlaced, as
+    Playwright writes them). False when any pixel differs, and when Factory cannot read it (it is then kept)."""
+    import struct
+    import zlib
+    try:
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return False
+        at, idat, head = 8, [], None
+        while at + 8 <= len(data):
+            size, kind = struct.unpack(">I4s", data[at:at + 8])
+            body = data[at + 8:at + 8 + size]
+            if kind == b"IHDR":
+                head = struct.unpack(">IIBBBBB", body)
+            elif kind == b"IDAT":
+                idat.append(body)
+            elif kind == b"IEND":
+                break
+            at += 12 + size
+        if not head or not idat:
+            return False
+        width, height, depth, colour, _c, _f, interlace = head
+        channels = {0: 1, 2: 3, 4: 2, 6: 4}.get(colour)
+        if depth != 8 or channels is None or interlace:
+            return False
+        raw = zlib.decompress(b"".join(idat))
+        stride = width * channels
+        if len(raw) < height * (stride + 1):
+            return False
+        prior = bytearray(stride)
+        first = None
+        for y in range(height):
+            kind = raw[y * (stride + 1)]
+            line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+            for i in range(stride):
+                left = line[i - channels] if i >= channels else 0
+                up = prior[i]
+                if kind == 1:
+                    line[i] = (line[i] + left) & 255
+                elif kind == 2:
+                    line[i] = (line[i] + up) & 255
+                elif kind == 3:
+                    line[i] = (line[i] + ((left + up) >> 1)) & 255
+                elif kind == 4:
+                    corner = prior[i - channels] if i >= channels else 0
+                    guess = left + up - corner
+                    pa, pb, pc = abs(guess - left), abs(guess - up), abs(guess - corner)
+                    line[i] = (line[i] + (left if pa <= pb and pa <= pc else up if pb <= pc else corner)) & 255
+            if first is None:
+                first = bytes(line[:channels])
+            if bytes(line) != first * width:
+                return False
+            prior = line
+        return True
+    except (ValueError, struct.error, zlib.error, IndexError):
+        return False
+
+
+def take_screenshots(cfg, build_dir, copy, subject, pages, out_dir, port=None, check_label=None, existing=False):
     """Start the piece's real app from its copy on a private port inside the project sandbox, take one headless
     screenshot per page inside a second sandbox that may reach only that port, stop the app by its process
-    group. {"port", "shots": [{"page", "file", "sha256"}], "problems", "sandboxed"}."""
+    group. {"port", "shots": [{"page", "file", "sha256"}], "problems", "sandboxed", "main_action"}.
+
+    check_label: the brief's main action; its computed styles are read on every page in the same second sandbox
+    and judged by judge_main_action (plain code). existing: the pages as they are now, before the build; a page
+    that does not answer as a page of the app is left out."""
     sandbox = _sandbox()
     work = Path(tempfile.mkdtemp(prefix="factory-design-shots-"))
     port = port or private_port()
@@ -802,10 +1218,15 @@ def take_screenshots(cfg, build_dir, copy, subject, pages, out_dir, port=None):
             boxes.append(shot_box)
         cmd = settings(cfg).get("screenshot_cmd") or DEFAULT_SCREENSHOT_CMD
         limit = settings(cfg).get("shot_timeout_s") or DEFAULTS["shot_timeout_s"]
+        checked = {}
         for index, page in enumerate(pages):
             name = _slug(page, index)
             target = folders["shots"] / name
             url = "http://127.0.0.1:%d%s" % (port, page)
+            if not _page_answers(url, existing):
+                continue
+            if check_label:
+                checked[page] = _check_page(cfg, shot_box, folders, url, check_label, limit)
             words = [_subst(x, {"url": url, "out": str(target)}) for x in cmd]
             try:
                 done = subprocess.run(shot_box.wrap(words) if shot_box else words, cwd=str(folders["shot-tmp"]),
@@ -822,11 +1243,20 @@ def take_screenshots(cfg, build_dir, copy, subject, pages, out_dir, port=None):
                     page, done.returncode, lib.redact((done.stderr or done.stdout or "").strip())[-200:]))
                 continue
             data = target.read_bytes()
+            if existing and png_is_blank(data):
+                continue  # a page that shows nothing yet tells the designer nothing
             keep = Path(out_dir) / name
             with open(str(keep), "xb") as handle:
                 handle.write(data)
             shots.append({"page": page, "file": str(keep), "sha256": _sha(data), "url": url})
-        return {"port": port, "shots": shots, "problems": problems, "sandboxed": bool(boxes)}
+        out = {"port": port, "shots": shots, "problems": problems, "sandboxed": bool(boxes)}
+        if check_label:
+            why = sorted({v["why"] for v in checked.values() if isinstance(v, dict) and v.get("why")})
+            judged = judge_main_action(check_label, {page: None if isinstance(v, dict) and v.get("why") else v
+                                                     for page, v in checked.items()})
+            judged["why_not_run"] = why or None
+            out["main_action"] = judged
+        return out
     except _sandbox().SandboxError as exc:
         problems.append(str(exc))
         return {"port": port, "shots": shots, "problems": problems, "sandboxed": True}
@@ -876,9 +1306,44 @@ def _is_template(value):
     return all(str(v).strip() in PLACEHOLDERS for v in answers.values())
 
 
+def _answer_shape(value):
+    """The reviewer's object, with brief_followed and fix_first lifted out of "answers" when a reply left that object
+    open and put them inside it; None when it holds no answers or is the prompt's template."""
+    if not isinstance(value, dict) or not isinstance(value.get("answers"), dict):
+        return None
+    answers = dict(value["answers"])
+    for key in ("brief_followed", "fix_first"):
+        if key in answers and key not in value:
+            value[key] = answers.pop(key)
+    value["answers"] = answers
+    return None if _is_template(value) else value
+
+
+def _line_objects(text):
+    """Whole-line JSON objects, each also tried with one or two closing braces added (a reply that left an inner
+    object open). Nothing else is repaired, and no answer is ever made up."""
+    found = None
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        for tail in ("", "}", "}}"):
+            try:
+                value = _answer_shape(json.loads(line + tail))
+            except ValueError:
+                continue
+            if value is not None:
+                found = value
+            break
+    return found
+
+
 def _json_object(text):
     """The last JSON object in `text` that holds the reviewer's own answers (never the prompt's template)."""
     text = text or ""
+    whole = _line_objects(text)
+    if whole is not None:
+        return whole
     found = None
     start = text.find("{")
     while start != -1:
@@ -909,7 +1374,7 @@ def _json_object(text):
                 value = json.loads(text[start:end + 1])
             except ValueError:
                 value = None
-        if isinstance(value, dict) and isinstance(value.get("answers"), dict) and not _is_template(value):
+        if _answer_shape(value) is not None:
             found = value
             start = text.find("{", end + 1)
         else:
@@ -1004,16 +1469,21 @@ def run_review(ctx):
     shots_dir = folder / ("review-%d-shots" % number)
     shots_dir.mkdir()
     pages = pages_of(ctx.get("contracts") or [], cfg)
-    subject = {}
-    for item in ctx.get("contracts") or []:
-        if isinstance(item.get("subject"), dict) and item["subject"].get("start_cmd"):
-            subject = item["subject"]
-            break
-    taken = take_screenshots(cfg, build_dir, ctx["copy"], subject, pages, shots_dir)
+    brief = stored_brief(build_dir, piece)
+    label = main_action_label(brief) if brief else None
+    taken = take_screenshots(cfg, build_dir, ctx["copy"], design_subject(ctx.get("contracts")), pages, shots_dir,
+                             check_label=label)
+    action = taken.get("main_action")
+    design_notes = list(action["notes"]) if action else []
+    if action and action.get("why_not_run"):
+        design_notes += action["why_not_run"]
+    if brief and not label:
+        design_notes.append("the brief names no main action, so Factory could not check it")
     shots = [{"page": s["page"], "file": "%s/%s/%s/%s" % (FOLDER, folder.name, shots_dir.name,
                                                             os.path.basename(s["file"])),
               "sha256": s["sha256"]} for s in taken["shots"]]
-    base.update({"port": taken["port"], "pages": pages, "shots": shots, "sandboxed": taken["sandboxed"]})
+    base.update({"port": taken["port"], "pages": pages, "shots": shots, "sandboxed": taken["sandboxed"],
+                 "main_action": action, "design_notes": design_notes})
     if not taken["shots"]:
         note = "no screenshot could be taken: %s" % "; ".join(taken["problems"] or ["nothing was shown"])
         line = dict(base, result="no_screenshots", note=note, end=lib.now())
@@ -1024,7 +1494,6 @@ def run_review(ctx):
         line = dict(base, result="skipped", note="the screenshots were taken, but %s" % problem, end=lib.now())
         _record(build_dir, line)
         return line
-    brief = stored_brief(build_dir, piece)
     model, company = model_of(cfg, REVIEWER)
     looking = Path(tempfile.mkdtemp(prefix="factory-design-review-"))
     try:
@@ -1052,7 +1521,7 @@ def run_review(ctx):
         notes.insert(0, "the design reviewer's answer was not in the asked shape; its words are kept as they are")
     path = folder / ("review-%d.md" % number)
     with open(str(path), "x", encoding="utf-8") as handle:
-        handle.write(review_text(piece, number, model, company, builder, read, shots, notes))
+        handle.write(review_text(piece, number, model, company, builder, read, shots, notes, action, design_notes))
     rel = "%s/%s/%s" % (FOLDER, folder.name, path.name)
     line = dict(base, result="recorded" if code == 0 else "failed", call=call, model=model, company=company,
                 builder_model=builder, builder_company=builder_company, answers=read["answers"],
@@ -1062,13 +1531,25 @@ def run_review(ctx):
     return line
 
 
-def review_text(piece, number, model, company, builder, read, shots, notes):
+def review_text(piece, number, model, company, builder, read, shots, notes, action=None, design_notes=()):
     lines = ["# Design review %d of %s" % (number, piece), "",
              "By the design-reviewer role (%s, %s). The builder used %s." % (model, company or "company not listed",
                                                                             builder or "a model not listed"),
              "This is a finding for a person to read. Factory does not mark the look as passed: %s." % NEEDS_PERSON,
              "", "## Screenshots", ""]
     lines += ["- %s: %s (sha256 %s)" % (s["page"], s["file"], s["sha256"][:16]) for s in shots]
+    if action is not None or design_notes:
+        lines += ["", "## Factory's own check of the main action", "",
+                  "Plain code, no AI: Factory read the computed styles of the brief's main action on the running page "
+                  "(visible, not disabled, not faded, text contrast at least %s:1). A note here is for you; it is not "
+                  "a goal result." % MIN_CONTRAST, ""]
+        if action is not None:
+            lines.append("Main action: \"%s\". %s" % (action["label"], "No note: it held on every page checked."
+                                                       if not design_notes else "Notes:"))
+            for page, item in sorted((action.get("pages") or {}).items()):
+                if item.get("contrast") is not None:
+                    lines.append("- %s: contrast %.1f:1" % (page, item["contrast"]))
+        lines += ["- Design note: %s" % n for n in design_notes]
     lines += ["", "## The checklist", ""]
     for item in read["answers"]:
         lines += ["**%s**" % item["question"], "", item["answer"] or "(no answer)", ""]
@@ -1192,8 +1673,10 @@ def _cmd_status(args):
     for piece in design_pieces(lines):
         state = piece_state(lines, piece, owner_lines)
         brief = latest(lines, BRIEF_KIND, piece) or {}
+        review = latest(lines, REVIEW_KIND, piece) or {}
         rows.append({"piece": piece, "state": state["state"], "label": state["label"], "review": state["review"],
-                     "brief": brief.get("file"), "references": brief.get("references") or []})
+                     "brief": brief.get("file"), "references": brief.get("references") or [],
+                     "main_action": brief.get("main_action"), "design_notes": review.get("design_notes") or []})
     if args.json:
         print(json.dumps({"build": "%s/%s" % (build.project, build.id), "pieces": rows}, indent=2, sort_keys=True))
         return lib.EXIT.OK
@@ -1206,6 +1689,8 @@ def _cmd_status(args):
             print("  design brief: %s (%d references)" % (build.dir / row["brief"], len(row["references"])))
         if row["review"]:
             print("  design review: %s" % (build.dir / row["review"]))
+        for note in row["design_notes"]:
+            print("  Design note: %s" % note)
     return lib.EXIT.OK
 
 

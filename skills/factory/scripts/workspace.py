@@ -351,11 +351,13 @@ class RealHooks(object):
             items = contracts.contract_list(contracts.load_contracts(self.plan_folder()))
         except Exception:
             items = []
+        goals = self._goals(piece)
         return {"build_dir": str(self.build_dir), "build_name": self.build_name, "settings_dir": self.repo,
                 "cfg": self.cfg, "piece": piece, "plain_name": plan.get("plain_name") or piece,
                 "purpose": plan.get("purpose"), "criteria": plan.get("criteria") or {},
-                "copy": self.worktrees.get(piece), "contracts": design.design_contracts(self._goals(piece), items),
-                "started_by": "drive"}
+                "copy": self.worktrees.get(piece), "contracts": design.design_contracts(goals, items),
+                "goal_contracts": [c for c in items if c.get("goal") in goals],
+                "plan_words": design.plan_words(self.plan_folder()), "started_by": "drive"}
 
     def design_brief(self, piece):
         """The designer's brief for a web piece (None for any other piece, or when the design step is off)."""

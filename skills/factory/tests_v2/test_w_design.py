@@ -59,9 +59,17 @@ A 4px grid: 8, 12, 16, 24 and 32.
 Ink #0f0f10, hairlines #e1e2e3, one link colour #006399; colour only for status.
 ## States
 Empty: one line and the add button. Loading: a quiet line. Error: a calm card with one sentence.
+## Main action
+Label: Add task
+A filled near-black button at the top right of the list, white text, never grey or faded.
+## Must keep
+The columns Task, Owner, Due and Status, each with its header, so a person can scan the table.
 ## Avoid
 Glows, gradients, glass panels, everything in rounded pills, too many cards, generic hero copy.
 """ % tuple(LINKS[:3])
+OWNER_WORDS = "A calm tasks page my team can scan in five seconds."
+PLAN_WORDS = "Build a small team task tracker: the page lists the tasks, the service stores them."
+BUTTONS = {"good": "background:#202020;color:#ffffff", "grey": "background:#a3a3a3;color:#ffffff"}
 REVIEW = {"answers": {"hierarchy": "The title is clear and the add button is the one main action.",
                       "spacing": "Rows line up on a 16px rhythm.", "type": "Three sizes, used the same way.",
                       "colour": "Colour is only on status dots.", "states": design.NOT_SHOWN,
@@ -74,7 +82,12 @@ import json, os, sys
 args = sys.argv[1:]
 capture = args[args.index("--capture") + 1]
 prompt = sys.stdin.read()
-record = {"argv": args, "cwd": os.getcwd(), "files": sorted(os.listdir(".")),
+images = 0
+if "--input-format" in args:
+    message = json.loads(prompt.splitlines()[0])["message"]
+    images = len([c for c in message["content"] if c["type"] == "image"])
+    prompt = "".join(c.get("text", "") for c in message["content"] if c["type"] == "text")
+record = {"images": images, "argv": args, "cwd": os.getcwd(), "files": sorted(os.listdir(".")),
           "https_proxy": os.environ.get("HTTPS_PROXY"), "prompt": prompt}
 with open(capture, "a") as handle:
     handle.write(json.dumps(record) + "\n")
@@ -104,7 +117,8 @@ class Page(http.server.BaseHTTPRequestHandler):
         pass
 http.server.HTTPServer(("127.0.0.1", int(os.environ["FACTORY_PORT"])), Page).serve_forever()
 '''
-INDEX = "<!doctype html><html><head><link rel=stylesheet href=style.css></head><body><h1>Tasks</h1></body></html>\n"
+INDEX = ("<!doctype html><html><head><link rel=stylesheet href=style.css></head><body><h1>Tasks</h1>"
+         "<button style=\"%s\">Add task</button></body></html>\n")
 
 FAKE_SHOT = r'''import json, socket, sys, urllib.request
 url, out, other, capture = sys.argv[1:5]
@@ -143,6 +157,8 @@ GRAPH = """nodes:
     criteria: [G2.1]
 """
 GOALS = """# GOALS
+
+Build a small team task tracker: the page lists the tasks, the service stores them.
 
 | Id | In plain words | Proof |
 |---|---|---|
@@ -198,7 +214,7 @@ class DesignHome(unittest.TestCase):
         self.repo = self.root / "repo"
         (self.repo / "plan").mkdir(parents=True)
         (self.repo / "web.py").write_text(WEB_APP)
-        (self.repo / "index.html").write_text(INDEX)
+        (self.repo / "index.html").write_text(INDEX % BUTTONS["good"])
         (self.repo / "style.css").write_text("body { font: 15px/1.5 system-ui; color: #1d1d1f; }\n")
         (self.repo / "service.py").write_text("TASKS = []\n")
         (self.repo / "plan" / "GRAPH.yaml").write_text(GRAPH)
@@ -565,6 +581,21 @@ class ReviewReading(unittest.TestCase):
         only_template = design.read_review(design._answer_of("user\n" + prompt))
         self.assertFalse(only_template["readable"])
 
+    def test_an_answer_whose_answers_object_was_left_open_is_still_read(self):
+        """Seen in a real run: codex closed the outer object but not "answers", so brief_followed and fix_first sit
+        inside it and one brace is missing. Factory reads it; it never makes up an answer."""
+        prompt = design.reviewer_prompt(BRIEF, [{"page": "/", "file": "/x/01-home.png"}])
+        broken = json.dumps(REVIEW)
+        broken = broken.replace('}, "brief_followed"', ', "brief_followed"', 1)
+        with self.assertRaises(ValueError):
+            json.loads(broken)
+        raw = "user\n" + prompt + "\ncodex\n" + broken + "\ntokens used\n1234\n" + broken + "\n"
+        read = design.read_review(design._answer_of(raw))
+        self.assertTrue(read["readable"])
+        self.assertEqual(read["answers"][5]["answer"], REVIEW["answers"]["ai_signs"])
+        self.assertEqual(read["brief_followed"], REVIEW["brief_followed"])
+        self.assertEqual(read["fix_first"], REVIEW["fix_first"])
+
 
 class ReviewNeverChangesTheVerdict(E2Case):
 
@@ -689,6 +720,238 @@ class OwnerCommands(DesignHome):
         self.assertIn("already sent back", again.stderr)
 
 
+FAKE_CHECK = r"""import json, sys, urllib.request
+url, label, answer, capture = sys.argv[1:5]
+body = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=5).read().decode()
+with open(capture, "a") as handle:
+    handle.write(json.dumps({"url": url, "label": label, "saw_button": label in body}) + "\n")
+print("checking %s" % url)
+print(open(answer).read())
+"""
+GOOD_ACTION = {"found": True, "visible": True, "disabled": False, "aria_disabled": None, "pointer_events": "auto",
+               "opacity": 1, "cursor": "pointer", "color": "rgb(255, 255, 255)",
+               "backgrounds": ["rgb(32, 32, 32)", "rgba(0, 0, 0, 0)", "rgb(255, 255, 255)"], "text": "Add task"}
+
+
+# ---------------------------------------------------------------------------
+# 7. the designer gets more to work from, and names the page's one main action
+# ---------------------------------------------------------------------------
+
+@NEEDS_MAC
+class DesignerSeesMore(DesignHome):
+
+    def test_the_designer_gets_the_owners_words_every_goal_and_the_existing_pages(self):
+        shot = self.root / "shot.py"
+        shot.write_text(FAKE_SHOT)
+        self.write_settings(design_settings={"screenshot_cmd": [PY, str(shot), "{url}", "{out}", "1",
+                                                                str(self.root / "shots.jsonl")]})
+        lib.append(self.build, {"kind": "owner_request", "text": OWNER_WORDS, "start": lib.now()})
+        hooks = self.hooks()
+        hooks.design_brief("P1")
+        run = self.captured()[0]
+        prompt = run["prompt"]
+        self.assertIn(OWNER_WORDS, prompt)                 # the owner's own words for the build
+        self.assertIn(PLAN_WORDS, prompt)                  # the plan's own words
+        self.assertIn("Shows the team's tasks.", prompt)   # the piece's purpose
+        self.assertIn("The page lists the tasks.", prompt)  # every goal of the piece
+        self.assertIn("## Main action", prompt)
+        self.assertIn("## Must keep", prompt)
+        # screenshots of the pages as they are now, taken on the private-port path before the build
+        self.assertEqual(run["images"], 2, run)
+        self.assertIn("--input-format", run["argv"])
+        self.assertEqual(run["argv"][run["argv"].index("--tools") + 1], "")  # still no built-in tool
+        seen = [json.loads(x) for x in (self.root / "shots.jsonl").read_text().splitlines()]
+        self.assertTrue(all("Add task" in x["body"] for x in seen), seen)
+        line = self.lines("design_brief")[-1]
+        self.assertEqual([x["page"] for x in line["existing_pages"]], ["/", "/?empty=1"])
+        self.assertEqual(line["main_action"], "Add task")
+
+    def test_a_page_with_no_visible_text_yet_is_not_shown_to_the_designer(self):
+        shot = self.root / "shot.py"
+        shot.write_text(FAKE_SHOT)
+        self.write_settings(design_settings={"screenshot_cmd": [PY, str(shot), "{url}", "{out}", "1",
+                                                                str(self.root / "shots.jsonl")]})
+        (self.repo / "index.html").write_text("<!doctype html><html><head><title>Tasks</title><style>body{margin:0}"
+                                              "</style></head><body>  </body></html>\n")
+        v3.git(self.repo, "commit", "-q", "-am", "blank page")
+        self.commit = v3.git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        self.hooks().design_brief("P1")
+        run = self.captured()[0]
+        self.assertEqual(run["images"], 0)
+        self.assertNotIn("--input-format", run["argv"])
+        self.assertIn("No screenshot of the pages as they are now", run["prompt"])
+        self.assertEqual(self.lines("design_brief")[-1]["existing_pages"], [])
+
+    def test_without_a_build_request_line_the_build_title_and_plan_words_are_used(self):
+        shot = self.root / "shot.py"
+        shot.write_text(FAKE_SHOT)
+        self.write_settings(design_settings={"screenshot_cmd": [PY, str(shot), "{url}", "{out}", "1",
+                                                                str(self.root / "shots.jsonl")]})
+        self.hooks().design_brief("P1")
+        prompt = self.captured()[0]["prompt"]
+        self.assertIn("v3 test", prompt)  # the build's title (build.json)
+        self.assertIn(PLAN_WORDS, prompt)
+
+
+def tiny_png(pixels, width):
+    """A real PNG (8-bit RGB, rows with filter 0) holding these (r, g, b) pixels."""
+    import struct
+    import zlib
+    height = len(pixels) // width
+    rows = b"".join(b"\x00" + bytes(c for px in pixels[y * width:(y + 1) * width] for c in px) for y in range(height))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+class BlankPagesAreNotShown(unittest.TestCase):
+
+    def test_a_screenshot_of_one_colour_is_blank_and_one_with_any_other_pixel_is_not(self):
+        white = (255, 255, 255)
+        self.assertTrue(design.png_is_blank(tiny_png([white] * 16, 4)))
+        self.assertFalse(design.png_is_blank(tiny_png([white] * 15 + [(20, 20, 20)], 4)))
+        self.assertFalse(design.png_is_blank(b"\x89PNG\r\n\x1a\nnot really"))  # cannot tell: kept
+
+    def test_raw_html_with_no_words_and_no_script_is_blank_and_a_script_page_waits_for_its_screenshot(self):
+        self.assertFalse(design.page_may_show_something("<html><head><title>T</title></head><body> </body></html>"))
+        self.assertTrue(design.page_may_show_something("<body><h1>Tasks</h1></body>"))
+        self.assertTrue(design.page_may_show_something('<body><div id="root"></div><script src="app.js"></script>'))
+
+
+class BriefNamesTheMainAction(unittest.TestCase):
+
+    def test_a_brief_without_its_main_action_or_what_to_keep_is_not_whole(self):
+        server = design.REFERENCE_SERVERS["screenrove"]
+        trace = {"kind": "claude", "results": "\n".join(LINKS)}
+        self.assertEqual(design.read_brief(BRIEF, trace, server)["problems"], [])
+        self.assertEqual(design.main_action_label(BRIEF), "Add task")
+        cut = BRIEF.split("## Main action")[0] + "## Avoid\nGlows.\n"
+        problems = design.read_brief(cut, trace, server)["problems"]
+        self.assertIn("the brief has no Main action section", problems)
+        self.assertIn("the brief has no Must keep section", problems)
+        no_label = BRIEF.replace("Label: Add task\n", "")
+        self.assertIn('the Main action section has no "Label:" line with the exact words on it',
+                      design.read_brief(no_label, trace, server)["problems"])
+
+    def test_the_builder_is_told_to_keep_the_main_action_clearly_active(self):
+        text = "\n".join(design.builder_lines(BRIEF))
+        self.assertIn('The page\'s one main action is "Add task"', text)
+        self.assertIn("4.5:1", text)
+        self.assertIn("## Must keep", text)
+
+
+# ---------------------------------------------------------------------------
+# 8. a plain-code check of the main action (no AI): visible, not disabled, contrast at least 4.5:1
+# ---------------------------------------------------------------------------
+
+class MainActionJudgedByCode(unittest.TestCase):
+
+    def test_contrast_is_computed_from_the_colours_with_see_through_backgrounds_laid_over_each_other(self):
+        self.assertAlmostEqual(design.contrast("rgb(0, 0, 0)", ["rgb(255, 255, 255)"]), 21.0, places=1)
+        self.assertAlmostEqual(design.contrast("rgb(255, 255, 255)", ["rgb(163, 163, 163)"]), 2.52, places=2)
+        # a see-through button over a dark row shows the row's colour
+        self.assertAlmostEqual(design.contrast("rgb(255, 255, 255)", ["rgba(0, 0, 0, 0)", "rgb(32, 32, 32)"]),
+                               design.contrast("rgb(255, 255, 255)", ["rgb(32, 32, 32)"]), places=3)
+        # half see-through grey over white
+        self.assertLess(design.contrast("rgb(255, 255, 255)", ["rgba(0, 0, 0, 0.3)", "rgb(255, 255, 255)"]), 4.5)
+
+    def test_a_disabled_faded_hidden_missing_or_low_contrast_main_action_is_a_note(self):
+        self.assertEqual(design.judge_main_action("Add task", {"/": GOOD_ACTION})["notes"], [])
+        cases = [
+            (dict(GOOD_ACTION, disabled=True), "is disabled"),
+            (dict(GOOD_ACTION, aria_disabled="true"), "is disabled"),
+            (dict(GOOD_ACTION, opacity=0.4), "looks faded"),
+            (dict(GOOD_ACTION, pointer_events="none"), "cannot be clicked"),
+            (dict(GOOD_ACTION, cursor="not-allowed"), "looks disabled"),
+            (dict(GOOD_ACTION, visible=False), "is not visible"),
+            (dict(GOOD_ACTION, backgrounds=["rgb(163, 163, 163)"]), "2.5:1, below 4.5:1"),
+            ({"found": False}, "was not found"),
+        ]
+        for found, words in cases:
+            with self.subTest(words=words):
+                judged = design.judge_main_action("Add task", {"/": found})
+                self.assertFalse(judged["ok"])
+                self.assertTrue(any(words in n for n in judged["notes"]), judged["notes"])
+                self.assertIsNone(judged.get("verdict"))
+        unreadable = design.judge_main_action("Add task", {"/": None})
+        self.assertFalse(unreadable["ok"])
+        self.assertIn("could not run", unreadable["notes"][0])
+
+
+@NEEDS_MAC
+class MainActionCheckInTheReview(DesignHome):
+
+    def check_settings(self, answer):
+        shot = self.root / "shot.py"
+        shot.write_text(FAKE_SHOT)
+        check = self.root / "check.py"
+        check.write_text(FAKE_CHECK)
+        reply = self.root / "answer.json"
+        reply.write_text(json.dumps(answer))
+        self.write_settings(design_settings={
+            "screenshot_cmd": [PY, str(shot), "{url}", "{out}", "1", str(self.root / "shots.jsonl")],
+            "check_cmd": [PY, str(check), "{url}", "{label}", str(reply), str(self.root / "checks.jsonl")]})
+
+    def approve_round(self):
+        lib.append(self.build, {"kind": "verdict", "node": "P1", "round": 1, "verdict": "approved",
+                                "judged_by": "checker", "rubric_pass": ["G1.1"], "rubric_fail": [],
+                                "start": lib.now()})
+
+    def test_a_grey_main_action_is_a_design_note_for_the_owner_never_a_goal_failure(self):
+        self.check_settings(dict(GOOD_ACTION, backgrounds=["rgb(163, 163, 163)"]))
+        hooks = self.hooks()
+        hooks.design_brief("P1")
+        self.approve_round()
+        before = [l for l in self.lines() if l.get("kind") in ("verdict", "goal_result", "contract_run")]
+        line = hooks.design_review("P1", 1)
+        # the check ran against the real app, through the private port, inside the sandbox
+        checks = [json.loads(x) for x in (self.root / "checks.jsonl").read_text().splitlines()]
+        self.assertEqual([c["label"] for c in checks], ["Add task", "Add task"])
+        self.assertTrue(all(c["saw_button"] and c["url"].startswith("http://127.0.0.1:%d" % line["port"])
+                            for c in checks), checks)
+        self.assertFalse(line["main_action"]["ok"])
+        self.assertTrue(any("below 4.5:1" in n for n in line["design_notes"]), line["design_notes"])
+        self.assertIsNone(line["verdict"])
+        after = [l for l in self.lines() if l.get("kind") in ("verdict", "goal_result", "contract_run")]
+        self.assertEqual(before, after)
+        self.assertIn("Factory's own check of the main action", (self.build / line["file"]).read_text())
+        status = subprocess.run([PY, str(v3.FACTORY), "design", "status"], cwd=str(self.repo), env=self.env,
+                                capture_output=True, text=True, timeout=60)
+        self.assertIn("P1: Needs a person to check: the look", status.stdout)
+        self.assertIn("Design note:", status.stdout)
+        self.assertIn("below 4.5:1", status.stdout)
+
+    def test_control_a_clearly_active_main_action_leaves_no_note(self):
+        self.check_settings(GOOD_ACTION)
+        hooks = self.hooks()
+        hooks.design_brief("P1")
+        self.approve_round()
+        line = hooks.design_review("P1", 1)
+        self.assertTrue(line["main_action"]["ok"], line["main_action"])
+        self.assertEqual(line["design_notes"], [])
+
+    def test_the_real_check_reads_computed_styles_in_a_headless_browser(self):
+        if design.playwright_tools(self.cfg())[0] is None:
+            self.skipTest("Playwright for the main action check is not installed")
+        out = self.root / "kept"
+        out.mkdir()
+        contract = json.loads((self.repo / "plan" / "CONTRACTS.json").read_text())["contracts"][0]
+        found = {}
+        for look in ("good", "grey"):
+            (self.repo / "index.html").write_text(INDEX % BUTTONS[look])
+            folder = out / look
+            folder.mkdir()
+            taken = design.take_screenshots(self.cfg(), self.build, str(self.repo), contract["subject"], ["/"],
+                                            folder, check_label="Add task")
+            self.assertEqual(taken["problems"], [], taken)
+            found[look] = taken["main_action"]
+        self.assertTrue(found["good"]["ok"], found["good"])
+        self.assertFalse(found["grey"]["ok"])
+        self.assertTrue(any("2.5:1, below 4.5:1" in n for n in found["grey"]["notes"]), found["grey"])
+
+
 # ---------------------------------------------------------------------------
 # 6. a piece that is not web skips the design step
 # ---------------------------------------------------------------------------
@@ -730,6 +993,8 @@ class RealDesignRun(DesignHome):
     from real Screenrove references, the builder again with the brief (after), and the reviewer on the screenshots.
     Screenshots and the brief are kept in FACTORY_DESIGN_REAL_OUT (default /tmp/factory-design-real)."""
 
+    OWNER = ("A tasks page for my team: the open tasks with owner, due date and status, a button to add a task, and "
+             "how many are done. My team should be able to scan it in five seconds.")
     TASK = ("Build the Tasks page of a small team task tracker as one static page: index.html and style.css only, "
             "no scripts, no outside fonts or files. It shows the team's open tasks (about six, with owner, due date and "
             "a status of To do, In progress or Done), a button to add a task, and a short line saying how many are "
@@ -799,12 +1064,17 @@ class RealDesignRun(DesignHome):
         taken = design.take_screenshots(cfg, self.build, before_copy, subject, ["/"], out)
         self.assertEqual(taken["problems"], [])
         os.replace(taken["shots"][0]["file"], str(out / "before.png"))
-        # the designer, with the real Screenrove library
+        # the designer, with the real Screenrove library, the owner's own words and the pages as they are now
+        lib.append(self.build, {"kind": "owner_request", "text": self.OWNER, "start": lib.now()})
         brief = hooks.design_brief("P1")
         line = self.lines("design_brief")[-1]
         sys.stderr.write("\ndesigner: %s; queries %s\n" % (line.get("note"), json.dumps(line.get("queries"))[:600]))
         self.assertIn(line["result"], ("done", "incomplete"), line)
         shutil.copyfile(str(copy / line["copy_file"]), str(out / "DESIGN.md"))
+        shutil.copyfile(str(self.build / "design" / "P1" / "designer-prompt-1.md"), str(out / "designer-prompt.md"))
+        for item in line.get("existing_pages") or []:
+            shutil.copyfile(str(self.build / item["file"]), str(out / ("existing-" + os.path.basename(item["file"]))))
+        self.assertTrue(line.get("main_action"), line)
         # after: the builder with the brief
         self.build_page(hooks, copy, (copy / line["copy_file"]).read_text(), "P1.maker.2")
         self.assertIn("Design brief", brief)
@@ -814,6 +1084,9 @@ class RealDesignRun(DesignHome):
         sys.stderr.write("reviewer: %s %s\n" % (review.get("result"), json.dumps(review.get("answers"))[:1500]))
         shutil.copyfile(str(self.build / review["shots"][0]["file"]), str(out / "after.png"))
         shutil.copyfile(str(self.build / review["file"]), str(out / "review.md"))
+        (out / "main-action-check.json").write_text(json.dumps({"main_action": review.get("main_action"),
+                                                                "design_notes": review.get("design_notes")}, indent=2))
+        sys.stderr.write("main action check: %s\n" % json.dumps(review.get("main_action")))
         for line in self.lines("agent_call"):
             if line.get("call") == review.get("call") and line.get("output_ref"):
                 shutil.copyfile(str(self.build / line["output_ref"]), str(out / "reviewer-output.txt"))

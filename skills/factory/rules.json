@@ -1622,7 +1622,9 @@
       "tests": [
         "test_the_review_is_recorded_with_its_screenshots_and_changes_no_goal_result",
         "test_a_failing_design_review_never_changes_the_approved_verdict",
-        "test_the_reviewer_is_never_the_builders_model"
+        "test_the_reviewer_is_never_the_builders_model",
+        "test_the_reviewers_own_answer_is_read_never_the_template_its_prompt_shows",
+        "test_an_answer_whose_answers_object_was_left_open_is_still_read"
       ],
       "claims": [
         "The design reviewer is never the builder's model.",
@@ -1668,6 +1670,48 @@
       "text": "The design reviewer is from another company than the builder when the settings list one; Factory only notes on the record when it is not.",
       "claims": [
         "The design reviewer is from another company than the builder when the settings list one; Factory only notes on the record when it is not."
+      ]
+    },
+    {
+      "id": "design-designer-inputs",
+      "status": "enforced",
+      "text": "The designer gets the owner's own words for the build, the plan's own words, the piece's purpose, every goal of the piece and screenshots of its pages as they are now, taken on the sandboxed private-port path before the build; a page that shows nothing yet is left out.",
+      "tests": [
+        "test_the_designer_gets_the_owners_words_every_goal_and_the_existing_pages",
+        "test_without_a_build_request_line_the_build_title_and_plan_words_are_used",
+        "test_a_page_with_no_visible_text_yet_is_not_shown_to_the_designer",
+        "test_a_screenshot_of_one_colour_is_blank_and_one_with_any_other_pixel_is_not",
+        "test_raw_html_with_no_words_and_no_script_is_blank_and_a_script_page_waits_for_its_screenshot"
+      ],
+      "claims": [
+        "The designer gets the owner's own words for the build (the latest sealed `owner_request` line, else the build's title), the plan's own words (the text of `GOALS.md` outside its tables), the piece's purpose, every goal of the piece with its contract's claim, the project's style files and screenshots of the piece's pages as they are now, taken on the same sandboxed private-port path before the build."
+      ]
+    },
+    {
+      "id": "design-main-action-named",
+      "status": "enforced",
+      "text": "A design brief names the page's one main action by its exact words and lists what must be kept, or it is not whole, and every builder prompt says to keep that main action clearly active with a text contrast of at least 4.5:1.",
+      "tests": [
+        "test_a_brief_without_its_main_action_or_what_to_keep_is_not_whole",
+        "test_the_builder_is_told_to_keep_the_main_action_clearly_active"
+      ],
+      "claims": [
+        "A brief must name the page's one main action with the exact words on it (`Label:`) and list what must be kept (for example a table's columns and headers), or it is not whole; every builder prompt then says to keep that main action clearly active, with its text at least 4.5:1 against its background."
+      ]
+    },
+    {
+      "id": "design-main-action-check",
+      "status": "enforced",
+      "text": "Plain code with no AI checks the brief's main action on the running pages from their computed styles: found, visible, not disabled, not faded, clickable and with a text contrast of at least 4.5:1; when it does not hold it is a design note for the owner, never a goal failure.",
+      "tests": [
+        "test_contrast_is_computed_from_the_colours_with_see_through_backgrounds_laid_over_each_other",
+        "test_a_disabled_faded_hidden_missing_or_low_contrast_main_action_is_a_note",
+        "test_a_grey_main_action_is_a_design_note_for_the_owner_never_a_goal_failure",
+        "test_control_a_clearly_active_main_action_leaves_no_note",
+        "test_the_real_check_reads_computed_styles_in_a_headless_browser"
+      ],
+      "claims": [
+        "When it does not hold, Factory records a design note on the `design_review` line, in the review file and in `factory design status`; it is never a goal failure."
       ]
     }
   ]
