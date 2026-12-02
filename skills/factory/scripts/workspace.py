@@ -673,6 +673,47 @@ class RealHooks(object):
                                % done.stderr.decode("utf-8", "replace").strip()[:200])
         return [x.decode("utf-8", "replace") for x in done.stdout.split(b"\0") if x]
 
+    def before_build_commit(self):
+        """The project's commit when this build started: the starting commit of the build's first piece copy on the
+        record (its first drive_start line), else the commit the driver found when it started (build_commit)."""
+        for line in self.spec.get("existing_records") or []:
+            if isinstance(line, dict) and line.get("kind") == "drive_start" and line.get("base"):
+                return str(line["base"])
+        return self.spec.get("build_commit") or None
+
+    def before_build_problem(self, piece, tree, names):
+        """Issue 27: the plain reason a merge must not happen because it deletes or replaces a file that existed
+        before this build and that the piece does not own (its owned files and its test files), else None. Files
+        the build made itself (not in the starting commit) may go. Fails closed when the starting commit cannot be
+        read."""
+        if not names:
+            return None
+        before = self.before_build_commit()
+        if not before:
+            return ("KEEP: nothing was merged, because Factory could not tell which files were there before this "
+                    "build, so it cannot show that the merge deletes or replaces none of them.")
+        plan = (self.spec.get("loop_specs") or {}).get(piece) or {}
+        allowed = list(plan.get("owns_files") or []) + list(plan.get("test_files") or [])
+        covers = importlib.import_module("drive")._covers
+        wanted = set(names)
+        old = self._entries(self.repo, before, wanted)
+        new = self._entries(self.repo, tree, wanted)
+        hit = []
+        for name in sorted(wanted):
+            if name not in old or covers(allowed, name):
+                continue
+            if name not in new:
+                hit.append("%s (deleted)" % name)
+            elif new[name] != old[name]:
+                hit.append("%s (replaced)" % name)
+        if not hit:
+            return None
+        shown = ", ".join(hit[:3]) + (" and %d more" % (len(hit) - 3) if len(hit) > 3 else "")
+        return ("KEEP: nothing was merged, because the piece would delete or replace files that were in the project "
+                "before this build and that it does not own: %s. Factory never deletes or overwrites anything that "
+                "existed before the build; only scratch the build made itself, or files the plan gives this piece, "
+                "may change." % shown)
+
     def merge_files(self, piece, worktree, paths):
         """Build a candidate (main plus exactly the tested files of the piece) in a temporary work copy.
 
@@ -709,6 +750,11 @@ class RealHooks(object):
             shown = ", ".join(dropped[:3]) + (" and %d more" % (len(dropped) - 3) if len(dropped) > 3 else "")
             raise MergeRefused("PROOF: nothing was merged, because the contract runs tested changes that would "
                                "not be merged (%s), so the merge would not be the tested work." % shown)
+        # issue 27: never delete or overwrite anything that existed before this build. A merge that deletes or replaces
+        # a file that was in the project when the build started, and that this piece does not own, is refused.
+        kept = self.before_build_problem(piece, tree, sorted(set(paths) | set(tested)))
+        if kept:
+            raise MergeRefused(kept)
         literal = [":(literal)%s" % p for p in paths]
         diff = subprocess.run(["git", "-C", str(self.repo), "diff", "--binary", "--full-index", "--no-renames",
                                "--no-ext-diff", "--no-textconv", base, snapshot, "--"] + literal,

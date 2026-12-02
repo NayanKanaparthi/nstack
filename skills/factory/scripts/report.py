@@ -423,7 +423,21 @@ def facts(build_dir):
         "flags": flags,
         "sandboxed": (goals.get("sandbox") or {}).get("label") == lib.SANDBOX_LABEL,
         "process_limit": process_limit(lines),
+        "owner_decisions": _owner_decisions(build_dir),
     }
+
+
+def _owner_decisions(build_dir):
+    """Issues 13 and 35: the owner's recorded decisions in the owner's words with what each covers, and the spending
+    rules and usage answers (decide.echo_lines, spend.summary_lines), from the sealed record."""
+    out = []
+    for name, getter in (("decide", "echo_lines"), ("spend", "summary_lines")):
+        try:
+            module = __import__(name)
+            out.extend(getattr(module, getter)(build_dir))
+        except Exception:
+            continue
+    return out
 
 
 def facts_text(data):
@@ -466,6 +480,9 @@ def facts_text(data):
         out.append("  " + text)
     if data.get("process_limit"):
         out.append("Setup processes: %s" % data["process_limit"])
+    out.append("What the owner decided, as recorded:")
+    for text in data.get("owner_decisions") or ["nothing recorded"]:
+        out.append("  " + text)
     flags = data["flags"]
     out.append("Flags: independent reviews %s; all tests pass %s; all goals passed %s; finished %s; ready to ship %s."
                % tuple("yes" if flags[key] else "no" for key in ("independent_reviews", "all_tests_pass",

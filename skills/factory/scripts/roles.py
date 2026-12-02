@@ -13,8 +13,10 @@ Python 3.9, standard library only. Nothing here deletes a file.
 """
 
 import argparse
+import importlib
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import uuid
@@ -26,7 +28,8 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import factorylib as lib  # noqa: E402
 
-# The fixed text every prompt starts with (G3.3). Do not reword it: tests compare byte for byte.
+# The fixed text every agent prompt starts with (G3.3; rule 4, issue 21). Do not reword it: tests compare byte for
+# byte. agents._execute puts it in front of every agent prompt that does not start with it (every launch path).
 MACHINE_BOUNDARY_TEXT = (
     "Machine rules for every agent. They come before everything else.\n"
     "1. Do not search or list anything outside your work folder (your worktree) and the "
@@ -34,6 +37,10 @@ MACHINE_BOUNDARY_TEXT = (
     "2. Stop only processes you started yourself, by the process id you saved. "
     "Never stop processes by name or pattern.\n"
     "3. Do not open a browser window, and do not send notifications.\n"
+    "4. Stay in your folder. To find a program or tool, use `which <name>` or `command -v <name>`; never search "
+    "the home folder or the whole disk for it (no find / or find ~, no mdfind, no locate). Your sandbox closes the "
+    "owner's personal folders (Desktop, Documents, Downloads, Pictures, Movies, Music, Library, iCloud Drive and "
+    "other volumes), so a search there finds nothing.\n"
 )
 BOUNDARY_SEPARATOR = "\n"
 NOTIFY_ENV = ("FACTORY_NOTIFY", "off")
@@ -126,11 +133,30 @@ def _active_builder(config, builder_failures):
     return cands[0]
 
 
-def resolve_role(config, role, probe, builder_failures=0):
+class UsageLimitStop(Exception):
+    """A model of the role is out of usage and every model left that answers is smaller (issue 13): Factory does not
+    move the role down by itself; the owner is asked."""
+
+    def __init__(self, role, model, said=""):
+        Exception.__init__(self, "the %s model %s is out of usage" % (role, model))
+        self.role, self.model, self.said = role, model, said or ""
+
+
+def _out_of_usage(answer):
+    """True when a probe's answer says the model stopped for a usage limit (a dict or object with usage_limit)."""
+    if isinstance(answer, dict):
+        return bool(answer.get("usage_limit"))
+    return bool(getattr(answer, "usage_limit", False))
+
+
+def resolve_role(config, role, probe, builder_failures=0, allow_lower=None):
     """Pick the most capable model of the role that answers (G3.5).
 
     Outside roles never use the active builder's company (G3.6). A builder that failed twice
-    starts one level above its configured model (G3.8). probe(runner, model) -> bool.
+    starts one level above its configured model (G3.8). probe(runner, model) -> bool, or an answer whose
+    `usage_limit` says the model stopped for usage. Issue 13: once a model is out of usage, a smaller one is used
+    only when allow_lower(candidate) says the owner allowed it (spending rules or an answered question); otherwise
+    UsageLimitStop is raised and nothing smaller is launched.
     """
     roles = config.get("roles") if isinstance(config.get("roles"), dict) else {}
     entry = roles.get(role)
@@ -165,9 +191,18 @@ def resolve_role(config, role, probe, builder_failures=0):
     if len(order) == 1:
         # Nothing to choose between: the one model is launched and a real failure shows in the launch itself.
         return dict(order[0])
+    out_of_usage = None
     for c in order:
-        if probe(c["runner"], c["model"]):
+        if out_of_usage is not None and c["level"] < out_of_usage["level"] and not (
+                callable(allow_lower) and allow_lower(c)):
+            continue  # issue 13: never smaller than a model that ran out of usage, unless the owner allowed it
+        answer = probe(c["runner"], c["model"])
+        if answer and not _out_of_usage(answer):
             return dict(c)
+        if out_of_usage is None and _out_of_usage(answer):
+            out_of_usage = dict(c, said=(answer.get("said") if isinstance(answer, dict) else "") or "")
+    if out_of_usage is not None:
+        raise UsageLimitStop(role, out_of_usage["model"], out_of_usage["said"])
     raise lib.FactoryError(lib.EXIT.USAGE, "factory: no model of role %s answered" % role,
                            "no model answered")
 
@@ -178,9 +213,15 @@ def _make_probe(cfg):
 
     def probe(runner_name, model_name):
         try:
-            return bool(preflight._probe(cfg, runner_name, model_name).get("ok"))
+            found = preflight._probe(cfg, runner_name, model_name)
         except Exception:
             return False
+        if found.get("ok"):
+            return True
+        # issue 13: say when the model did not answer because it is out of usage, so the picker never moves down
+        if "credit" in str(found.get("reason") or "") or "rate limited" in str(found.get("reason") or ""):
+            return {"usage_limit": True, "said": str(found.get("said") or found.get("reason") or "")}
+        return False
     return probe
 
 
@@ -393,6 +434,51 @@ def cmd_check(argv):
     return lib.EXIT.OK
 
 
+def _spending_guard(cfg, build, args, entry, planned, found_rules, spend):
+    """Issue 13 and 35, before any launch: refuse while the role's usage question waits for the owner or the owner
+    chose to wait; refuse a decision that does not cover this role; refuse a role whose settings now give it a
+    smaller model than at plan approval without a basis; refuse an override to a smaller model made to save usage
+    without the owner's rules, answer or decision. Returns the owner's unused "fallback once" answer, or None."""
+    qid = spend.open_question(build.dir, args.role)
+    if qid:
+        _fail(lib.EXIT.NO, "the %s is waiting for your answer on its usage limit (question %s), so nothing was "
+              "launched; answer it with factory spend answer %s --choice wait|fallback|raise|stop: %s"
+              % (args.role, qid, qid, spend.MARK), "usage question open")
+    waiting = spend.waiting_until(build.dir, args.role)
+    if waiting:
+        _fail(lib.EXIT.NO, "you chose to wait until %s for the %s's usage to come back, so nothing was launched: %s"
+              % (waiting[1], args.role, spend.MARK), "waiting for usage")
+    decide = importlib.import_module("decide")
+    for ident in (args.decision, entry.get("decision")):
+        if isinstance(ident, str) and ident:
+            problem = decide.decision_problem(build.dir, ident, role=args.role, piece=args.node)
+            if problem:
+                _fail(lib.EXIT.NO, problem + ". Nothing was launched.", "decision does not cover this role")
+    level = lambda name: spend.model_level(cfg, name)  # noqa: E731
+    at = ((found_rules or {}).get("roles_at_approval") or {}).get(args.role)
+    if isinstance(at, dict) and isinstance(at.get("level"), (int, float)) and level(planned) is not None \
+            and level(planned) < at["level"] and not spend.rules_allow(cfg, found_rules, args.role, planned) \
+            and not entry.get("decision"):
+        _fail(lib.EXIT.NO, "the settings now give the %s the smaller model %s instead of %s, the one at plan "
+              "approval, and neither your spending rules nor a decision of yours covers the %s (name one with "
+              "\"decision\" in its settings). Nothing was launched." % (args.role, planned, at.get("model"), args.role),
+              "role lowered after approval without a basis")
+    once = spend.once_fallback(build.dir, args.role)
+    if args.override_model:
+        lower = level(args.override_model) is not None and level(planned) is not None \
+            and level(args.override_model) < level(planned)
+        for_cost = bool(spend.COST_WORDS_RE.search(args.reason or ""))
+        allowed = (spend.rules_allow(cfg, found_rules, args.role, args.override_model) or bool(args.decision)
+                   or (once is not None and once.get("model") == args.override_model))
+        if lower and for_cost and not allowed:
+            _fail(lib.EXIT.NO, "moving the %s down to %s to save usage needs your spending rules (factory spend set "
+                  "--mode save --lower %s=<smallest model>), your answer to a usage question, or a decision of yours "
+                  "that covers the %s (--decision). None is on the record. Nothing was launched."
+                  % (args.role, args.override_model, args.role, args.role), "lowered to save usage without a basis")
+        return None
+    return once
+
+
 def cmd_run_role(argv):
     p = _Parser(prog="factory run --role")
     p.add_argument("--role", required=True)
@@ -412,6 +498,7 @@ def cmd_run_role(argv):
     p.add_argument("--text-only", dest="text_only", action="store_true")
     p.add_argument("--research", action="store_true")
     p.add_argument("--explore")  # the explorer (explore.py): its session file in the build folder
+    p.add_argument("--decision")
     args = p.parse_args(list(argv))
 
     if args.model is not None:
@@ -456,8 +543,24 @@ def cmd_run_role(argv):
                 failures = _builder_failures(lib.select_build(args), args.node)
             except Exception:
                 failures = 0
-    if not args.override_model:
-        picked = resolve_role(cfg, args.role, _make_probe(cfg), failures)
+    build = lib.select_build(args)
+    spend = importlib.import_module("spend")
+    found_rules = spend.rules(build.dir)
+    once = _spending_guard(cfg, build, args, entry, planned, found_rules, spend)
+    if once is not None:
+        # the owner's answer to a usage question: this one launch uses the named fallback
+        chosen = once["model"]
+        pick_runner = (_model_entry(cfg, chosen) or {}).get("runner")
+        spend.mark_used(build.dir, once, args.call)
+    elif not args.override_model:
+        try:
+            picked = resolve_role(cfg, args.role, _make_probe(cfg), failures,
+                                  allow_lower=lambda c: spend.rules_allow(cfg, found_rules, args.role, c["model"]))
+        except UsageLimitStop as stop:
+            qid = spend.ask(build, cfg, args.role, args.node, stop.model, stop.said, args.call)
+            _fail(lib.EXIT.NO, "the %s model %s is out of usage and Factory may not move the %s to a smaller model "
+                  "by itself, so nothing was launched and no step was skipped; question %s: %s"
+                  % (args.role, stop.model, args.role, qid, spend.MARK), "usage limit")
         chosen, pick_runner = picked["model"], picked["runner"]
     model = _model_entry(cfg, chosen)
     if model is None:
@@ -542,7 +645,6 @@ def cmd_run_role(argv):
         argv_out = _with_web_tools_only(argv_out) if args.research else _with_empty_tools(argv_out)
     prompt = MACHINE_BOUNDARY_TEXT + BOUNDARY_SEPARATOR + user_text
 
-    build = lib.select_build(args)
     if args.cwd and not Path(args.cwd).is_dir():
         _fail(lib.EXIT.MISSING, "--cwd folder not found: %s" % args.cwd, "--cwd folder not found")
     timeout = args.timeout if args.timeout else lib.timers_of(cfg)["default_cmd_timeout_s"]
@@ -559,9 +661,15 @@ def cmd_run_role(argv):
     if args.override_model:
         _write_deviation(build, args.role, planned, chosen, args.reason.strip())
 
-    def finalize(exit_code, _tail, fields):
+    stopped = {}
+
+    def finalize(exit_code, tail, fields):
         # The closing line repeats what was planned, so the last line of the call shows it too.
         fields.update({"model": chosen, "effort": effort, "runner": runner_name})
+        if exit_code != 0 and spend.USAGE_RE.search(tail or ""):
+            # issue 13: a usage stop is the owner's question, never a quiet switch to a smaller model
+            fields["stop_reason"] = "usage_limit"
+            stopped["said"] = (tail or "")[-2000:]
         return exit_code
 
     agents._check_agent_limit(cfg)
@@ -574,9 +682,19 @@ def cmd_run_role(argv):
         if text_only:
             with tempfile.TemporaryDirectory(prefix="factory-research-" if args.research else "factory-text-only-") as empty:
                 spec["cwd"] = empty
-                return agents._execute(build, spec, finalize)
-        spec["cwd"] = args.cwd
-        return agents._execute(build, spec, finalize)
+                code = agents._execute(build, spec, finalize)
+        else:
+            spec["cwd"] = args.cwd
+            code = agents._execute(build, spec, finalize)
+        if stopped:
+            try:
+                qid = spend.ask(build, cfg, args.role, args.node, chosen, stopped["said"], call)
+                sys.stderr.write("factory: the %s stopped for a usage limit; Factory did not switch it to another model "
+                                 "or skip the step; question %s: %s\n" % (args.role, qid, spend.MARK))
+            except (spend.Problem, OSError, lib.FactoryError, subprocess.SubprocessError) as exc:
+                sys.stderr.write("factory: the %s stopped for a usage limit and the question could not be opened (%s); "
+                                 "nothing else was launched\n" % (args.role, exc))
+        return code
     finally:
         if saved is None:
             os.environ.pop(NOTIFY_ENV[0], None)

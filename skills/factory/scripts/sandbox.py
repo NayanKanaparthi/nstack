@@ -76,6 +76,7 @@ import os
 import re
 import secrets
 import select
+import shutil
 import socket
 import subprocess
 import sys
@@ -99,6 +100,27 @@ DEFAULT_PRIVATE = (
     "~/Library/Application Support/Microsoft Edge", "~/Library/Application Support/Firefox",
     "~/Library/Application Support/Arc",
 )
+
+# The owner's broad personal areas (issue 21): reading inside them is what shows macOS privacy prompts ("would like to
+# access files in your Desktop folder") when an agent or a command searches the home folder or the whole disk. No
+# agent and no project command may read in them: Desktop, Documents, Downloads, Pictures, Movies, Music, the Library
+# folder (iCloud Drive is ~/Library/Mobile Documents, other cloud folders ~/Library/CloudStorage, other apps' data
+# ~/Library/Containers), the Trash and removable or network volumes (/Volumes). The `sandbox.personal` setting
+# replaces the list.
+PERSONAL_AREAS = ("~/Desktop", "~/Documents", "~/Downloads", "~/Pictures", "~/Movies", "~/Music", "~/Library",
+                  "~/.Trash", "/Volumes")
+# The exact folders inside those areas that the language runtimes and tools read (read only): package and browser
+# caches, Python's per-user packages and pnpm's store. The `sandbox.personal_ok` setting adds more. Besides these, a
+# run may always read its own folders (its copy or project folder and its temporary folders), the git folder its copy
+# points to (a project kept on the Desktop has its git folder there), the kit's own folder and the folder of the
+# agent's own program.
+PERSONAL_READ_OK = (
+    "~/Library/Caches/ms-playwright", "~/Library/Caches/node-gyp", "~/Library/Caches/pip", "~/Library/Caches/pypoetry",
+    "~/Library/Caches/Homebrew", "~/Library/Caches/Yarn", "~/Library/Caches/pnpm", "~/Library/Caches/Cypress",
+    "~/Library/Caches/go-build", "~/Library/Caches/deno", "~/Library/Caches/typescript", "~/Library/Python",
+    "~/Library/pnpm",
+)
+KIT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # What each agent program needs to sign in and run, found on this Mac (macOS 26.5.1, claude 2.1.331,
 # codex 0.144.1) by running each one under a profile that denied the folder, then allowing only what it
@@ -202,7 +224,7 @@ def settings_problems(value, label="the machine settings"):
         out.append('%s: "sandbox.mode" must be "on" or "off"' % label)
     if mode == "off" and not (isinstance(value.get("reason"), str) and value["reason"].strip()):
         out.append('%s: "sandbox.mode" is "off", which needs a "reason" saying why' % label)
-    for key in ("private", "hosts", "write", "agent_env"):
+    for key in ("private", "hosts", "write", "agent_env", "personal", "personal_ok"):
         if key in value and (not isinstance(value[key], list) or not all(isinstance(x, str) and x.strip()
                                                                        for x in value[key])):
             out.append('%s: "sandbox.%s" must be a list of texts' % (label, key))
@@ -238,7 +260,8 @@ def settings_problems(value, label="the machine settings"):
         out.append('%s: "sandbox.agent_proxy" must be the address of your own web proxy, such as '
                    '"http://127.0.0.1:3128" (http or https, a host and a port): agents then reach the internet through '
                    'it instead of Factory\'s own proxy' % label)
-    known = ("mode", "reason", "private", "hosts", "write", "agent_paths", "agent_env", "agent_ports", "agent_proxy")
+    known = ("mode", "reason", "private", "hosts", "write", "agent_paths", "agent_env", "agent_ports", "agent_proxy",
+             "personal", "personal_ok")
     for key in value:
         if key not in known:
             out.append('%s: "sandbox.%s" is not known (use %s)' % (label, key, ", ".join(known)))
@@ -254,7 +277,8 @@ def host_ok(host):
 
 
 def config(cfg):
-    """The effective sandbox setting: {"mode", "reason", "private", "hosts", "write", "agent_paths", "agent_env"}."""
+    """The effective sandbox setting: {"mode", "reason", "private", "hosts", "write", "agent_paths", "agent_env",
+    "agent_ports", "agent_proxy", "personal", "personal_ok"}."""
     raw = (cfg or {}).get("sandbox") if isinstance(cfg, dict) else None
     if isinstance(raw, str):
         raw = {"mode": raw}
@@ -278,7 +302,10 @@ def config(cfg):
                          and re.match(r"^[A-Za-z_][A-Za-z0-9_]*\*?$", n)],
            "agent_ports": [n for n in raw.get("agent_ports") or [] if isinstance(n, int) and not isinstance(n, bool)
                            and 0 < n < EPHEMERAL_FIRST and not in_builder_range(n)],
-           "agent_proxy": raw.get("agent_proxy") if proxy_address(raw.get("agent_proxy")) else None}
+           "agent_proxy": raw.get("agent_proxy") if proxy_address(raw.get("agent_proxy")) else None,
+           "personal": [p for p in raw["personal"] if isinstance(p, str) and p.strip()]
+           if isinstance(raw.get("personal"), list) else list(PERSONAL_AREAS),
+           "personal_ok": [p for p in raw.get("personal_ok") or [] if isinstance(p, str) and p.strip()]}
     return out
 
 
@@ -443,6 +470,88 @@ def _git_filters(work):
     return out
 
 
+def git_dirs(work):
+    """The git folders a work folder's `.git` file points to (a worktree's own folder and its common folder), which
+    git inside the copy must read. Empty when `.git` is a folder or missing."""
+    out = []
+    for folder in work or ():
+        pointer = os.path.join(real(folder), ".git")
+        if not os.path.isfile(pointer):
+            continue
+        try:
+            with open(pointer, "r", encoding="utf-8", errors="replace") as handle:
+                text = handle.read(4096)
+        except OSError:
+            continue
+        if not text.startswith("gitdir:"):
+            continue
+        gitdir = text.split(":", 1)[1].strip()
+        gitdir = os.path.realpath(gitdir if os.path.isabs(gitdir) else os.path.join(real(folder), gitdir))
+        out.append(gitdir)
+        try:
+            with open(os.path.join(gitdir, "commondir"), "r", encoding="utf-8", errors="replace") as handle:
+                common = handle.read(4096).strip()
+        except OSError:
+            common = ""
+        if common:
+            out.append(os.path.realpath(common if os.path.isabs(common) else os.path.join(gitdir, common)))
+    return out
+
+
+def _folders_above(path):
+    out = []
+    above = os.path.dirname(path)
+    while above and above != "/":
+        out.append(above)
+        above = os.path.dirname(above)
+    return out
+
+
+def _personal_rules(areas, read_ok):
+    """Issue 21: no reading in the owner's broad personal areas (PERSONAL_AREAS), so no search of the home folder or
+    the whole disk walks into them and shows a privacy prompt, except the exact folders in `read_ok` (a run's own
+    folders, the git folder its copy points to, the kit, the agent's program and the tool folders, PERSONAL_READ_OK).
+    The folders above an allowed one may be looked up (their own entry, never what else is in them), so a path inside
+    a personal area still resolves."""
+    areas = [a for a in areas or () if a]
+    if not areas:
+        return ""
+    text = ("; the owner's personal areas (Desktop, Documents, Downloads, Pictures, Movies, Music, Library, iCloud "
+            "Drive, other volumes): never read, so no search walks into them and no privacy prompt shows\n")
+    text += _rule("deny", "file-read*", _filters(areas))
+    allowed = []
+    for path in read_ok or ():
+        if path and real(path) not in allowed and real(path) != "/":
+            allowed.append(real(path))
+    text += "; except the exact folders this run needs: its own folders, its git folder, the kit and tool folders\n"
+    text += _rule("allow", "file-read*", ["(subpath %s)" % _q(p) for p in allowed])
+    above = []
+    for path in allowed:
+        for item in _folders_above(path):
+            if item not in above:
+                above.append(item)
+    text += _rule("allow", "file-read-metadata", ["(literal %s)" % _q(p) for p in above])
+    return text
+
+
+def personal_read_ok(conf, own=(), work=(), program_dirs=()):
+    """What a run may read inside the personal areas: its own folders, the git folders of its copies, the kit, its
+    program's folders, PERSONAL_READ_OK and the owner's `sandbox.personal_ok`."""
+    return (list(own) + git_dirs(work) + [KIT_DIR] + list(program_dirs) + list(PERSONAL_READ_OK)
+            + list(conf.get("personal_ok") or []))
+
+
+def program_dirs(name, argv0=None):
+    """The folders of an agent's program: where the command is found on PATH and where its link points."""
+    found = shutil.which(argv0 or name) if (argv0 or name) else None
+    out = []
+    for path in ([found, os.path.realpath(found)] if found else []):
+        folder = os.path.dirname(path)
+        if folder and folder not in out:
+            out.append(folder)
+    return out
+
+
 def _socket_filters(paths):
     return ["(remote unix-socket (subpath %s))" % _q(real(p)) for p in paths]
 
@@ -463,7 +572,7 @@ def _deputies(allowed_services=()):
 
 
 def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), work=(), trap=(), deny_read=(),
-                    explored_ports=()):
+                    explored_ports=(), personal=None):
     """The Seatbelt profile for one project command. ports: the loopback ports it may reach (this run's own
     app, spare ports, gateway and proxy); listen: the ones it may listen on (its app and spare ports);
     work: the copies whose git metadata it may never write. trap (red team 7, C2): folders the command may
@@ -472,7 +581,9 @@ def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), 
     deny_read (red team 8, H1): files the command may not read at all (a contract check: the files its piece owns
     that are not the code under test). A builder's private ports (BUILDER_PORT_FIRST to BUILDER_PORT_LAST) are
     never reached or listened on by a project command, whatever it is given, except explored_ports: the app an
-    explorer call uses (explore.py) listens on that call's own private port, and only that app's profile is given it."""
+    explorer call uses (explore.py) listens on that call's own private port, and only that app's profile is given it.
+    personal (issue 21): (areas, read_ok), the owner's personal areas it may not read and the exact folders in them
+    it may (_personal_rules)."""
     write = list(write) + list(extra_write)
     explored = [p for p in _ports(explored_ports) if in_builder_range(p)]
     ports = [p for p in _ports(ports) if not in_builder_range(p)] + explored
@@ -485,6 +596,8 @@ def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), 
     if trap:
         text += "; the check's copy, files, folders and results: a write there stops the command\n"
         text += _rule("deny", "file-write*", _filters(trap) + ["(with send-signal SIGKILL)"])
+    if personal:
+        text += _personal_rules(*personal)
     text += "; the owner's private folders: never read or written\n"
     text += _rule("deny", "file-read* file-write*", _filters(private))
     text += "; network: only this run's own ports on this computer, never Factory's own ports\n"
@@ -508,7 +621,7 @@ def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), 
 
 
 def agent_profile(write, guard, private, program_paths, extra_write=(), work=(), loopback=(), builder_ports=(),
-                  reach_ports=()):
+                  reach_ports=(), personal=None):
     """The Seatbelt profile for one agent run. program_paths: {"read", "write", "protect", "services"} of its
     program. work: the folder it works in, whose git metadata it never writes. loopback: the only ports on this
     computer it may reach (agent_loopback_ports, with Factory's agent proxy); every other one is closed (red team 7,
@@ -530,6 +643,8 @@ def agent_profile(write, guard, private, program_paths, extra_write=(), work=(),
     text = "(version 1)\n(allow default)\n"
     text += "; files: written only in its own folder and its temporary folder\n(deny file-write*)\n"
     text += _rule("allow", "file-write*", _filters(own) + list(DEVICE_WRITES))
+    if personal:
+        text += _personal_rules(*personal)
     text += "; the owner's private folders: never read or written\n"
     text += _rule("deny", "file-read* file-write*", _filters(private))
     text += "; what its own program needs to sign in and run, and nothing more\n"
@@ -678,9 +793,12 @@ class Box(object):
         It shares this box's proxy and never stops it."""
         if self.made is None:
             raise SandboxError(refusal(what or "the command", "its sandbox cannot be split"))
-        guard, private, extra, listen, work, label = self.made
+        guard, private, extra, listen, work, label = self.made[:6]
+        areas, read_ok = self.made[6] if len(self.made) > 6 else (None, ())
         _refuse_inside(what or label, write, guard)
-        profile = project_profile(write, guard, private, extra, self.ports, listen, work, trap, deny_read)
+        personal = (areas, list(read_ok) + list(write)) if areas else None
+        profile = project_profile(write, guard, private, extra, self.ports, listen, work, trap, deny_read,
+                                  personal=personal)
         why = applies(profile)
         if why:
             raise SandboxError(refusal(what or label, why))
@@ -746,15 +864,16 @@ def for_project(cfg, build_dir, write, hosts=(), what="the project's command", l
     spare = free_ports(SPARE_PORTS, avoid)
     own = _ports(list(listen or ()) + spare)
     ports = _ports(own + list(reach or ()) + ([proxy.port] if proxy else []))
+    read_ok = personal_read_ok(conf, list(write) + list(conf["write"]), work)
     profile = project_profile(write, guard, conf["private"], conf["write"], ports, own, work,
-                              explored_ports=explored_ports)
+                              explored_ports=explored_ports, personal=(conf["personal"], read_ok))
     why = applies(profile)
     if why:
         if proxy is not None:
             proxy.stop()
         raise SandboxError(refusal(what, why))
     box = Box(profile, "project", proxy, ports, spare)
-    box.made = (guard, conf["private"], conf["write"], own, work, what)
+    box.made = (guard, conf["private"], conf["write"], own, work, what, (conf["personal"], read_ok))
     return box
 
 
@@ -831,7 +950,7 @@ def _is_local_host(host):
         return False
 
 
-def for_agent(cfg, build_dir, folder, tmp, program, what="the agent", builder_ports=(), reach_ports=()):
+def for_agent(cfg, build_dir, folder, tmp, program, what="the agent", builder_ports=(), reach_ports=(), argv0=None):
     """The Box for one agent run, or None when the sandbox is off. folder: the folder it works in (its
     piece's copy); tmp: its own temporary folder. builder_ports: a builder call's own private ports
     (reserve_builder_ports), which only this box may listen on and reach. reach_ports: an explorer call's own
@@ -852,8 +971,12 @@ def for_agent(cfg, build_dir, folder, tmp, program, what="the agent", builder_po
     proxy = AgentProxy(upstream=owner_upstream(conf["agent_proxy"]) if owner else None).start()
     loopback = agent_loopback_ports(cfg) + [proxy.port]
     builder_ports = [p for p in _ports(builder_ports) if in_builder_range(p)]
-    profile = agent_profile([p for p in (folder, tmp) if p], guard, conf["private"], paths, conf["write"],
-                            [folder] if folder else [], loopback, builder_ports, reach_ports)
+    own = [p for p in (folder, tmp) if p]
+    read_ok = personal_read_ok(conf, own + list(conf["write"]), [folder] if folder else [],
+                               program_dirs(program, argv0))
+    profile = agent_profile(own, guard, conf["private"], paths, conf["write"],
+                            [folder] if folder else [], loopback, builder_ports, reach_ports,
+                            personal=(conf["personal"], read_ok))
     why = applies(profile)
     if why:
         proxy.stop()

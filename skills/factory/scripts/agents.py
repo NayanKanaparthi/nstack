@@ -534,6 +534,10 @@ def _closing_plain(spec, fields, how, cfg, notes):
         text = text % (role, lib.plain_duration(spec["timeout"]))
     else:
         text = text % role
+    if fields.get("stop_reason") == "usage_limit":
+        # issue 13: the program said it stopped for a usage limit (set by run --role); the owner is asked
+        reason = "usage_limit"
+        text = "The %s stopped because its AI service hit a usage limit. You are asked what happens next." % role
     if fields.get("notes") == "target not met":
         reason = "error"
         text = ("The %s ran, but its result missed the target. "
@@ -592,6 +596,13 @@ def _execute(build, spec, finalize=None):
         start_fields["round"] = int(os.environ["FACTORY_ROUND"])  # set by the driver: the round of this launch
     start_fields.update(spec.get("extra") or {})
     input_text = spec.get("input_text")
+    if kind == "agent_call" and isinstance(input_text, str):
+        # issue 21: every agent prompt, on every launch path, starts with the fixed machine rules (stay in your folder,
+        # find tools with which or command -v, no disk-wide searches); `run --role` already put them first
+        roles = importlib.import_module("roles")
+        if not input_text.startswith(roles.MACHINE_BOUNDARY_TEXT):
+            input_text = roles.MACHINE_BOUNDARY_TEXT + roles.BOUNDARY_SEPARATOR + input_text
+            spec["input_text"] = input_text
     # A builder call gets its own private ports (sandbox.reserve_builder_ports, FACTORY_BUILDER_PORTS) to start the
     # app it builds and try it; only its own sandbox may listen on them or reach them. Nothing seen there is
     # evidence: Factory's own contract runs stay the only proof. Recorded on the call's start line.
@@ -733,7 +744,8 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
                 program = sandbox.program_name(argv, spec.get("runner"))
                 box = sandbox.for_agent(cfg, build.dir, os.path.realpath(spec.get("cwd") or os.getcwd()),
                                         agent_tmp, program, "the agent %s" % (spec.get("call") or spec["actor"]),
-                                        builder_ports=builder_ports, reach_ports=explore_ports)
+                                        builder_ports=builder_ports, reach_ports=explore_ports,
+                                        argv0=None if shell or not command else str(command[0]))
                 if box is not None and box.proxy is not None and recorder is not None:
                     box.proxy.on_refuse = recorder.relay  # each destination the relay refuses: a refusal line
                 if not shell:
