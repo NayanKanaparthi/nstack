@@ -3346,6 +3346,43 @@ def plan_files(build_dir):
     return path if path.is_file() else None
 
 
+def plan_added_times(build_dir):
+    """{piece id: epoch of the earliest plan file that lists it}, from plan.json and every plan-<stamp>.json
+    (the plan's own "generated" time, else the stamp in its name). Read only; never raises."""
+    found = {}
+    try:
+        names = os.listdir(str(build_dir))
+    except OSError:
+        return found
+    for name in names:
+        match = _PLAN_STAMPED_RE.match(name)
+        if not match and name != "plan.json":
+            continue
+        try:
+            value = json.loads((Path(build_dir) / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(value, dict) or not isinstance(value.get("pieces"), list):
+            continue
+        when = to_epoch(value.get("generated")) if isinstance(value.get("generated"), str) else None
+        if when is None and match:
+            when = to_epoch("%s-%s-%sT%s:%s:%sZ" % (match.group(1)[0:4], match.group(1)[4:6], match.group(1)[6:8],
+                                                    match.group(1)[9:11], match.group(1)[11:13],
+                                                    match.group(1)[13:15]))
+        if when is None:
+            continue
+        for piece in value["pieces"]:
+            if isinstance(piece, dict) and isinstance(piece.get("id"), str):
+                ident = piece["id"]
+                found[ident] = min(found.get(ident, when), when)
+    return found
+
+
+def _same_name(a, b):
+    return isinstance(a, str) and isinstance(b, str) and " ".join(a.split()).casefold() == " ".join(
+        b.split()).casefold()
+
+
 def read_plan(build_dir):
     """(plan dict or None, unreadable). A missing file is not unreadable."""
     path = plan_files(build_dir)
@@ -3410,6 +3447,8 @@ def _piece_name_from_log(node, labels, allowed, side=False):
 
 
 BUILT_LABEL = "Built, not reviewed yet"
+REPLACED_LABEL = "Replaced by a later try"
+REPLACED_WHY = "A later try of the same part took its place."
 BUILT_NOW_TEXT = "Built. No checker has started reviewing it yet."
 TESTS_ONLY_NOW_TEXT = "The tests are written. The builder starts next."
 
@@ -3645,10 +3684,39 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
 
     piece_state = {p["id"]: state_of_piece(p["id"]) for p in listed}
 
+    # A stopped piece redone by a later one: a piece listed after it with the same name, added to the plan
+    # after it stopped (by the plan files' times, else by the later piece's first step). The pair counts as
+    # one part; the stopped one shows "Replaced by a later try".
+    replaced_by = {}
+    added = plan_added_times(build_dir) if plan is not None else {}
+    order = [p["id"] for p in listed]
+    for piece in listed:
+        node = piece["id"]
+        if piece_state.get(node) != "stopped" or not piece.get("planned"):
+            continue
+        stop = loop_stops.get(node)
+        stopped_at = _span_when(stop, "start", "event") if stop is not None else None
+        if stopped_at is None and by_node.get(node):
+            last = by_node[node][-1]["span"]
+            stopped_at = _span_when(last, "end", "start", "event")
+        if stopped_at is None:
+            continue
+        for later in listed[order.index(node) + 1:]:
+            if not later.get("planned") or not _same_name(later["name"], piece["name"]):
+                continue
+            since = added.get(later["id"])
+            if since is None and by_node.get(later["id"]):
+                since = by_node[later["id"]][0]["start_e"]
+            if since is not None and since >= stopped_at:
+                replaced_by[node] = later["id"]
+                break
+    for node in replaced_by:
+        piece_state[node] = "replaced"
+
     def label_of(state):
         return {"waiting": "Waiting", "building": "Building", "checking": "Being checked",
                 "sent_back": "Sent back for fixes", "stopped": "Stopped", "done": "Done",
-                "needs_you": "Waiting for you", "built": BUILT_LABEL}[state]
+                "needs_you": "Waiting for you", "built": BUILT_LABEL, "replaced": REPLACED_LABEL}[state]
 
     pieces_out = []
     for piece in listed:
@@ -3656,7 +3724,7 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
         calls = by_node.get(node, [])
         state = piece_state[node]
         deps = [d for d in piece["depends_on"] if d in ids]
-        waits_for = [d for d in deps if piece_state.get(d) != "done"] if state == "waiting" else []
+        waits_for = [d for d in deps if piece_state.get(replaced_by.get(d, d)) != "done"] if state == "waiting" else []
         # counts and labels
         builders = [c for c in calls if c["cls"] == "builder" and not c["tests"]]
         test_calls = [c for c in calls if c["tests"]]
@@ -3918,6 +3986,7 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
             "attempts": attempts, "reviews": reviews, "attempt_label": attempt_label, "now": now_text,
             "last": last, "roles": roles, "chips": {"earlier": len(chip_calls) - len(shown), "items": items},
             "quiet_text": quiet_text, "summary": summary, "stop": stop_info,
+            "replaced_by": replaced_by.get(node), "replaced_by_name": names.get(replaced_by.get(node)),
             "calls": [{k: v for k, v in row.items() if k != "has_plain"} for row in call_rows],
         })
     out_stages = []
@@ -3976,9 +4045,12 @@ def _owner_board(plan, waiting_items, meta, state, state_label, feature_closed, 
     pieces = plan["pieces"]
     planned = [piece for piece in pieces if piece.get("planned", True)]
     counts = {"total": len(planned), "done": 0, "building": 0, "checking": 0, "built": 0,
-              "sent_back": 0, "stopped": 0, "waiting": 0, "needs_you": 0}
+              "sent_back": 0, "stopped": 0, "waiting": 0, "needs_you": 0, "replaced": 0}
     for piece in planned:
         counts[piece["state"]] += 1
+    counts["total"] -= counts["replaced"]  # a piece redone by a later one counts once, as the later one
+    if not counts["replaced"]:
+        del counts["replaced"]  # the key shows only when a piece was replaced
     others = [piece for piece in pieces if not piece.get("planned", True)]
     other = {"total": len(others),
              "running": sum(1 for piece in others if piece["state"] in ("building", "checking")),
@@ -5300,7 +5372,8 @@ SIMPLE_ORDER = ("broken", "untested", "choice", "person", "works")
 SIMPLE_BUILD_WORDS = {"working": "Working", "needs": "Needs you", "stuck": "Stuck", "done": "Done",
                       "old": "Old, not finished"}
 PART_WORDS = {"done": "Done", "working": "Working", "stopped": "Stopped", "waiting": "Waits",
-              "needs": "Needs you", "fixing": "Being fixed", "review": "Waits for a test"}
+              "needs": "Needs you", "fixing": "Being fixed", "review": "Waits for a test",
+              "replaced": "Replaced by a later try"}
 OWNER_REQUEST_KIND = "owner_request"
 AGENT_STEP_KIND = "agent_step"
 REFUSAL_KIND = "refusal"
@@ -5451,6 +5524,70 @@ def set_build_hidden(build_key, hidden, factory_home=None):
         os.close(fd)
     os.replace(str(temp), str(path))
     return True
+
+
+_GATE_LABEL_RE = re.compile(r"^GATE\s+([A-Z])$", re.I)
+
+
+def _missing_gates(spans, meta, stop_plain):
+    """[{"label", "plain"}] for each gate the build named as a stop time (GATE A, GATE B) that its record never
+    recorded: no wait for that gate and no gate-<letter> phase. Read from the record as it is."""
+    raw = meta.get("stop_times") if isinstance(meta.get("stop_times"), list) else []
+    waits = {str(s.get("gate")).strip().upper() for s in spans if s.get("kind") == "wait" and s.get("gate")}
+    phases = {str(s.get("phase")).strip().lower() for s in spans if isinstance(s.get("phase"), str)}
+    missing = []
+    for item in raw:
+        label = item.get("label") if isinstance(item, dict) else None
+        match = _GATE_LABEL_RE.match(label.strip()) if isinstance(label, str) else None
+        if not match:
+            continue
+        name = " ".join(label.split()).upper()
+        if name in waits or "gate-%s" % match.group(1).lower() in phases:
+            continue
+        plain = stop_plain.get(label) or (item["plain"] if isinstance(item.get("plain"), str) else None)
+        plain = plain or _PLAIN_GATE_LABELS.get(name) or name
+        if not any(m["label"] == name for m in missing):
+            missing.append({"label": name, "plain": plain})
+    return missing
+
+
+def _closed_gaps(board_out):
+    """(parts that did not finish, gates never recorded) of a closed build; ([], []) for any other build."""
+    build = board_out.get("build") or {}
+    if build.get("state") != "done":
+        return [], []
+    pieces = (board_out.get("plan") or {}).get("pieces") or []
+    unfinished = [p for p in pieces if p.get("planned", True) and p.get("state") not in ("done", "replaced")]
+    return unfinished, list(build.get("missing_gates") or [])
+
+
+def _closed_gap_line(unfinished, gates):
+    parts = "1 part" if len(unfinished) == 1 else "%d parts" % len(unfinished)
+    if unfinished and gates:
+        return "Finished, but %s did not finish, and %s never recorded." % (
+            parts, "a planned step was" if len(gates) == 1 else "%d planned steps were" % len(gates))
+    if unfinished:
+        return "Finished, but %s did not finish." % parts
+    if len(gates) == 1:
+        return "Finished, but a planned step was never recorded: %s." % gates[0]["plain"].rstrip(".")
+    return "Finished, but %d planned steps were never recorded." % len(gates)
+
+
+def _closed_gap_actions(unfinished, gates):
+    actions = []
+    if len(unfinished) == 1:
+        name = unfinished[0].get("name") or NO_PLAIN_NAME
+        actions.append({"title": "Look at %s. It did not finish." % name,
+                        "say": "Look at why %s did not finish, then run it again." % name})
+    elif unfinished:
+        names = "; ".join(p.get("name") or NO_PLAIN_NAME for p in unfinished)
+        actions.append({"title": "Look at the %d parts that did not finish." % len(unfinished),
+                        "say": "Look at why these parts did not finish, then run them again: %s." % names})
+    if gates:
+        actions.append({"title": "This step was never recorded: %s." % gates[0]["plain"].rstrip(".") if len(gates) == 1
+                        else "%d planned steps were never recorded." % len(gates),
+                        "say": "Show me what this build changed so I can review it."})
+    return actions
 
 
 def _old_age_s(board_out, now_e):
@@ -5690,6 +5827,8 @@ def _part_kind(piece):
         return "fixing"
     if state == "built":
         return "review"
+    if state == "replaced":
+        return "replaced"
     return "waiting"
 
 
@@ -5698,6 +5837,8 @@ def _part_item(piece, live_pieces):
     why = piece.get("now") or None
     if kind == "done":
         why = None
+    if kind == "replaced":
+        why = REPLACED_WHY
     word = PART_WORDS[kind]
     if kind == "waiting" and piece.get("waits_for_names"):
         count = len(piece["waits_for_names"])
@@ -6164,6 +6305,7 @@ def simple_board(board_out, build_dir, spans, states, now_e, era=ERA_CURRENT, ol
         listing = {"kind": "parts", "title": "The parts of this build",
                    "hint": "Click a part to see what each try did.", "items": parts}
     stuck = _stuck_view(owner, plan_out, now_e)
+    gaps = _closed_gaps(board_out)
     # the one word for this build, and its one line for the build list
     open_items = [i for i in owner.get("items") or []]
     total, done = counts.get("total") or 0, counts.get("done") or 0
@@ -6186,6 +6328,10 @@ def simple_board(board_out, build_dir, spans, states, now_e, era=ERA_CURRENT, ol
         word = "working"
         line = ("%d of %d parts done. The AI is building the rest now." % (done, total)) if total else \
             "The AI is working on this build now."
+    elif closed and any(gaps):
+        # closed, but a part did not finish or a gate it named was never recorded: never "Done"
+        word = "needs"
+        line = _closed_gap_line(*gaps)
     elif goal_items:
         word = "needs" if goal_line or not closed else "done"
         line = goal_line or ("Everything you asked for works. The build is closed." if closed else
@@ -6212,6 +6358,8 @@ def simple_board(board_out, build_dir, spans, states, now_e, era=ERA_CURRENT, ol
     actions, later, busy = [], None, None
     if running:
         busy = BUSY_TEXT
+    elif closed and any(gaps):
+        actions = _closed_gap_actions(*gaps)
     elif stuck:
         busy = None
     elif goal_items:
@@ -6643,6 +6791,7 @@ def board(build_dir, now_value=None, cfg=None):
         "record": {"era": era, "label": OLDER_LABEL if era == ERA_OLDER else None,
                    "note": OLDER_NOTE if era == ERA_OLDER else None},
     }
+    out["build"]["missing_gates"] = _missing_gates(spans, meta, stop_plain) if feature_closed else []
     factory_home = build_dir.parent.parent.parent if build_dir.parent.parent.name == "runs" else None
     out["build"]["hidden"] = factory_home is not None and "%s/%s" % (
         build_dir.parent.name, build_dir.name) in hidden_builds(factory_home)

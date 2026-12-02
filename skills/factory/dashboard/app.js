@@ -38,10 +38,11 @@
   var MEANING = {waiting: 0, building: 1, checking: 2, sent_back: 3, done: 4, stopped: 5, needs_you: 7, built: 9};
   var STATE_WORD = {
     waiting: 'Waiting', building: 'Building', checking: 'Being checked', built: 'Built, not reviewed yet',
-    sent_back: 'Sent back for fixes', stopped: 'Stopped', done: 'Done', needs_you: 'Waiting for you'
+    sent_back: 'Sent back for fixes', stopped: 'Stopped', done: 'Done', needs_you: 'Waiting for you',
+    replaced: 'Replaced by a later try'
   };
   var ICON = {works: '✓', broken: '✕', untested: '?', choice: '−', person: '!',
-    done: '✓', working: '•', stopped: '•', waiting: '…', needs: '!', fixing: '•', review: '…'};
+    done: '✓', working: '•', stopped: '•', waiting: '…', needs: '!', fixing: '•', review: '…', replaced: '−'};
   var RESULT_WORD = {ok: 'Ok', failed: 'Failed', refused: 'Refused', noresult: 'No result', running: 'Running'};
   var FILTERS = [
     ['all', 'All', function () { return true; }],

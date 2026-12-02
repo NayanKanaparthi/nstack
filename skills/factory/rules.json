@@ -1687,6 +1687,32 @@
       "claims": [
         "The build list leaves hidden builds out of the list and its headline, and one \"Show N hidden builds\" line shows them; a hidden build still opens by its link, the dashboard never opens one first, and `factory status` and the board data mark a build as hidden."
       ]
+    },
+    {
+      "id": "finished-not-done-with-gaps",
+      "status": "enforced",
+      "text": "A closed build with a part that did not finish, or a named gate never recorded, never says Done; it says Needs you and names what is missing.",
+      "tests": [
+        "test_a_closed_build_with_a_part_that_did_not_finish_never_says_done",
+        "test_only_the_gate_missing",
+        "test_only_a_part_missing",
+        "test_control_everything_done_and_the_gate_recorded_still_says_done"
+      ],
+      "claims": [
+        "A finished build is not shown as Done while it has a gap: a part that did not finish, or a gate it named as a stop time (GATE A, GATE B) that its record never recorded (no wait for that gate and no gate phase); the build list then says \"Needs you\" with \"Finished, but ...\", and \"What should I do next?\" names the part and the missing step, with words to copy for Claude."
+      ]
+    },
+    {
+      "id": "part-replaced-by-later-try",
+      "status": "enforced",
+      "text": "A stopped part redone by a later part of the same name, added after the stop, shows Replaced by a later try and the pair counts once.",
+      "tests": [
+        "test_a_part_redone_by_a_later_part_of_the_same_name_is_replaced",
+        "test_control_a_same_name_part_planned_before_the_stop_does_not_replace_it"
+      ],
+      "claims": [
+        "A stopped part counts as \"Replaced by a later try\" when a part listed after it with the same name was added to the plan after it stopped (by the times of the plan files, else by the later part's first step); the pair counts as one part, and a later part with the same name that was planned before the stop replaces nothing."
+      ]
     }
   ]
 }

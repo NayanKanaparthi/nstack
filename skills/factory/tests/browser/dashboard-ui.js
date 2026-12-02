@@ -1281,6 +1281,46 @@ async function olderCases(browser, temp) {
   });
 }
 
+/* ---------- a closed build never says Done while a part did not finish or a gate was never recorded ---------- */
+async function honestCases(browser, temp) {
+  const home = path.join(temp, 'honest-home');
+  const made = runSync('/usr/bin/python3', ['-I', OLDER_FIXTURE, home, 'honest'], null, 60000);
+  if (made.status !== 0) fail(`honest fixture generation failed: ${made.stdout}${made.stderr}`);
+  const open = (suffix) => openState(browser, home, 'honest', {seen: true, now: '2026-06-02T18:00:00Z', path: suffix});
+
+  await test('T-DB-113', async () => {
+    const list = await open('/?view=builds'); await settleData(list.page);
+    equal(await list.page.locator('[data-fx=builds-count]').innerText(), '1 build needs you.');
+    const row = list.page.locator('[data-fx=build-row][data-build="shop/basket"]');
+    equal(await row.locator('[data-fx=build-word]').innerText(), 'Needs you');
+    equal(await row.locator('[data-fx=build-row-line]').innerText(), 'Finished, but 1 part did not finish, and a planned step was never recorded.');
+    await settleMotion(list.page);
+    await list.page.screenshot({path: shot('T-DB-113-closed-with-gaps-list.png'), fullPage: true});
+    await finishGuards(list);
+    await cleanupState(list);
+    const state = await open('/?build=shop/basket'); await settleData(state.page);
+    equal(await state.page.locator('[data-fx=build-word]').innerText(), 'Needs you');
+    equal(await answerOf(state.page), '2 of 3 parts are done. 1 stopped before the end.');
+    equal(await state.page.locator('[data-fx=part]').evaluateAll((nodes) => nodes.map((n) => [n.getAttribute('data-part'), n.getAttribute('data-kind'),
+      n.querySelector('[data-fx=part-word]').textContent])),
+      [['A', 'done', 'Done'], ['B', 'stopped', 'Stopped'], ['C', 'replaced', 'Replaced by a later try'], ['D', 'done', 'Done']]);
+    equal(await state.page.locator('[data-fx=part][data-part="C"] [data-fx=part-why]').innerText(), 'A later try of the same part took its place.');
+    equal(await state.page.locator('[data-fx=next-title]').allInnerTexts(),
+      ['Look at Basket total. It did not finish.', 'This step was never recorded: Release decision.']);
+    equal(await state.page.locator('[data-fx=next-step] [data-fx=say-words]').allInnerTexts(),
+      ['“Look at why Basket total did not finish, then run it again.”', '“Show me what this build changed so I can review it.”']);
+    equal(await state.page.locator('[data-fx=next-text]').count(), 0);
+    const text = await state.page.locator('.fx2-data').innerText();
+    check(!text.includes('Nothing is left to do') && !text.includes('This build is done'), 'the page still says the build is done');
+    equal(await unmarkedText(state.page), [], 'unmarked text');
+    for (const line of await levelOneTwoStrings(state.page)) check(!LEVEL3_WORDS.test(line), `Level 3 word on the first screen: ${line}`);
+    await settleMotion(state.page);
+    await state.page.screenshot({path: shot('T-DB-113-closed-with-gaps.png'), fullPage: true});
+    await finishGuards(state);
+    await cleanupState(state);
+  });
+}
+
 async function main() {
   let version;
   try { version = require('playwright/package.json').version; }
@@ -1307,6 +1347,7 @@ async function main() {
     await goalCases(browser, home);
     await simpleCases(browser, home);
     await olderCases(browser, temp);
+    await honestCases(browser, temp);
   } finally {
     for (const server of Array.from(liveServers)) await stopServer(server);
     await browser.close();

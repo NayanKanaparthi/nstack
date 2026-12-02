@@ -338,6 +338,8 @@ button{background:#1b2029;color:var(--tx);border:1px solid var(--line);border-ra
 .fs-k-choice .fs-icon,.fs-k-waiting .fs-icon,.fs-k-review .fs-icon{background:rgba(154,161,173,.14);color:var(--fs-grey)}
 .fs-k-person .fs-icon{background:rgba(191,140,255,.15);color:var(--fs-purple)}
 .fs-k-working .fs-icon{background:rgba(10,132,255,.16);color:var(--fs-blue-t)}
+.fs-k-replaced .fs-icon{background:rgba(154,161,173,.1);color:var(--fs-faint)}
+.fs-k-replaced .fs-what,.fs-k-replaced .fs-word,.fs-k-replaced .fs-why{color:var(--fs-faint)}
 .fs-mid{display:block;min-width:0}
 .fs-what{display:block;font-size:16px;font-weight:600;line-height:1.4;overflow-wrap:anywhere}
 .fs-why{display:block;color:var(--fs-soft);font-size:14.5px;margin-top:3px;line-height:1.45}
