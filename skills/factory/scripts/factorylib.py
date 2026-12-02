@@ -3131,6 +3131,16 @@ NON_PIECE_ROLES = ("orchestrator", "summaries")
 # the explorer (explore.py): its calls carry the piece they explore, but a finding is never a verdict
 EXPLORER_ROLES = ("explorer",)
 EXPLORER_LABEL = "Explored the app"
+# the design step (design.py): the designer's brief before the builder and the design review after the goals pass.
+# Their calls carry the piece, but they are never a try of the builder and never a verdict.
+DESIGN_ROLES = ("designer", "design-reviewer")
+DESIGN_LABELS = {"designer": ("Writing the design brief", "Design brief"),
+                 "design-reviewer": ("Reviewing the look", "Design review")}
+DESIGN_RUNNING_TEXT = {"designer": "The designer is finding real examples and writing a short brief for the builder.",
+                       "design-reviewer": "The design reviewer is looking at pictures of the app."}
+DESIGN_THEN = {"designer": "The builder gets the brief with every try.",
+               "design-reviewer": "What it says are notes for you, never a pass or a fail."}
+NOT_A_TRY_ROLES = EXPLORER_ROLES + DESIGN_ROLES
 EXPLORER_RUNNING_TEXT = "The explorer is using the app like a person to look for problems."
 EXPLORER_THEN = "What it found are proposed tests for you, never a pass or a fail."
 
@@ -3674,7 +3684,7 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
     def state_of_piece(node):
         # the explorer's calls are never a verdict and never the piece's own work (explore.py): they do not change
         # its state
-        calls = [c for c in by_node.get(node, []) if c["role"] not in EXPLORER_ROLES]
+        calls = [c for c in by_node.get(node, []) if c["role"] not in NOT_A_TRY_ROLES]
         if node in waiting_nodes:
             return "needs_you"
         if not calls:
@@ -3745,7 +3755,7 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
         deps = [d for d in piece["depends_on"] if d in ids]
         waits_for = [d for d in deps if piece_state.get(replaced_by.get(d, d)) != "done"] if state == "waiting" else []
         # counts and labels
-        builders = [c for c in calls if c["cls"] == "builder" and not c["tests"] and c["role"] not in EXPLORER_ROLES]
+        builders = [c for c in calls if c["cls"] == "builder" and not c["tests"] and c["role"] not in NOT_A_TRY_ROLES]
         test_calls = [c for c in calls if c["tests"]]
         checkers = [c for c in calls if c["cls"] == "checker"]
         grouped = any(c["group"] for c in builders)
@@ -3755,6 +3765,10 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
             if c["role"] in EXPLORER_ROLES:
                 # the explorer used the app like a person (explore.py): never a try of the piece, never a verdict
                 c["label"] = "Exploring the app" if c["state"] == "running" else EXPLORER_LABEL
+                continue
+            if c["role"] in DESIGN_ROLES:
+                running_label, done_label = DESIGN_LABELS[c["role"]]
+                c["label"] = running_label if c["state"] == "running" else done_label
                 continue
             if c["tests"]:
                 if not c["counted"]:
@@ -3825,6 +3839,9 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
             if c["state"] == "running" and c["role"] in EXPLORER_ROLES:
                 text = EXPLORER_RUNNING_TEXT
                 source = "auto"
+            elif c["state"] == "running" and c["role"] in DESIGN_ROLES:
+                text = DESIGN_RUNNING_TEXT[c["role"]]
+                source = "auto"
             elif c["state"] == "running":
                 text = "The builder is working on it." if c["cls"] == "builder" \
                     else "The checker is reading the work and looking for problems."
@@ -3837,6 +3854,8 @@ def _plan_board(build_dir, spans, states, labels, per_span, quiet, waiting_nodes
             next_step = span.get("next_step") if isinstance(span.get("next_step"), str) and span.get("next_step") else None
             if c["role"] in EXPLORER_ROLES:
                 then = EXPLORER_THEN
+            elif c["role"] in DESIGN_ROLES:
+                then = DESIGN_THEN[c["role"]]
             elif c["state"] == "running":
                 if c["tests"]:
                     then = "Next: the builder starts once the tests are written."
@@ -4579,6 +4598,46 @@ def evidence_bytes(build_dir, rel):
     if wanted_hash is not None and hashlib.sha256(data).hexdigest() != wanted_hash:
         return 409, ("Factory will not show this file: it was changed after the run was sealed, so it is "
                      "no longer the evidence that was recorded.")
+    return 200, data
+
+
+def look_shot_bytes(build_dir, rel):
+    """(status, bytes or plain message) for the dashboard: a screenshot of the design review (design.py), read only.
+
+    Served only when a sealed design_review line on the sealed record names the file with its sha256, the file sits
+    inside the build's design folder with no link on the way, and it still has that fingerprint."""
+    if not isinstance(rel, str) or not LOOK_SHOT_RE.match(rel) or any(p in ("", ".", "..") for p in rel.split("/")):
+        return 404, "Not found."
+    trusted, _bad = sealed_lines_readonly(build_dir)
+    wanted = None
+    for line in trusted:
+        if line.get("kind") != "design_review":
+            continue
+        for shot in line.get("shots") or []:
+            if isinstance(shot, dict) and shot.get("file") == rel and isinstance(shot.get("sha256"), str):
+                wanted = shot["sha256"]
+    if wanted is None:
+        return 404, "Not found."
+    build_dir = Path(build_dir)
+    here = build_dir
+    try:
+        base = os.path.realpath(str(build_dir / "design"))
+        for part in rel.split("/"):
+            here = here / part
+            if os.path.islink(str(here)):
+                return 404, "Not found."
+        real = os.path.realpath(str(here))
+        if not real.startswith(base + os.sep) or not os.path.isfile(real):
+            return 404, "Not found."
+        if os.path.getsize(real) > EVIDENCE_MAX_BYTES:
+            return 413, "This picture is too large to show here."
+        fd = os.open(real, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as stream:
+            data = stream.read(EVIDENCE_MAX_BYTES + 1)
+    except OSError:
+        return 404, "Not found."
+    if hashlib.sha256(data).hexdigest() != wanted or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return 409, "Factory will not show this picture: it was changed after the review was recorded."
     return 200, data
 
 
@@ -5623,6 +5682,113 @@ def _closed_gap_actions(unfinished, gates):
     return actions
 
 
+# The look of web parts (the design step, design.py) on the simple dashboard. Factory never says the look passed:
+# a part shows "Needs a person to check: the look" until the owner approves it. What the design reviewer and
+# Factory's own check of the main button say are notes, never a pass or a fail.
+LOOK_WORDS = {"needs_person": "Needs a person to check", "approved": "You approved", "sent_back": "Sent back",
+              "not_yet": "Not checked yet"}
+LOOK_LINES = {"needs_person": "Needs a person to check: the look", "approved": "You approved the look",
+              "sent_back": "You sent the look back to the builder", "not_yet": "The look is checked once this part works."}
+LOOK_SHOT_RE = re.compile(r"^design/[A-Za-z0-9._-]{1,120}/[A-Za-z0-9._-]{1,120}/[A-Za-z0-9._-]{1,120}\.png$")
+
+
+def _look_items(build_dir, names):
+    """[{id, name, state, word, line, owner_note, facts, review_notes, check_notes, fix_first, shots, commands}] for
+    each part that took the design step, from trusted record lines only. Never raises."""
+    try:
+        import importlib
+        design = importlib.import_module("design")
+        trusted, findings, _era = board_record(build_dir)
+    except Exception:
+        return []
+    if findings or not trusted:
+        return []
+    out = []
+    for piece in design.design_pieces(trusted):
+        state = design.piece_state(trusted, piece, True)
+        key = state.get("state") if state.get("state") in LOOK_WORDS else "not_yet"
+        review = None
+        for line in trusted:
+            if line.get("kind") == design.REVIEW_KIND and line.get("node") == piece:
+                review = line
+        name = names.get(piece) or NO_PLAIN_NAME
+        shots = []
+        notes, checks, fix = [], [], []
+        if review is not None:
+            for shot in review.get("shots") or []:
+                if isinstance(shot, dict) and isinstance(shot.get("file"), str) and LOOK_SHOT_RE.match(shot["file"]):
+                    shots.append({"page": str(shot.get("page") or ""), "file": shot["file"]})
+            for answer in review.get("answers") or []:
+                if isinstance(answer, dict) and isinstance(answer.get("answer"), str) and answer["answer"].strip():
+                    notes.append({"about": LOOK_ABOUT.get(answer.get("item"), "Note"),
+                                  "text": clean_display(answer["answer"])[:600]})
+            checks = [clean_display(str(n))[:300] for n in review.get("design_notes") or [] if str(n).strip()]
+            fix = [clean_display(str(n))[:300] for n in review.get("fix_first") or [] if str(n).strip()]
+        facts = []
+        if review is None:
+            facts.append("Nobody has looked at this part's pages yet. That happens once this part works.")
+        else:
+            facts.append("Factory took %s of this part's pages and showed %s to a second AI that only looks at how "
+                         "pages look." % ("1 picture" if len(shots) == 1 else "%d pictures" % len(shots),
+                                          "it" if len(shots) == 1 else "them"))
+            facts.append("What it says are notes for you, never a pass or a fail.")
+            facts.append("Factory also checked the main button with plain code. %s" % (
+                "It left notes for you." if checks else "It left no notes."))
+        if key == "approved":
+            facts.append("You looked at it and approved the look.")
+        elif key == "sent_back":
+            facts.append("You sent the notes back to the builder. The part is built again.")
+        item = {"id": piece, "name": name, "state": key, "word": LOOK_WORDS[key], "line": LOOK_LINES[key],
+                "owner_note": state.get("note") if key in ("approved", "sent_back") else None,
+                "facts": facts, "review_notes": notes, "check_notes": checks, "fix_first": fix, "shots": shots,
+                "review_file": review.get("file") if review else None}
+        if key == "needs_person":
+            item["commands"] = [
+                {"label": "To approve the look, run this in your own terminal:",
+                 "text": 'factory design approve %s --note "What I looked at"' % piece},
+                {"label": "To send the notes back to the builder, run this:",
+                 "text": "factory design fix %s" % piece}]
+        out.append(item)
+    return out
+
+
+LOOK_ABOUT = {"hierarchy": "What matters most", "spacing": "Spacing and lining up", "type": "Text sizes",
+              "colour": "Colour", "states": "Empty, error and loading", "ai_signs": "Signs of an AI-made screen"}
+
+
+def _pending_after_close(looks, board_out):
+    """(looks that wait for the owner, explorer findings the owner has not acted on)."""
+    waiting = [i for i in looks if i.get("state") in ("needs_person", "sent_back")]
+    found = [f for f in board_out.get("explorer_findings") or [] if isinstance(f, dict) and f.get("state") == "new"]
+    return waiting, found
+
+
+def _pending_line(waiting, found):
+    bits = []
+    if len(waiting) == 1:
+        bits.append("the look of %s needs you to check it" % waiting[0]["name"])
+    elif waiting:
+        bits.append("the look of %d parts needs you to check it" % len(waiting))
+    if found:
+        bits.append("the explorer found %s you have not looked at" % (
+            "1 thing" if len(found) == 1 else "%d things" % len(found)))
+    return "Finished, but %s." % ", and ".join(bits)
+
+
+def _look_action(waiting):
+    first = waiting[0]
+    title = ("Look at the pages of %s, then approve the look or send it back." % first["name"]) if len(waiting) == 1 \
+        else "Look at the pages of %s first, then approve the look or send it back (%d parts wait)." % (
+            first["name"], len(waiting))
+    return {"title": title, "commands": first.get("commands") or []}
+
+
+def _found_action(found):
+    return {"title": "Read what the explorer found." if len(found) == 1 else
+            "Read the %d things the explorer found." % len(found),
+            "say": "Show me what the explorer found in this build and help me decide on each one."}
+
+
 def _old_age_s(board_out, now_e):
     """Seconds since the build's last activity when it is not finished and nothing runs, else None."""
     build = board_out.get("build") or {}
@@ -6339,6 +6505,8 @@ def simple_board(board_out, build_dir, spans, states, now_e, era=ERA_CURRENT, ol
                    "hint": "Click a part to see what each try did.", "items": parts}
     stuck = _stuck_view(owner, plan_out, now_e)
     gaps = _closed_gaps(board_out)
+    looks = _look_items(build_dir, names)
+    pending = _pending_after_close(looks, board_out)
     # the one word for this build, and its one line for the build list
     open_items = [i for i in owner.get("items") or []]
     total, done = counts.get("total") or 0, counts.get("done") or 0
@@ -6365,6 +6533,10 @@ def simple_board(board_out, build_dir, spans, states, now_e, era=ERA_CURRENT, ol
         # closed, but a part did not finish or a gate it named was never recorded: never "Done"
         word = "needs"
         line = _closed_gap_line(*gaps)
+    elif closed and any(pending):
+        # closed, but the look waits for the owner, or the explorer found things the owner has not acted on
+        word = "needs"
+        line = _pending_line(*pending)
     elif goal_items:
         word = "needs" if goal_line or not closed else "done"
         line = goal_line or ("Everything you asked for works. The build is closed." if closed else
@@ -6440,6 +6612,19 @@ def simple_board(board_out, build_dir, spans, states, now_e, era=ERA_CURRENT, ol
             busy = "Nothing. This build is done."
         else:
             actions.append({"title": "Ask Claude what comes next.", "say": "What happens next in this build?"})
+    if not running:
+        # the look and the explorer's findings wait for the owner: one step each, first when the build is closed
+        extra = []
+        if pending[0]:
+            extra.append(_look_action(pending[0]))
+        if pending[1] and closed:
+            extra.append(_found_action(pending[1]))
+        if extra:
+            if closed and not any(gaps):
+                busy = None
+                actions = extra + [a for a in actions if a.get("say") != "Close the build."]
+            else:
+                actions = actions + extra
     rows = _activity_rows(spans, states, plan_out, goal_items, names, steps, refusals, now_e)
     if older:
         missing = OLDER_ACTIVITY
@@ -6459,7 +6644,7 @@ def simple_board(board_out, build_dir, spans, states, now_e, era=ERA_CURRENT, ol
         "older": {"label": OLDER_LABEL, "note": OLDER_NOTE} if older else None, "old": old,
         "asked": {"text": asked, "recorded": asked is not None,
                   "missing": None if asked is not None else (ASKED_DOUBT if in_doubt else ASKED_MISSING)},
-        "answer": answer, "list": listing,
+        "answer": answer, "list": listing, "looks": looks,
         "next": {"title": NEXT_TITLE, "actions": actions[:2], "later": later, "text": busy},
         "now": _now_panel(board_out, spans, states, names, steps, now_e, in_doubt),
         "stuck": stuck, "safety": {"text": SAFETY_OLDER, "tone": "none"} if older else _safety(goals),

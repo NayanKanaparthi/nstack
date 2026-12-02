@@ -841,9 +841,11 @@ def _refuse_inside(what, folders, guard):
 
 
 def for_project(cfg, build_dir, write, hosts=(), what="the project's command", listen=(), reach=(), work=None,
-                avoid=(), explored_ports=()):
+                avoid=(), explored_ports=(), read=()):
     """The Box for one project command, or None when the sandbox is off. Raises SandboxError when it is
     on and cannot be used. write: the run's own folders (its copy, HOME, TMPDIR, results).
+    read: tool folders the command runs from (the design step's Playwright and its browsers) that it may read even
+    inside the owner's personal areas (issue 21), read only.
     listen: this run's own app port (it may listen there and reach it); reach: this run's gateway ports.
     Every other port on this computer is closed to it, as is listening anywhere else (red team 6, H3, H4).
     work: the copies whose git metadata it may never write (default: each write folder that holds .git).
@@ -864,7 +866,7 @@ def for_project(cfg, build_dir, write, hosts=(), what="the project's command", l
     spare = free_ports(SPARE_PORTS, avoid)
     own = _ports(list(listen or ()) + spare)
     ports = _ports(own + list(reach or ()) + ([proxy.port] if proxy else []))
-    read_ok = personal_read_ok(conf, list(write) + list(conf["write"]), work)
+    read_ok = personal_read_ok(conf, list(write) + list(conf["write"]), work, [p for p in read or () if p])
     profile = project_profile(write, guard, conf["private"], conf["write"], ports, own, work,
                               explored_ports=explored_ports, personal=(conf["personal"], read_ok))
     why = applies(profile)

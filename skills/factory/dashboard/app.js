@@ -42,7 +42,8 @@
     replaced: 'Replaced by a later try'
   };
   var ICON = {works: '✓', broken: '✕', untested: '?', choice: '−', person: '!',
-    done: '✓', working: '•', stopped: '•', waiting: '…', needs: '!', fixing: '•', review: '…', replaced: '−'};
+    done: '✓', working: '•', stopped: '•', waiting: '…', needs: '!', fixing: '•', review: '…', replaced: '−',
+    needs_person: '!', approved: '✓', sent_back: '•', not_yet: '…'};
   var RESULT_WORD = {ok: 'Ok', failed: 'Failed', refused: 'Refused', noresult: 'No result', running: 'Running'};
   var FILTERS = [
     ['all', 'All', function () { return true; }],
@@ -581,7 +582,108 @@
     arr(l.items).forEach(function (it) { list.appendChild(l.kind === 'goals' ? thingRow(it) : partRow(it)); });
     if (!arr(l.items).length) list.appendChild(plain(h('div', 'fs-emptyrow', 'Nothing has been planned yet.')));
     add(wrap, head, list);
+    if (arr(s.looks).length) wrap.appendChild(lookBlock(s));
     return wrap;
+  }
+
+  /* ---------- the look of web parts (the design step): never a pass, the owner decides ---------- */
+  function lookBlock(s) {
+    var wrap = fx(h('div', 'fs-looks'), 'looks');
+    var head = h('div', 'fs-lhead');
+    add(head, label(h('h2', '', 'The look')), plain(h('span', 'fs-hint', 'Only you can say the look is right. Click a line to see the notes.')));
+    var list = h('div', 'fs-list');
+    arr(s.looks).forEach(function (it) { list.appendChild(lookRow(it)); });
+    add(wrap, head, list);
+    return wrap;
+  }
+
+  function lookRow(it) {
+    var open = st.look === it.id;
+    var box = fx(h('div', 'fs-item fs-k-' + (it.state === 'approved' ? 'works' : it.state === 'needs_person' ? 'person' : 'untested') +
+      (open ? ' fs-open' : '') + (open && st.lookTech ? ' fs-tech-on' : '')), 'look');
+    attr(box, 'data-look', str(it.id, ''));
+    attr(box, 'data-kind', str(it.state, ''));
+    var row = fx(btn('fs-row'), 'look-row');
+    attr(row, 'aria-expanded', open ? 'true' : 'false');
+    var mid = h('span', 'fs-mid');
+    mid.appendChild(label(fx(h('span', 'fs-what', str(it.name, '')), 'look-name')));
+    mid.appendChild(plain(fx(h('span', 'fs-why', str(it.line, '')), 'look-line')));
+    if (str(it.owner_note, '')) {
+      var w = fx(h('span', 'fs-why'), 'look-owner');
+      add(w, label(h('span', '', 'Your note: ')), exempt(fx(h('q', 'fs-owner', it.owner_note), 'look-owner-note'), 'owner-reason'));
+      mid.appendChild(w);
+    }
+    add(row, h('span', 'fs-icon', ICON[it.state] || '?'), mid,
+        label(fx(h('span', 'fs-word', str(it.word, '')), 'look-word')), h('span', 'fs-chev', '›'));
+    row.addEventListener('click', function () {
+      st.look = st.look === it.id ? '' : it.id;
+      st.lookTech = false;
+      render(true);
+    });
+    box.appendChild(row);
+    if (open) box.appendChild(lookMore(it));
+    return box;
+  }
+
+  /* Level 2 of the look: how Factory knows, and every note as a note (never a pass or a fail). */
+  function lookMore(it) {
+    var more = fx(h('div', 'fs-more'), 'look-more');
+    more.appendChild(label(h('h3', '', 'How Factory knows')));
+    var ul = h('ul', 'fs-facts');
+    arr(it.facts).forEach(function (f) { ul.appendChild(plain(fx(h('li', '', f), 'look-fact'))); });
+    more.appendChild(ul);
+    if (arr(it.review_notes).length) {
+      more.appendChild(label(h('h3', '', 'Notes from the second AI')));
+      arr(it.review_notes).forEach(function (n) {
+        var d = fx(h('div', 'fs-tline fs-lnote'), 'look-note');
+        add(d, label(h('b', '', str(n.about, 'Note') + ': ')), exempt(fx(h('span', '', str(n.text, '')), 'look-note-text'), 'review-note'));
+        more.appendChild(d);
+      });
+    }
+    if (arr(it.fix_first).length) {
+      more.appendChild(label(h('h3', '', 'What it would change first')));
+      arr(it.fix_first).forEach(function (n) {
+        more.appendChild(exempt(fx(h('div', 'fs-tline fs-lnote', n), 'look-fix'), 'review-note'));
+      });
+    }
+    if (arr(it.check_notes).length) {
+      more.appendChild(label(h('h3', '', 'Notes from the check of the main button')));
+      arr(it.check_notes).forEach(function (n) {
+        more.appendChild(exempt(fx(h('div', 'fs-tline fs-lnote', n), 'look-check-note'), 'design-check-note'));
+      });
+    }
+    var tb = label(fx(btn('fs-techbtn', st.lookTech ? 'Hide technical details ‹' : 'Show technical details ›'), 'look-tech-toggle'));
+    attr(tb, 'aria-expanded', st.lookTech ? 'true' : 'false');
+    tb.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      st.lookTech = !st.lookTech;
+      render(true);
+    });
+    more.appendChild(tb);
+    if (st.lookTech) more.appendChild(lookTech(it));
+    return more;
+  }
+
+  /* Level 3 of the look: the pictures Factory took, served only when the sealed review names them. */
+  var LOOK_SHOT = /^design\/[A-Za-z0-9._-]{1,120}\/[A-Za-z0-9._-]{1,120}\/[A-Za-z0-9._-]{1,120}\.png$/;
+  function lookTech(it) {
+    var t = deep(fx(h('div', 'fs-tech'), 'look-tech'));
+    t.appendChild(techTitle('Pictures of the pages'));
+    var shots = arr(it.shots).filter(function (x) { return LOOK_SHOT.test(str(x.file, '')); });
+    if (!shots.length) t.appendChild(plain(h('div', 'fs-tline', 'No pictures were taken.')));
+    shots.forEach(function (x) {
+      var fig = fx(h('figure', 'fs-shot'), 'look-shot');
+      var img = h('img', 'fs-shot-img');
+      img.src = '/api/look-shot?build=' + encodeURIComponent(st.selected || '') + '&file=' + encodeURIComponent(x.file);
+      img.alt = 'The page ' + str(x.page, '/');
+      attr(img, 'data-file', x.file);
+      fig.appendChild(img);
+      fig.appendChild(label(fx(h('figcaption', '', 'The page ' + str(x.page, '/')), 'look-shot-page')));
+      t.appendChild(fig);
+    });
+    t.appendChild(techLine('part: ' + str(it.id, '') + ' · review file: ' + str(it.review_file, '(none)') +
+      ' · look on the record: ' + str(it.state, '')));
+    return t;
   }
 
   /* ---------- What should I do next? ---------- */
@@ -599,6 +701,12 @@
         add(q, exempt(fx(h('span', '', '“' + a.say + '”'), 'say-words'), 'say-to-claude'), copyButton(a.say));
         body.appendChild(q);
       }
+      arr(a.commands).forEach(function (c) {
+        body.appendChild(plain(fx(h('div', 'fs-cmd-l', str(c.label, '')), 'command-label')));
+        var q = fx(h('div', 'fs-quote fs-cmd'), 'command');
+        add(q, exempt(fx(h('code', '', str(c.text, '')), 'command-words'), 'owner-command'), copyButton(str(c.text, '')));
+        body.appendChild(q);
+      });
       add(step, h('div', 'fs-num', String(i + 1)), body);
       box.appendChild(step);
     });

@@ -6,7 +6,7 @@ print, no file access. The server answers GET and HEAD, serves five fixed files,
 endpoint and the saved evidence of a build's sealed runs (as plain text, only files a sealed run names,
 only from inside that build's evidence folder), and never writes anything anywhere.
 
-Public names: api(query), evidence(query), bind(start_port, tries=20), Handler, run(...), ROUTES, NoFreePort.
+Public names: api(query), evidence(query), look_shot(query), bind(start_port, tries=20), Handler, run(...), ROUTES, NoFreePort.
 """
 import errno
 import http.server
@@ -68,6 +68,7 @@ ROUTES = {
     "/favicon.ico": ("empty", None, None),
     "/api/factory": ("api", None, JSON_TYPE),
     "/api/evidence": ("evidence", None, TEXT),
+    "/api/look-shot": ("look-shot", None, "image/png"),
 }
 # Evidence is shown as plain text in a page that may run nothing at all.
 EVIDENCE_HEADERS = (("Content-Security-Policy", "sandbox"), ("Content-Disposition", "inline"))
@@ -271,6 +272,36 @@ def evidence(query=""):
         return not_found
 
 
+def look_shot(query=""):
+    """Answer GET /api/look-shot?build=project/id&file=design/<part>/<folder>/<name>.png: a screenshot the design
+    review recorded, only when a sealed design_review line names it with the fingerprint it still has (see
+    factorylib.look_shot_bytes). It never raises."""
+    not_found = (404, TEXT, b"Not found.", ())
+    try:
+        if len(query or "") > MAX_QUERY:
+            return not_found
+        params = parse_qs(query or "", keep_blank_values=True)
+        wanted = (params.get("build") or [None])[0]
+        rel = (params.get("file") or [None])[0]
+        if not wanted or not rel or not BUILD_RE.fullmatch(wanted) or any(p in (".", "..") for p in wanted.split("/")):
+            return not_found
+        lib = _kit()
+        if lib is None:
+            return not_found
+        with _EnvScope():
+            project, build = wanted.split("/", 1)
+            build_dir = lib.runs_root(lib.home()) / project / build
+            if not (build_dir / "trace.jsonl").is_file():
+                return not_found
+            status, body = lib.look_shot_bytes(build_dir, rel)
+        if status != 200:
+            text = body if isinstance(body, str) else "Not found."
+            return status, TEXT, text.encode("utf-8"), ()
+        return 200, "image/png", body, ()
+    except Exception:
+        return not_found
+
+
 def _json_bytes(payload):
     """JSON text with no angle bracket and no ampersand: they leave as escape codes."""
     try:
@@ -352,6 +383,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return 204, None, b"", ()
         if kind == "evidence":
             return evidence(query)
+        if kind == "look-shot":
+            return look_shot(query)
         if kind == "api":
             try:
                 status, payload = api(query)

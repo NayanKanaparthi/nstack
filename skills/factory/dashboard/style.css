@@ -553,3 +553,14 @@ body::after{content:"";position:fixed;left:0;right:0;bottom:0;height:40px;z-inde
 /* The word guide never runs behind the bottom credit strip: it scrolls inside itself. */
 #view-factory .fx2-legend-box{position:fixed;top:72px;bottom:60px;right:max(24px,calc(50vw - 526px));max-height:calc(100vh - 132px);overflow-y:auto;box-sizing:border-box;height:fit-content}
 
+
+/* the look of web parts (the design step): rows like the checklist, notes as notes, pictures on Level 3 */
+.fs-looks{margin-top:22px}
+.fs-looks h2{font-size:15px;font-weight:600;color:var(--fs-soft);margin:0;letter-spacing:0}
+.fs-lnote{color:var(--fs-soft)}
+.fs-lnote b{color:var(--fs-faint);font-weight:600}
+.fs-shot{margin:8px 0 14px}
+.fs-shot-img{display:block;max-width:100%;border:1px solid rgba(255,255,255,.12);border-radius:8px;background:#fff}
+.fs-shot figcaption{margin-top:4px;color:var(--fs-faint);font-size:12px}
+.fs-cmd-l{margin:8px 0 4px;color:var(--fs-soft);font-size:13.5px}
+.fs-cmd code{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;min-width:0;overflow-wrap:anywhere}

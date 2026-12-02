@@ -557,6 +557,33 @@ def _closing_plain(spec, fields, how, cfg, notes):
     return extra
 
 
+def with_machine_rules(input_text, argv=None):
+    """The prompt with the fixed machine rules first (issue 21). A prompt sent as stream-json input (the designer's
+    one message with its screenshots, design.stream_input) keeps its shape: the rules go at the start of its first
+    text block, so the message stays one valid JSON line."""
+    roles = importlib.import_module("roles")
+    rules = roles.MACHINE_BOUNDARY_TEXT
+    words = [str(a) for a in (argv or [])]
+    streamed = any(a == "--input-format" and words[i + 1:i + 2] == ["stream-json"] for i, a in enumerate(words)) \
+        or "--input-format=stream-json" in words
+    if streamed:
+        head, sep, rest = input_text.partition("\n")
+        try:
+            message = json.loads(head)
+            blocks = message["message"]["content"]
+            first = next(b for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+        except (ValueError, KeyError, TypeError, StopIteration):
+            message = None
+        if message is not None:
+            if not str(first.get("text") or "").startswith(rules):
+                first["text"] = rules + roles.BOUNDARY_SEPARATOR + str(first.get("text") or "")
+                return json.dumps(message) + sep + rest
+            return input_text
+    if input_text.startswith(rules):
+        return input_text
+    return rules + roles.BOUNDARY_SEPARATOR + input_text
+
+
 def _execute(build, spec, finalize=None):
     """Log and run one program (SPEC 4.4). Returns the wrapper's exit code.
 
@@ -599,10 +626,8 @@ def _execute(build, spec, finalize=None):
     if kind == "agent_call" and isinstance(input_text, str):
         # issue 21: every agent prompt, on every launch path, starts with the fixed machine rules (stay in your folder,
         # find tools with which or command -v, no disk-wide searches); `run --role` already put them first
-        roles = importlib.import_module("roles")
-        if not input_text.startswith(roles.MACHINE_BOUNDARY_TEXT):
-            input_text = roles.MACHINE_BOUNDARY_TEXT + roles.BOUNDARY_SEPARATOR + input_text
-            spec["input_text"] = input_text
+        input_text = with_machine_rules(input_text, argv)
+        spec["input_text"] = input_text
     # A builder call gets its own private ports (sandbox.reserve_builder_ports, FACTORY_BUILDER_PORTS) to start the
     # app it builds and try it; only its own sandbox may listen on them or reach them. Nothing seen there is
     # evidence: Factory's own contract runs stay the only proof. Recorded on the call's start line.

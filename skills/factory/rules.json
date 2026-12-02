@@ -2083,6 +2083,61 @@
       "claims": [
         "When it does not hold, Factory records a design note on the `design_review` line, in the review file and in `factory design status`; it is never a goal failure."
       ]
+    },
+    {
+      "id": "design-look-on-the-board",
+      "status": "enforced",
+      "text": "The dashboard shows each web part's look in plain words, the reviewer's answers and the main button notes as notes (never a pass or a fail), the pictures on Level 3 served only when the sealed review names them unchanged, and one next step with the approve and fix commands to copy.",
+      "tests": [
+        "test_a_closed_build_whose_look_waits_for_the_owner_says_needs_you",
+        "test_after_the_owner_approves_it_says_you_approved_the_look_with_the_note",
+        "test_a_look_picture_is_served_only_when_the_sealed_review_names_it_unchanged"
+      ],
+      "claims": [
+        "The dashboard shows the look of each web part in plain words: \"Needs a person to check: the look\" until you approve it, then \"You approved the look\" with your note; the design reviewer's answers and the notes of the main button check appear as notes, never as a pass or a fail, with the pictures on Level 3, and \"What should I do next?\" gives one step with the commands to copy for approving the look or sending it back."
+      ]
+    },
+    {
+      "id": "closed-with-pending-needs-you",
+      "status": "enforced",
+      "text": "A closed build with a look that waits for the owner, or explorer findings the owner has not acted on, says Needs you, never Done.",
+      "tests": [
+        "test_a_closed_build_whose_look_waits_for_the_owner_says_needs_you",
+        "test_a_closed_build_with_an_explorer_finding_nobody_acted_on_says_needs_you"
+      ],
+      "claims": [
+        "A closed build whose look still waits for you, or whose explorer findings you have not acted on, says \"Needs you\", never Done."
+      ]
+    },
+    {
+      "id": "design-calls-not-tries",
+      "status": "enforced",
+      "text": "Designer and design reviewer calls are never builder tries and never change a part's state on the board.",
+      "tests": [
+        "test_design_calls_are_never_builder_tries_and_leave_a_done_part_done"
+      ],
+      "claims": [
+        "The designer's and the design reviewer's calls show under their part as \"Design brief\" and \"Design review\", never as tries of the builder, and never change the part's state."
+      ]
+    },
+    {
+      "id": "design-with-the-other-rules",
+      "status": "enforced",
+      "text": "The design step keeps the machine rules in its stream-json prompt, may read its Playwright tools under the personal-folder denies, opens the owner's usage question, can be named by owner decisions, gets the owner's saved request, and never merges the brief or replaces the owner's DESIGN.md.",
+      "tests": [
+        "test_a_stream_json_prompt_stays_valid_and_carries_the_machine_rules",
+        "test_the_screenshot_sandbox_may_read_the_playwright_tools_it_runs",
+        "test_a_project_sandbox_given_tool_folders_may_read_them_inside_the_personal_areas",
+        "test_the_design_step_gives_its_screenshot_sandbox_the_tool_folders",
+        "test_a_design_reviewer_stopped_by_a_usage_limit_opens_the_owner_s_question",
+        "test_the_owner_s_words_can_name_the_designer_and_the_design_reviewer",
+        "test_the_designer_gets_the_words_factory_saved_from_the_owner",
+        "test_the_brief_beside_the_owner_s_design_file_is_not_merged_and_the_file_is_kept",
+        "test_control_a_change_to_the_owner_s_design_file_is_refused"
+      ],
+      "claims": [
+        "The design step follows the kit's other rules: the designer's message carries the fixed machine rules inside its one stream-json message, the screenshot sandbox may read the Playwright tools it runs even inside your personal folders, a design reviewer stopped by a usage limit opens your usage question, your decisions can name the designer and the design reviewer, the designer gets the request `factory new --request` saved, and the brief beside your own `DESIGN.md` is never merged while a change to your `DESIGN.md` is refused."
+      ]
     }
   ]
 }

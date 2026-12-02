@@ -311,5 +311,25 @@ class ExplorerUsageLimitIsTheOwnersQuestion(unittest.TestCase):
         self.assertEqual([l["stop_reason"] for l in closing], ["usage_limit"])
 
 
+class MachineRulesInStreamInput(unittest.TestCase):
+    """The designer's prompt goes in as one stream-json message (design.stream_input): the machine rules must sit
+    inside its text block, and the message must stay one valid JSON line."""
+
+    def test_a_stream_json_prompt_stays_valid_and_carries_the_machine_rules(self):
+        import agents
+        import design
+        argv = ["claude", "-p", "--input-format", "stream-json"]
+        message = design.stream_input("Write the brief.", [])
+        out = agents.with_machine_rules(message, argv)
+        first = json.loads(out.splitlines()[0])
+        self.assertTrue(first["message"]["content"][0]["text"].startswith(roles.MACHINE_BOUNDARY_TEXT))
+        self.assertIn("Write the brief.", first["message"]["content"][0]["text"])
+        # already there: unchanged
+        ready = design.stream_input(roles.MACHINE_BOUNDARY_TEXT + roles.BOUNDARY_SEPARATOR + "Write it.", [])
+        self.assertEqual(agents.with_machine_rules(ready, argv), ready)
+        # a plain prompt still gets them in front (the control)
+        self.assertTrue(agents.with_machine_rules("Do it.", ["claude", "-p"]).startswith(roles.MACHINE_BOUNDARY_TEXT))
+
+
 if __name__ == "__main__":
     unittest.main()

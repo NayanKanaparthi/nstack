@@ -428,12 +428,11 @@ def designer_prompt(name, purpose, criteria, look, server, owner=None, plan=None
 
 
 def owner_words(build_dir):
-    """The owner's own words for the build: the latest sealed owner_request line, else the build's title."""
-    for line in reversed(lib._trusted_lines(build_dir)):
-        if line.get("kind") == "owner_request":
-            for key in ("text", "request", "words", "asked"):
-                if isinstance(line.get(key), str) and line[key].strip():
-                    return line[key].strip()
+    """The owner's own words for the build: the sealed owner_request line `factory new --request` saved (fv4-int's
+    steps.py reads the same line for factory status and the board; the first words stand), else the build's title."""
+    asked = __import__("steps").owner_request_of(lib._trusted_lines(build_dir))
+    if isinstance(asked, str) and asked.strip():
+        return asked.strip()
     try:
         info = json.loads((Path(build_dir) / "build.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1024,6 +1023,35 @@ def shot_env(home, tmp, extra=None):
 CHECK_SCRIPT = SCRIPT_DIR / "design_check.js"
 
 
+def tool_read_paths(cfg):
+    """The folders of the Playwright tools the screenshot sandbox runs (the screenshot command, the main action
+    check's node and Playwright package, the browsers), which it may read even inside the owner's personal areas
+    (issue 21, sandbox.for_project read=). Read only; nothing here searches the disk."""
+    conf = settings(cfg)
+    out = []
+
+    def add(path):
+        if isinstance(path, str) and path.strip() and path not in out:
+            out.append(path)
+
+    add(conf.get("playwright_module"))
+    add(os.environ.get("FACTORY_PLAYWRIGHT_MODULE"))
+    add(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or os.path.join(os.path.expanduser("~"), "Library", "Caches",
+                                                                   "ms-playwright"))
+    programs = [conf.get("node") or shutil.which("node")]
+    cmd = conf.get("screenshot_cmd") or DEFAULT_SCREENSHOT_CMD
+    if isinstance(cmd, list) and cmd and isinstance(cmd[0], str):
+        programs.append(cmd[0] if os.sep in cmd[0] else shutil.which(cmd[0]))
+    for program in programs:
+        if isinstance(program, str) and program:
+            add(os.path.dirname(program))
+            real = os.path.realpath(program)
+            add(os.path.dirname(real))
+            if os.path.basename(os.path.dirname(real)) == "bin":
+                add(os.path.dirname(os.path.dirname(real)))  # a Python or Node install: its lib folder beside bin
+    return out
+
+
 def _python_playwright_driver():
     """The Node runtime and playwright package bundled with Python's Playwright (the `playwright` command), if any."""
     found = shutil.which("playwright")
@@ -1213,7 +1241,8 @@ def take_screenshots(cfg, build_dir, copy, subject, pages, out_dir, port=None, c
             return {"port": port, "shots": shots, "problems": problems, "sandboxed": bool(boxes)}
         shot_box = sandbox.for_project(cfg, build_dir, [str(folders["shot-home"]), str(folders["shot-tmp"]),
                                                         str(folders["shots"])],
-                                       what="the screenshots for the design review", reach=[port], work=[])
+                                       what="the screenshots for the design review", reach=[port], work=[],
+                                       read=tool_read_paths(cfg))
         if shot_box is not None:
             boxes.append(shot_box)
         cmd = settings(cfg).get("screenshot_cmd") or DEFAULT_SCREENSHOT_CMD

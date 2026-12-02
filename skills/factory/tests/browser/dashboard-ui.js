@@ -1321,6 +1321,135 @@ async function honestCases(browser, temp) {
   });
 }
 
+/* ---------- the look of web parts and the explorer's findings (the design step) ---------- */
+async function lookCases(browser, temp) {
+  const home = path.join(temp, 'look-home');
+  const made = runSync('/usr/bin/python3', ['-I', OLDER_FIXTURE, home, 'look'], null, 60000);
+  if (made.status !== 0) fail(`look fixture generation failed: ${made.stdout}${made.stderr}`);
+  const open = (suffix) => openState(browser, home, 'look', {seen: true, now: '2026-06-02T18:00:00Z', path: suffix});
+  const LOOK_LINE = 'Finished, but the look of Show totals with tax needs you to check it, and the explorer found 1 thing you have not looked at.';
+
+  await test('T-DB-120', async () => {
+    // A closed build whose look waits for the owner, with an explorer finding nobody acted on: Needs you, not Done.
+    const list = await open('/?view=builds'); await settleData(list.page);
+    equal(await list.page.locator('[data-fx=builds-count]').innerText(), '1 build needs you. 1 is done.');
+    const row = list.page.locator('[data-fx=build-row][data-build="shop/look"]');
+    equal(await row.locator('[data-fx=build-word]').innerText(), 'Needs you');
+    equal(await row.locator('[data-fx=build-row-line]').innerText(), LOOK_LINE);
+    equal(await list.page.locator('[data-fx=build-row][data-build="shop/look-ok"] [data-fx=build-word]').innerText(), 'Done');
+    await settleMotion(list.page);
+    await list.page.screenshot({path: shot('T-DB-120-look-build-list.png'), fullPage: true});
+    await finishGuards(list);
+    await cleanupState(list);
+
+    const state = await open('/?build=shop/look'); await settleData(state.page);
+    equal(await state.page.locator('[data-fx=build-word]').innerText(), 'Needs you');
+    const look = state.page.locator('[data-fx=look][data-look="D"]');
+    equal(await look.count(), 1);
+    equal(await look.getAttribute('data-kind'), 'needs_person');
+    equal(await look.locator('[data-fx=look-name]').innerText(), 'Show totals with tax');
+    equal(await look.locator('[data-fx=look-line]').innerText(), 'Needs a person to check: the look');
+    equal(await look.locator('[data-fx=look-word]').innerText(), 'Needs a person to check');
+    // What should I do next: one step with the two commands to copy, the look first
+    equal(await state.page.locator('[data-fx=next-title]').allInnerTexts(),
+      ['Look at the pages of Show totals with tax, then approve the look or send it back.', 'Read what the explorer found.']);
+    equal(await state.page.locator('[data-fx=next-step]').first().locator('[data-fx=command-words]').allInnerTexts(),
+      ['factory design approve D --note "What I looked at"', 'factory design fix D']);
+    equal(await state.page.locator('[data-fx=next-step]').first().locator('[data-fx=command-words]').first().getAttribute('data-exempt-kind'), 'owner-command');
+    equal(await state.page.locator('[data-fx=next-step]').first().locator('[data-fx=copy]').count(), 2);
+    equal(await state.page.locator('[data-fx=next-text]').count(), 0);
+    const text = await state.page.locator('.fx2-data').innerText();
+    check(!text.includes('Nothing is left to do') && !text.includes('This build is done'), 'the page still says the build is done');
+    check(!/\bpass(ed)?\b/i.test(text.replace(/never a pass or a fail/gi, '')), 'the look is shown as a pass or a fail');
+    equal(await unmarkedText(state.page), [], 'unmarked text');
+    for (const line of await levelOneTwoStrings(state.page)) check(!LEVEL3_WORDS.test(line), `Level 3 word on the first screen: ${line}`);
+    await settleMotion(state.page);
+    await state.page.screenshot({path: shot('T-DB-120-look-needs-you.png'), fullPage: true});
+    await finishGuards(state);
+    await cleanupState(state);
+  });
+
+  await test('T-DB-121', async () => {
+    // Level 2: the notes are notes, never a pass or a fail; Level 3: the pictures Factory took, loaded from the record.
+    const state = await open('/?build=shop/look'); await settleData(state.page);
+    const look = state.page.locator('[data-fx=look][data-look="D"]');
+    await look.locator('[data-fx=look-row]').click();
+    equal(await look.locator('[data-fx=look-fact]').allInnerTexts(), [
+      "Factory took 2 pictures of this part's pages and showed them to a second AI that only looks at how pages look.",
+      'What it says are notes for you, never a pass or a fail.',
+      'Factory also checked the main button with plain code. It left notes for you.']);
+    equal(await look.locator('[data-fx=look-note]').count(), 6);
+    equal(await look.locator('[data-fx=look-note-text]').first().getAttribute('data-exempt-kind'), 'review-note');
+    equal(await look.locator('[data-fx=look-check-note]').allInnerTexts(),
+      ['The main button Add to basket has text contrast 3.1 to 1 on one page, under 4.5 to 1.']);
+    equal(await look.locator('[data-fx=look-fix]').allInnerTexts(), ['Line the totals box up with the list.']);
+    equal(await look.locator('[data-fx=look-tech]').count(), 0);
+    for (const line of await levelOneTwoStrings(state.page)) check(!LEVEL3_WORDS.test(line), `Level 3 word on Level 2: ${line}`);
+    await settleMotion(state.page);
+    await state.page.screenshot({path: shot('T-DB-121-look-notes.png'), fullPage: true});
+    await look.locator('[data-fx=look-tech-toggle]').click();
+    const tech = look.locator('[data-fx=look-tech]');
+    equal(await tech.getAttribute('data-deep'), '1');
+    equal(await tech.locator('[data-fx=look-shot-page]').allInnerTexts(), ['The page /', 'The page /?empty=1']);
+    const imgs = tech.locator('img');
+    equal(await imgs.count(), 2);
+    for (const img of await imgs.all()) {
+      await img.evaluate((n) => n.complete ? null : new Promise((r) => { n.onload = r; n.onerror = r; }));
+      equal(await img.evaluate((n) => [n.naturalWidth, n.naturalHeight]), [160, 100]);
+    }
+    equal(await unmarkedText(state.page), [], 'unmarked text');
+    await settleMotion(state.page);
+    await state.page.screenshot({path: shot('T-DB-121-look-pictures.png'), fullPage: true});
+    await finishGuards(state);
+    await cleanupState(state);
+  });
+
+  await test('T-DB-122', async () => {
+    // After the owner approves: "You approved the look" with the owner's note, and the build is Done.
+    const state = await open('/?build=shop/look-ok'); await settleData(state.page);
+    equal(await state.page.locator('[data-fx=build-word]').innerText(), 'Done');
+    const look = state.page.locator('[data-fx=look][data-look="D"]');
+    equal(await look.getAttribute('data-kind'), 'approved');
+    equal(await look.locator('[data-fx=look-line]').innerText(), 'You approved the look');
+    equal(await look.locator('[data-fx=look-word]').innerText(), 'You approved');
+    equal(await look.locator('[data-fx=look-owner-note]').innerText(), 'I looked at both pages; the totals box is fine for now.');
+    equal(await look.locator('[data-fx=look-owner-note]').getAttribute('data-exempt-kind'), 'owner-reason');
+    equal(await state.page.locator('[data-fx=command]').count(), 0);
+    // every marked string of both builds passes the kit's own plain-words check
+    const dump = [];
+    await collectMarked(state.page, 'look-ok', dump, 'shop/look-ok');
+    await look.locator('[data-fx=look-row]').click();
+    await collectMarked(state.page, 'look-ok:notes', dump, 'shop/look-ok');
+    await settleMotion(state.page);
+    await state.page.screenshot({path: shot('T-DB-122-look-approved.png'), fullPage: true});
+    await finishGuards(state);
+    await cleanupState(state);
+    const other = await open('/?build=shop/look'); await settleData(other.page);
+    await collectMarked(other.page, 'look', dump, 'shop/look');
+    await other.page.locator('[data-fx=look][data-look="D"] [data-fx=look-row]').click();
+    await other.page.locator('[data-fx=look-tech-toggle]').click();
+    await collectMarked(other.page, 'look:tech', dump, 'shop/look');
+    await finishGuards(other);
+    await cleanupState(other);
+    const file = path.join(EVIDENCE, 'dashboard-text-look.json');
+    fs.writeFileSync(file, `${JSON.stringify(dump, null, 2)}\n`);
+    const checker = [
+      'import importlib.util, json, sys',
+      'spec = importlib.util.spec_from_file_location("fl", sys.argv[1]); lib = importlib.util.module_from_spec(spec); spec.loader.exec_module(lib)',
+      'bad = []',
+      'for item in json.load(open(sys.argv[2])):',
+      '    found = (lib.plain_check if item["kind"] == "plain" else lib.plain_label_check)(item["text"])',
+      '    if found: bad.append([item, found])',
+      'print(json.dumps(bad))'].join('\n');
+    const result = runSync('/usr/bin/python3', ['-I', '-c', checker, FACTORYLIB, file], {PYTHONDONTWRITEBYTECODE: '1'}, 60000);
+    equal(result.status, 0, result.stderr);
+    equal(JSON.parse(result.stdout), [], 'strings that fail the plain-words check');
+    check(dump.length >= 30, `too few strings collected: ${dump.length}`);
+    dump.forEach((item) => check(!/—/.test(item.text), `bad word in ${item.text}`));
+    dump.filter((item) => !item.deep).forEach((item) => check(!LEVEL3_WORDS.test(item.text), `Level 3 word on Level 1 or 2: ${item.text}`));
+  });
+}
+
 async function main() {
   let version;
   try { version = require('playwright/package.json').version; }
@@ -1348,6 +1477,7 @@ async function main() {
     await simpleCases(browser, home);
     await olderCases(browser, temp);
     await honestCases(browser, temp);
+    await lookCases(browser, temp);
   } finally {
     for (const server of Array.from(liveServers)) await stopServer(server);
     await browser.close();

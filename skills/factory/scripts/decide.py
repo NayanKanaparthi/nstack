@@ -52,6 +52,8 @@ ROLE_WORDS = {
     "summaries": ("summaries", "summary writer", "summary writers"),
     "researcher": ("researcher", "researchers"),
     "explorer": ("explorer", "explorers"),
+    "designer": ("designer", "designers"),
+    "design-reviewer": ("design reviewer", "design reviewers", "design review"),
 }
 ALL_ROLES_WORDS = ("every role", "all roles", "all the roles", "every agent", "all agents", "all the agents")
 
