@@ -1639,9 +1639,9 @@ BLOCKS = (
     "Agents reach the internet only through Factory's agent proxy, which refuses this computer's own addresses and "
     "private, link-local and loopback ones, also when it goes on through a proxy you list. On this computer they "
     "reach only a local model server and ports you allow, so a run's secret is no use to them.",
-    "Project commands can listen only on their own app's ports; agents cannot listen on any network port, except "
-    "that a builder may start the app it builds on its own private ports (FACTORY_BUILDER_PORTS), which no other "
-    "agent, project command or run can reach. Factory stops what it started when its call ends.",
+    "Project commands can listen only on their own app's ports. Agents cannot listen on any network port, except "
+    "that a builder may start the app it builds on its own private ports, which no other agent, project command or "
+    "run can reach. Factory stops what it started when its call ends.",
     "Project commands and agents cannot start background jobs, run AppleScript, send Apple events or open other "
     "apps. They cannot use the clipboard or Spotlight, or reach your ssh-agent, gpg-agent or Docker; project code "
     "cannot ask your keychain.",
