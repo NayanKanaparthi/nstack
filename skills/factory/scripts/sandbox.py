@@ -44,9 +44,12 @@ What an agent's profile does:
     stops KERN_PROCARGS2, so what keeps an agent away is that the port is closed to it), never a socket in the
     owner's home folder, and no listening on any network port, except that a builder call (BUILDER_ACTORS) gets its
     own private ports (FACTORY_BUILDER_PORTS, picked free at launch from BUILDER_PORT_FIRST to BUILDER_PORT_LAST,
-    held in the Factory home and written on the call's line): it may listen on them and reach them, to start the app
-    it builds and try it, and no other agent, project command or contract run may reach or listen on them; what it
-    started is stopped by process id when the call ends (stop_builder_leftovers), and nothing seen there is evidence;
+    held in one per-user, machine-wide port book (ports_dir), whichever Factory home started it, and written on the
+    call's line): it may listen on them and reach them, to start the app it builds and try it, and no other agent,
+    project command or contract run may reach or listen on them; what it started is stopped by process id when the
+    call ends (stop_builder_leftovers: its process group, and what works in, holds a file in or holds a port of its
+    copy, temporary folder and ports), a port something still holds is kept reserved, and nothing seen there is
+    evidence;
   - the same helpers closed, except the keychain service for a program that signs in with it (claude) or
     checks certificates with it (codex);
   - a scrubbed environment (agent_env, red team 6, H5);
@@ -147,8 +150,8 @@ AGENT_SOCKETS_RX = (r"^/private/tmp/com\.apple\.launchd\.[^/]+/Listeners$", r"/S
 # that starts its own small server uses one of them; it cannot listen on any other port.
 SPARE_PORTS = 3
 # A builder's private ports (FACTORY_BUILDER_PORTS): each builder call gets BUILDER_PORT_COUNT ports of its own,
-# picked free at launch from this range and held in the Factory home (reserve_builder_ports), so it can start the
-# app it is building and try it. Only that builder's profile may listen on them or reach them. The range lies below
+# picked free at launch from this range and held in the machine-wide port book (reserve_builder_ports), so it can
+# start the app it is building and try it. Only that builder's profile may listen on them or reach them. The range lies below
 # the ports the system hands out (49152 and up), where every contract run's app, spare ports, gateway and proxy
 # live, so a run port and a builder port never overlap; every other profile drops this whole range from what it
 # may reach or listen on (project_profile, agent_profile), and `sandbox.agent_ports` may not name one.
@@ -346,6 +349,10 @@ def guarded(cfg, build_dir=None, factory_home=None):
         homes.append(Path(chosen) if chosen else Path(owner_home()) / ".factory")
     for item in homes + [build_dir]:
         if item:
+            found.append(real(item))
+    # the builders' machine-wide port book (ports_dir), wherever it is
+    for item in ports_dir_candidates():
+        if os.path.isdir(str(item)):
             found.append(real(item))
     services = (cfg or {}).get("services") if isinstance(cfg, dict) else None
     for entry in (services or {}).values() if isinstance(services, dict) else []:
@@ -847,8 +854,65 @@ def for_agent(cfg, build_dir, folder, tmp, program, what="the agent", builder_po
 # a builder's private ports and what it leaves running
 # ---------------------------------------------------------------------------
 
-BUILDER_PORTS_FILE = ".builder-ports.json"
-BUILDER_PORTS_LOCK = ".builder-ports.lock"
+BUILDER_PORTS_FILE = "builder-ports.json"
+BUILDER_PORTS_LOCK = "builder-ports.lock"
+# Where the builders' port book and its lock live: one per-user, machine-wide folder, the same whichever Factory home
+# starts a builder, so two Factory homes never hand out the same private port (red team 12, M2). Tests point it at a
+# folder of their own with FACTORY_PORTS_DIR; nothing else sets it.
+PORTS_DIR_ENV = "FACTORY_PORTS_DIR"
+
+
+def _private_folder_problem(folder):
+    """None when `folder` is (or was made) a real folder of this user with mode 700, else the plain reason."""
+    import stat as _stat
+    try:
+        os.makedirs(str(folder.parent), mode=0o700, exist_ok=True)
+        try:
+            os.mkdir(str(folder), 0o700)
+        except FileExistsError:
+            pass
+        found = os.lstat(str(folder))
+    except OSError as exc:
+        return "%s could not be made (%s)" % (folder, exc.strerror or exc)
+    if _stat.S_ISLNK(found.st_mode) or not _stat.S_ISDIR(found.st_mode):
+        return "%s is not a plain folder" % folder
+    if found.st_uid != os.getuid():
+        return "%s belongs to another user" % folder
+    if _stat.S_IMODE(found.st_mode) != 0o700:
+        try:
+            os.chmod(str(folder), 0o700)
+        except OSError as exc:
+            return "%s could not be made private (%s)" % (folder, exc.strerror or exc)
+    return None
+
+
+def ports_dir_candidates():
+    """Where ports_dir() looks, in order: FACTORY_PORTS_DIR when set (tests), else on macOS
+    ~/Library/Application Support/factory/ports, then factory-ports-<uid> in the system's temporary folder."""
+    chosen = os.environ.get(PORTS_DIR_ENV)
+    if chosen:
+        return [Path(chosen)]
+    out = []
+    if sys.platform == "darwin":
+        out.append(Path(owner_home()) / "Library" / "Application Support" / "factory" / "ports")
+    base = "/tmp" if os.path.isdir("/tmp") else __import__("tempfile").gettempdir()
+    out.append(Path(base) / ("factory-ports-%d" % os.getuid()))
+    return out
+
+
+def ports_dir():
+    """The one per-user, machine-wide folder that holds the builders' port book and its lock (mode 700): on macOS
+    ~/Library/Application Support/factory/ports, else (or when that cannot be made) factory-ports-<uid> in the
+    system's temporary folder. Never inside a Factory home, so every Factory home of this user shares it. Raises
+    SandboxError when no such folder can be made."""
+    problems = []
+    for folder in ports_dir_candidates():
+        why = _private_folder_problem(folder)
+        if why is None:
+            return folder
+        problems.append(why)
+    raise SandboxError(refusal("the builder", "Factory has no private folder for the builders' port book: %s"
+                               % "; ".join(problems)))
 
 
 def _port_is_free(port):
@@ -898,31 +962,59 @@ def _read_port_book(path):
 
 
 def _write_port_book(path, book):
-    temp = "%s.%d.tmp" % (path, os.getpid())
-    with open(temp, "w", encoding="utf-8") as handle:
+    temp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump(book, handle, sort_keys=True)
         handle.write("\n")
     os.replace(temp, str(path))
 
 
+class _PortBook(object):
+    """The builders' port book, read and written under its lock (flock) in ports_dir()."""
+
+    def __enter__(self):
+        import fcntl
+        self.folder = ports_dir()
+        self.path = self.folder / BUILDER_PORTS_FILE
+        fd = os.open(str(self.folder / BUILDER_PORTS_LOCK),
+                     os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        self.lock = os.fdopen(fd, "a")
+        fcntl.flock(self.lock, fcntl.LOCK_EX)
+        self.book = _read_port_book(self.path)
+        return self
+
+    def save(self):
+        _write_port_book(self.path, self.book)
+
+    def __exit__(self, *_exc):
+        self.lock.close()  # closing the file gives the lock back
+        return False
+
+
 def reserve_builder_ports(state_dir, call, count=BUILDER_PORT_COUNT, holder=None, avoid=()):
-    """`count` private ports for one builder call, held in the Factory home (`state_dir`, the runs folder no agent or
-    project command can write) under a lock, so two builder calls, on this build or another, never get the same
-    port. Each is free on this computer right now (_port_is_free), inside BUILDER_PORT_FIRST to BUILDER_PORT_LAST,
-    never a port an agent may reach anyway (agent_ports, a local model server) nor one in `avoid`. A port held by a
-    Factory process that has ended is taken back. A port given back is not handed out again for
-    BUILDER_PORT_REST_S while others are free. Raises SandboxError when not enough are free."""
-    import fcntl
+    """`count` private ports for one builder call, held under a lock in the one per-user, machine-wide port book
+    (ports_dir(), never in a Factory home: red team 12, M2), so two builder calls, of this build, another build or
+    another Factory home, never get the same port. `state_dir` (the Factory home's runs folder) is only written on
+    the entry. Each port is free on this computer right now (_port_is_free), inside BUILDER_PORT_FIRST to
+    BUILDER_PORT_LAST, never a port an agent may reach anyway (agent_ports, a local model server) nor one in `avoid`.
+    A port held by a Factory process that has ended is taken back, except a port kept because something still held
+    it when its call ended (release_builder_ports): that one is taken back only once lsof finds nothing on it. A
+    port given back is not handed out again for BUILDER_PORT_REST_S while others are free. Raises SandboxError when
+    not enough are free."""
     import time as _time
-    folder = Path(state_dir)
-    folder.mkdir(parents=True, exist_ok=True)
     holder = os.getpid() if holder is None else holder
-    with open(str(folder / BUILDER_PORTS_LOCK), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        book = _read_port_book(folder / BUILDER_PORTS_FILE)
+    with _PortBook() as store:
+        book = store.book
         now = _time.time()
         for key in list(book["held"]):
             entry = book["held"][key]
+            if isinstance(entry, dict) and entry.get("kept") and str(key).isdigit():
+                holders, problem = port_holders(int(key))
+                if problem is None and not holders:
+                    book["held"].pop(key)
+                    book["released"][key] = now
+                continue
             if not (isinstance(entry, dict) and _holder_alive(entry.get("pid"))):
                 book["held"].pop(key)
                 book["released"][key] = now
@@ -948,31 +1040,73 @@ def reserve_builder_ports(state_dir, call, count=BUILDER_PORT_COUNT, holder=None
                                        "between %d and %d" % (len(found), count, BUILDER_PORT_FIRST,
                                                               BUILDER_PORT_LAST)))
         for port in found:
-            book["held"][str(port)] = {"pid": holder, "call": str(call)[:200], "since": now}
+            book["held"][str(port)] = {"pid": holder, "call": str(call)[:200], "since": now,
+                                       "home": str(state_dir)[:400] if state_dir else None}
             book["released"].pop(str(port), None)
-        _write_port_book(folder / BUILDER_PORTS_FILE, book)
+        store.save()
     return sorted(found)
 
 
-def release_builder_ports(state_dir, ports):
-    """Give back a builder call's private ports (they rest for BUILDER_PORT_REST_S before anyone gets them again)."""
-    import fcntl
+def release_builder_ports(state_dir, ports, kept=None, call=None):
+    """Give back a builder call's private ports (they rest for BUILDER_PORT_REST_S before anyone gets them again),
+    except the ports in `kept` ({port: plain reason}): something still holds them, so they stay reserved with the
+    reason written on their entry, and only reserve_builder_ports (once lsof finds nothing on them) or the merge
+    guard (agents.builder_leftover_problem) gives them back. With `call`, only that call's entries are touched.
+    `state_dir` is not used: the book is machine-wide (ports_dir())."""
     import time as _time
-    folder = Path(state_dir)
-    if not ports or not folder.is_dir():
+    if not ports:
         return
-    with open(str(folder / BUILDER_PORTS_LOCK), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        book = _read_port_book(folder / BUILDER_PORTS_FILE)
+    kept = dict(kept or {})
+    with _PortBook() as store:
+        book = store.book
         now = _time.time()
         for port in ports:
-            if book["held"].pop(str(port), None) is not None:
+            entry = book["held"].get(str(port))
+            if entry is None or (call is not None and isinstance(entry, dict)
+                                 and entry.get("call") != str(call)[:200]):
+                continue
+            if port in kept:
+                entry = dict(entry) if isinstance(entry, dict) else {}
+                entry.update({"kept": str(kept[port])[:400], "kept_at": now})
+                book["held"][str(port)] = entry
+            else:
+                book["held"].pop(str(port), None)
                 book["released"][str(port)] = now
-        _write_port_book(folder / BUILDER_PORTS_FILE, book)
+        store.save()
+
+
+def kept_builder_ports(call):
+    """{port: reason} of the ports still kept for builder call `call` (release_builder_ports with `kept`)."""
+    with _PortBook() as store:
+        return {int(k): v.get("kept") for k, v in store.book["held"].items()
+                if str(k).isdigit() and isinstance(v, dict) and v.get("kept") and v.get("call") == str(call)[:200]}
 
 
 LSOF = "/usr/sbin/lsof"
 LEFTOVER_ROUNDS = 8
+
+
+def _lsof_pids(args, timeout=120):
+    """(sorted process ids, None) that `lsof -n -P -w -t <args>` lists, or (None, the plain reason it failed).
+    lsof ends with 1 when it finds nothing."""
+    if not os.access(LSOF, os.X_OK):
+        return None, "%s is missing on this computer" % LSOF
+    try:
+        done = subprocess.run([LSOF, "-n", "-P", "-w", "-t"] + list(args), capture_output=True, text=True,
+                              timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return None, "lsof %s ran past %d seconds" % (" ".join(args), timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, "lsof could not be run (%s)" % exc
+    if done.returncode not in (0, 1):
+        return None, "lsof %s said: exit %d" % (" ".join(args), done.returncode)
+    return sorted(set(int(x) for x in (done.stdout or "").split() if x.isdigit())), None
+
+
+def port_holders(port):
+    """(process ids listening on or connected to `port` on this computer, TCP or UDP, or None, problem):
+    `lsof -t -i TCP:<port> -i UDP:<port>`, by process id."""
+    return _lsof_pids(["-i", "TCP:%d" % int(port), "-i", "UDP:%d" % int(port)], timeout=60)
 
 
 def _sandboxed(pid):
@@ -1032,15 +1166,16 @@ def working_in(folders):
 
 
 def _started_since(pids, since):
-    """The process ids among `pids` whose process started at or after `since` (seconds; `ps -o lstart`)."""
+    """(the process ids among `pids` whose process started at or after `since` (seconds; `ps -o lstart`), None),
+    or ([], the plain reason ps could not tell)."""
     import time as _time
     if not pids:
-        return []
+        return [], None
     try:
         done = subprocess.run(["/bin/ps", "-o", "pid=,lstart=", "-p", ",".join(str(p) for p in pids)],
                               capture_output=True, text=True, timeout=30, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
-    except (OSError, subprocess.SubprocessError):
-        return []
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], "ps could not be run (%s)" % exc
     out = []
     for line in (done.stdout or "").splitlines():
         parts = line.split(None, 1)
@@ -1052,35 +1187,61 @@ def _started_since(pids, since):
             continue
         if began >= since - 1:
             out.append(int(parts[0]))
-    return sorted(out)
+    return sorted(out), None
 
 
-def stop_builder_leftovers(pgid, folders, since, sandboxed_only=True):
+def _leftover_scan(folders, ports):
+    """(every process id found, problem): in one lsof run, every process working in or with a file open in one of
+    `folders` (`+D <folder>`, limited to each folder, its working folder included) or listening on or connected to
+    one of `ports` (`-i TCP:<port> -i UDP:<port>` for each port). lsof lists a process that matches any of them."""
+    args = []
+    for folder in folders:
+        if folder and os.path.isdir(real(folder)):
+            args += ["+D", real(folder)]
+    for port in ports:
+        args += ["-i", "TCP:%d" % int(port), "-i", "UDP:%d" % int(port)]
+    if not args:
+        return set(), None
+    pids, problem = _lsof_pids(args)
+    return set(pids or []), problem
+
+
+def stop_builder_leftovers(pgid, folders, since, sandboxed_only=True, ports=()):
     """Stop (SIGKILL, by process id, never by name) what a builder call left running when it ended: its whole
-    process group, then every process of this user whose working folder is inside the builder's copy or its
-    temporary folder (`folders`), that started after the call did and (with the sandbox on) runs inside a
-    sandbox, so the owner's own programs are never touched. Looked for again until none is found.
-    Returns {"group", "found" [process ids], "left" [process ids still there], "problem", "how"}."""
+    process group, then (red team 12, M1) every process of this user that works in the builder's copy or its
+    temporary folder (`folders`) or has a file open in them (`lsof -t +D`, limited to those folders), or listens on
+    or is connected to one of its private ports (`ports`, `lsof -t -i TCP:<port>`), that started after the call did
+    (`since`) and (with the sandbox on) runs inside a sandbox, so the owner's own programs are never touched; a
+    process that leaves its group with setsid and changes its working folder is found by the files it holds or the
+    port it holds. Looked for again until none is found, then each port anything still holds is checked on its
+    own: a port anything still holds (or that lsof could not check) is in "kept" with the reason, and must not be
+    given back. Returns {"group", "found" [process ids], "left" [process ids still there], "problem",
+    "kept" {port: reason}, "clean", "how"}."""
     import signal as _signal
     import time as _time
-    out = {"group": pgid, "found": [], "left": [], "problem": None,
-           "how": "its process group, then lsof for processes working in its copy or temporary folder"}
+    ports = [p for p in _ports(ports) if in_builder_range(p)]
+    folders = [f for f in folders if f]
+    out = {"group": pgid, "found": [], "left": [], "problem": None, "kept": {}, "clean": False,
+           "how": "its process group, then lsof for processes working in or holding a file in its copy or temporary "
+                  "folder, or holding one of its private ports"}
     if isinstance(pgid, int) and pgid > 1:
         try:
             os.killpg(pgid, _signal.SIGKILL)
         except OSError:
             pass
     keep = _ancestors()
+
+    def leftovers():
+        found, problem = _leftover_scan(folders, ports)
+        found = sorted(p for p in found if p not in keep)
+        pids, why = _started_since(found, since)
+        problem = "; ".join(x for x in (problem, why) if x) or None
+        return [p for p in pids if not sandboxed_only or _sandboxed(p) is not False], problem, found
+
+    pids, problem, everyone = leftovers()
     for _round in range(LEFTOVER_ROUNDS):
-        pids, problem = working_in(folders)
-        if pids is None:
-            out["problem"] = problem
-            return out
-        pids = [p for p in _started_since([p for p in pids if p not in keep], since)
-                if not sandboxed_only or _sandboxed(p) is not False]
-        out["left"] = pids
         if not pids:
-            return out
+            break
         for pid in pids:
             if pid not in out["found"]:
                 out["found"].append(pid)
@@ -1089,6 +1250,21 @@ def stop_builder_leftovers(pgid, folders, since, sandboxed_only=True):
             except OSError:
                 pass
         _time.sleep(0.2)
+        pids, problem, everyone = leftovers()
+    out["left"], out["problem"] = pids, problem
+    if problem:
+        for port in ports:
+            out["kept"][port] = "Factory could not check what holds it (%s)" % problem
+    elif everyone:
+        # something is still there (an older process, one the stop did not reach): which ports does it hold?
+        for port in ports:
+            holders, why = port_holders(port)
+            holders = [p for p in holders or [] if p not in keep]
+            if why:
+                out["kept"][port] = "Factory could not check what holds it (%s)" % why
+            elif holders:
+                out["kept"][port] = "still held by process %s" % ", ".join(str(p) for p in holders)
+    out["clean"] = not out["problem"] and not out["left"] and not out["kept"]
     return out
 
 
@@ -1486,8 +1662,8 @@ DOES_NOT_BLOCK = (
     "A project's app may listen on all addresses of its own port during a run, so other computers on your network "
     "could reach that one port while it runs.",
     "A builder's app may listen on all addresses of its private ports while its call lasts, so other computers on "
-    "your network could reach those ports then. A process it starts that leaves both its process group and its copy "
-    "is not found or stopped.",
+    "your network could reach those ports then. A process it starts that leaves its process group, works elsewhere, "
+    "closes every file in its copy and holds none of its ports is not found or stopped, and keeps its rules.",
     "Release steps run outside the sandbox, with your keys and network, only when you ask for that yourself.",
     "Apple marks the sandbox tool as deprecated, though the major coding agents use it on macOS today.",
 )

@@ -573,16 +573,23 @@ def _execute(build, spec, finalize=None):
             _fail(lib.EXIT.NO, str(exc), "no private ports for the builder")
         start_fields["builder_ports"] = builder_ports
 
+    # red team 12, M1: a port that anything still holds when the call ends is never given back; it stays reserved
+    # with the reason (sandbox.release_builder_ports), filled in by the leftover stop below
+    ports_kept = {}
     try:
         return _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fields, input_text, sandbox,
-                                 builder_ports, is_builder)
+                                 builder_ports, is_builder, ports_kept)
     finally:
         if builder_ports:
-            sandbox.release_builder_ports(lib.runs_root(), builder_ports)
+            try:
+                sandbox.release_builder_ports(lib.runs_root(), builder_ports, kept=ports_kept,
+                                              call=spec.get("call") or spec["actor"])
+            except (OSError, sandbox.SandboxError) as exc:  # they stay held: a later reservation takes them back
+                _stderr("factory: the builder's private ports could not be given back (%s)" % exc)
 
 
 def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fields, input_text, sandbox,
-                      builder_ports, is_builder):
+                      builder_ports, is_builder, ports_kept):
     with lib.transaction(build.dir) as tx:
         gate = spec.get("release_gate")
         if gate:
@@ -724,10 +731,19 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
         state["armed"] = False
         if is_builder and process is not None:
             # whatever the builder started (its app on its private ports, a watcher) is stopped now, by process id:
-            # its process group, then the processes working in its copy or its temporary folder
-            stopped = sandbox.stop_builder_leftovers(
-                process.pid, [os.path.realpath(spec.get("cwd") or os.getcwd()), agent_tmp], launched_at,
-                sandboxed_only=box is not None)
+            # its process group, then (red team 12, M1) every process working in or holding a file in its copy or its
+            # temporary folder, or holding one of its private ports, that started after the call did
+            try:
+                stopped = sandbox.stop_builder_leftovers(
+                    process.pid, [os.path.realpath(spec.get("cwd") or os.getcwd()), agent_tmp], launched_at,
+                    sandboxed_only=box is not None, ports=builder_ports)
+            except Exception as exc:  # never give a port back, or call the copy clean, without the scan
+                stopped = {"found": [], "left": [], "kept": {p: "the leftover scan failed" for p in builder_ports},
+                           "problem": "the leftover scan failed (%s)" % type(exc).__name__, "clean": False}
+            ports_kept.update(stopped.get("kept") or {})
+            stopped["copy"] = os.path.realpath(spec.get("cwd") or os.getcwd())
+            stopped["since"] = launched_at
+            stopped["sandboxed"] = box is not None
         if box is not None:
             box.close()
         if folders is not None:
@@ -790,11 +806,21 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
             if builder_ports:
                 fields["builder_ports"] = builder_ports
             if stopped is not None:
-                fields["builder_left_running"] = {"stopped": stopped["found"], "left": stopped["left"],
-                                                  "problem": stopped["problem"]}
-                if stopped["problem"] or stopped["left"]:
-                    _stderr("factory: what the builder left running could not all be stopped (%s)"
-                            % (stopped["problem"] or "still running: %s" % ", ".join(str(p) for p in stopped["left"])))
+                kept = {str(k): v for k, v in sorted((stopped.get("kept") or {}).items())}
+                fields["builder_left_running"] = {
+                    "stopped": stopped["found"], "left": stopped["left"], "problem": stopped["problem"],
+                    "ports_kept": kept, "clean": bool(stopped.get("clean")), "copy": stopped.get("copy"),
+                    "since": stopped.get("since"), "sandboxed": stopped.get("sandboxed")}
+                if not stopped.get("clean"):
+                    why = "; ".join(x for x in (
+                        stopped["problem"],
+                        "still running: %s" % ", ".join(str(p) for p in stopped["left"]) if stopped["left"] else None,
+                        "ports kept reserved: %s" % ", ".join("%s (%s)" % (k, v) for k, v in kept.items())
+                        if kept else None) if x)
+                    fields["builder_left_running"]["why"] = (
+                        "what the builder left running could not all be found or stopped (%s), so its copy is not "
+                        "used for the round's merge until it is clean" % why)
+                    _stderr("factory: " + fields["builder_left_running"]["why"])
             for name, value in (("node", spec.get("node")), ("started_by", start_fields.get("started_by"))):
                 if value is not None:
                     fields[name] = value
@@ -813,6 +839,53 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
 # ---------------------------------------------------------------------------
 # factory run
 # ---------------------------------------------------------------------------
+
+# builder calls whose leftovers were found gone by the merge guard: (build folder, span id)
+_LEFTOVERS_CLEAN = set()
+
+
+def builder_leftover_problem(build_dir, piece):
+    """The merge guard for what a builder left running (red team 12, M1): None when every builder call of `piece`
+    ended clean (its closing line's `builder_left_running.clean`), else looks again, by process id, for what that
+    call left running in its copy or on the ports still kept for it (sandbox.stop_builder_leftovers, only
+    processes that started after that call began) and stops it; once nothing is left, its kept ports are given
+    back and None is returned. Otherwise a plain reason: the copy is not used for the round's merge until it is
+    clean."""
+    sandbox = importlib.import_module("sandbox")
+    for line in lib._trusted_lines(build_dir):
+        info = line.get("builder_left_running")
+        if line.get("kind") != "agent_call" or line.get("node") != piece or not isinstance(info, dict) \
+                or info.get("clean") is not False:
+            continue
+        key = (str(build_dir), line.get("span_id"))
+        if key in _LEFTOVERS_CLEAN:
+            continue
+        call = line.get("call") or line.get("actor")
+        try:
+            kept = sandbox.kept_builder_ports(call)
+        except sandbox.SandboxError as exc:
+            return "the builder call %s may have left something running, and Factory could not read its port " \
+                   "book (%s), so its copy is not merged until that is clear" % (call, exc)
+        since = info.get("since")
+        copy = info.get("copy")
+        if not isinstance(since, (int, float)) or not isinstance(copy, str):
+            return ("the builder call %s left something running that Factory could not stop, so its copy is not "
+                    "merged; stop it and start the piece again" % call)
+        found = sandbox.stop_builder_leftovers(None, [copy], since, sandboxed_only=info.get("sandboxed") is not False,
+                                               ports=sorted(kept))
+        if not found["clean"]:
+            parts = [x for x in (
+                found["problem"],
+                "still running: process %s" % ", ".join(str(p) for p in found["left"]) if found["left"] else None,
+                "ports kept: %s" % ", ".join("%s (%s)" % (k, v) for k, v in sorted(found["kept"].items()))
+                if found["kept"] else None) if x]
+            return ("the builder call %s left something running that Factory could not stop (%s), so its copy is "
+                    "not used for the merge until it is clean" % (call, "; ".join(parts)))
+        if kept:
+            sandbox.release_builder_ports(None, sorted(kept), call=call)
+        _LEFTOVERS_CLEAN.add(key)
+    return None
+
 
 def _may_keep_data(cfg, runner, model):
     """True when a call may be kept by its vendor (SPEC 2, data rule)."""

@@ -120,6 +120,7 @@ class _Driver(object):
         self.maker_numbers = self._seed_numbers()
         self.unblocks = self._unblock_counts()
         self.contract_waits = {}  # piece -> plain reason its contracts are not approved (checked live)
+        self.leftover_waits = {}  # piece -> plain reason its copy is not merged yet: a builder left something running
 
     # -- records -----------------------------------------------------------
 
@@ -512,9 +513,22 @@ class _Driver(object):
             return None
         return guard(piece, (self.latest_verdict(piece) or {}).get("content_hash"))
 
+    def leftover_problem(self, piece):
+        """Red team 12, M1: a plain reason when a builder call of the piece left something running that Factory
+        could not find or stop (looked for again now), else None. The copy is not merged until it is clean."""
+        check = getattr(self.hooks, "leftover_problem", None)
+        found = check(piece) if callable(check) else None
+        if found:
+            self.leftover_waits[piece] = str(found)
+        else:
+            self.leftover_waits.pop(piece, None)
+        return found
+
     def merge_and_test(self, piece, worktree, paths, merged=None):
         if merged is None and self.red_pieces(piece):
             return  # never stack new work on a project whose tests are failing; it waits, approved
+        if merged is None and self.leftover_problem(piece):
+            return  # never merge a copy a builder's leftover may still change; it waits, approved, and is asked again
         if merged is None:
             problem = self.proof_problem(piece)
             if problem:
@@ -656,7 +670,8 @@ class _Driver(object):
             elif self.is_approved(pid):
                 blockers = self.red_pieces(pid)
                 parts.append("%s is approved but not merged%s" % (
-                    pid, " because the tests fail after %s" % ", ".join(blockers) if blockers else ""))
+                    pid, " because the tests fail after %s" % ", ".join(blockers) if blockers
+                    else " because %s" % self.leftover_waits[pid] if pid in self.leftover_waits else ""))
             else:
                 waits = [d for d in (piece.get("depends_on") or []) if not self.is_done(d)]
                 parts.append("%s waits on %s" % (pid, ", ".join(waits) or "an owner decision"))

@@ -1525,7 +1525,7 @@
     {
       "id": "builder-private-ports",
       "status": "enforced",
-      "text": "Each builder call gets its own private ports (FACTORY_BUILDER_PORTS) to start and try the app it builds; only its own sandbox may listen on them or reach them, no other agent, project command or contract run can, and they never overlap a contract run's ports.",
+      "text": "Each builder call gets its own private ports (FACTORY_BUILDER_PORTS) to start and try the app it builds; only its own sandbox may listen on them or reach them, no other agent, project command or contract run can, and they never overlap a contract run's ports, also when the builders run from different Factory homes: the reservations are kept once per user for the whole computer.",
       "tests": [
         "test_each_builder_gets_its_own_free_private_ports_in_its_environment",
         "test_a_builder_starts_a_tiny_http_server_on_its_first_private_port_and_curls_it",
@@ -1538,25 +1538,40 @@
         "test_concurrent_reservations_never_share_a_port_and_a_port_in_use_is_skipped",
         "test_a_port_given_back_rests_while_others_are_free_and_a_dead_holder_is_taken_back",
         "test_the_owner_cannot_open_a_builder_port_to_every_agent",
-        "test_control_a_test_writer_gets_no_private_ports_and_cannot_listen"
+        "test_control_a_test_writer_gets_no_private_ports_and_cannot_listen",
+        "test_the_port_book_is_one_private_folder_outside_every_factory_home",
+        "test_two_factory_homes_reserving_at_the_same_time_never_get_the_same_port",
+        "test_a_builder_from_one_factory_home_cannot_reach_a_builder_port_of_another_home"
       ],
       "claims": [
         "A builder may start the app it is building and try it: each builder call gets three private ports of its own (`FACTORY_BUILDER_PORTS`), picked free when it starts and written on its call line, and no other agent, project command or contract run can reach them or listen on them.",
         "Builder ports lie below the ports the system hands out, so a contract run's ports and a builder's ports never overlap.",
         "Only that builder's sandbox may listen on them and reach them; every other profile (other builders, test writers, checkers, reviewers, project commands and contract runs) drops that whole range, also when it is handed one of those ports, and `sandbox.agent_ports` may not name one.",
-        "The range lies below 49152, where the system hands out every contract run's app, spare, gateway and proxy ports, and Factory never picks a run port inside it, so the two never overlap."
+        "The range lies below 49152, where the system hands out every contract run's app, spare, gateway and proxy ports, and Factory never picks a run port inside it, so the two never overlap.",
+        "The ports are reserved in one book for all your Factory homes (`~/Library/Application Support/factory/ports` on macOS, mode 700), so two builders never get the same port, even when they run from different Factory homes.",
+        "Two builders never get the same private port, also when they run from different Factory homes: the lock and the reservation book are kept once per user for the whole computer, never in a Factory home (`~/Library/Application Support/factory/ports` on macOS, or `factory-ports-<uid>` in the system's temporary folder when that cannot be made, mode 700, closed to every sandbox), and every profile but the owning builder's drops the whole range, whichever Factory home started it."
       ]
     },
     {
       "id": "builder-leftovers-stopped",
       "status": "enforced",
-      "text": "When a builder call ends, Factory stops what it started by process id, never by name: its process group, then the sandboxed processes working in its copy or temporary folder that started after the call.",
+      "text": "When a builder call ends, Factory stops what it started by process id, never by name: its process group, then the sandboxed processes that started after the call and work in, or hold a file in, its copy or temporary folder, or hold one of its private ports; a port anything still holds stays reserved, and a copy whose leftovers could not all be stopped is not merged until it is clean.",
       "tests": [
-        "test_a_builder_call_tries_its_app_and_factory_stops_what_it_started"
+        "test_a_builder_call_tries_its_app_and_factory_stops_what_it_started",
+        "test_a_leftover_that_setsids_and_chdirs_to_root_holding_a_file_and_its_port_is_stopped",
+        "test_a_leftover_that_closes_every_file_and_only_holds_its_port_is_found_by_the_port_scan",
+        "test_a_port_anything_still_holds_is_kept_reserved_with_the_reason_and_never_handed_out",
+        "test_the_copy_is_not_merged_until_what_the_builder_left_is_gone",
+        "test_the_driver_does_not_merge_a_copy_a_builder_leftover_may_still_change",
+        "test_control_once_the_copy_is_clean_the_driver_merges_it"
       ],
       "claims": [
-        "When the call ends, Factory stops what the builder started, by process id and never by name: its process group, then every sandboxed process working in its copy or temporary folder that started after the call.",
-        "A builder may run its project's own commands in its copy (for example `npm run dev` or `python app.py`) under its agent rules to try the app; when its call ends Factory stops what it started by process id, never by name: its whole process group, then every process of yours whose working folder is in its copy or its temporary folder, that started after the call did and runs inside a sandbox, looked for again until none is left, and the closing line says what was stopped (`builder_left_running`).",
+        "When the call ends, Factory stops what the builder started, by process id and never by name: its process group, then every sandboxed process that started after the call and works in its copy or temporary folder, has a file open there, or listens on or is connected to one of its ports.",
+        "A port that anything still holds is not given back, and a copy whose leftovers could not all be found or stopped is not merged until it is clean.",
+        "A builder may run its project's own commands in its copy (for example `npm run dev` or `python app.py`) under its agent rules to try the app; when its call ends Factory stops what it started by process id, never by name: its whole process group, then every process of yours that started after the call did, runs inside a sandbox and works in its copy or its temporary folder, has a file open in them (`lsof -t +D`, limited to those two folders) or listens on or is connected to one of its private ports (`lsof -t -i TCP:<port>`, and UDP), looked for again until none is left, and the closing line says what was stopped (`builder_left_running`).",
+        "So a process that leaves the builder's process group with setsid and changes its working folder is still found by the file in its copy or the port it holds.",
+        "Then each port is checked once more: a port that anything still holds, or that lsof could not check, is not given back but kept reserved with the reason (`ports_kept` on the closing line, `kept` in the port book), and no builder gets it until lsof finds nothing on it.",
+        "When a leftover could not be found or stopped, the closing line says so (`builder_left_running.clean` false, with `why`), and the driver does not merge that piece's copy: before each merge it looks again, by process id, and stops what that call left; it merges once nothing is left, and otherwise waits and tells you why.",
         "A builder may start the app it builds on its `FACTORY_BUILDER_PORTS` to try it (on 127.0.0.1), and Factory stops everything it started when its call ends."
       ]
     }

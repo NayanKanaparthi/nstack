@@ -332,6 +332,11 @@ class RealHooks(object):
         return proof.proof_problem(self.build_dir, piece, self._goals(piece), content_hash, self.plan_folder(),
                                    tree)
 
+    def leftover_problem(self, piece):
+        """Red team 12, M1: the merge waits while a builder call of the piece left something running that Factory
+        could not find or stop (agents.builder_leftover_problem looks again, by process id); None when clean."""
+        return importlib.import_module("agents").builder_leftover_problem(self.build_dir, piece)
+
     # -- plain summaries -----------------------------------------------------
 
     def write_summaries(self, final=False):

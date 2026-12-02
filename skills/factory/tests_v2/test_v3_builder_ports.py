@@ -25,6 +25,8 @@ from pathlib import Path
 from unittest import mock
 
 from tests_v2 import v3_support as v3
+from tests_v2 import test_e4_drive
+from tests_v2.test_e4_drive import FakeDriveHooks
 
 import copies  # noqa: E402  (v3_support put the kit's scripts on the path)
 import factorylib as lib  # noqa: E402
@@ -55,6 +57,18 @@ try:
     print("LISTENING")
 except OSError as exc:
     print("ERRNO %s" % exc.errno)
+'''
+
+READ_OR_WRITE = r'''
+import sys
+out = []
+for mode in ("r", "a"):
+    try:
+        open(sys.argv[1], mode).close()
+        out.append("OPENED")
+    except OSError as exc:
+        out.append("ERRNO %s" % exc.errno)
+print(" ".join(out))
 '''
 
 # A builder as `factory run` starts it: it starts the app on its first private port and leaves it running, starts a
@@ -138,6 +152,11 @@ class Home(unittest.TestCase):
         self.build = v3.make_build(self.state, self.repo)
         lib.append(self.build, {"kind": "note", "actor": "kit", "start": lib.now()})
         self.runs = self.state / "runs"
+        # the builders' machine-wide port book (sandbox.ports_dir), in a folder of this test's own
+        self.ports_home = self.root / "ports"
+        patcher = mock.patch.dict(os.environ, {"FACTORY_PORTS_DIR": str(self.ports_home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.copy_a = copies.copy_folder(self.build, "P1")
         self.copy_b = copies.copy_folder(self.build, "P2")
         for folder in (self.copy_a, self.copy_b, self.root / "tmp-a", self.root / "tmp-b", self.root / "tmp-c"):
@@ -315,7 +334,7 @@ class BuilderPortsBook(Home):
             held = sandbox.reserve_builder_ports(self.runs, "gone", holder=dead.pid)
             again = sandbox.reserve_builder_ports(self.runs, "next")
             self.assertFalse(set(held) & set(again), "a port given back was handed out while others were free")
-            book = json.loads((self.runs / sandbox.BUILDER_PORTS_FILE).read_text())
+            book = json.loads((self.ports_home / sandbox.BUILDER_PORTS_FILE).read_text())
             self.assertNotIn(str(held[0]), book["held"], "the ended holder's ports were not taken back")
             self.assertIn(str(held[0]), book["released"])
 
@@ -376,7 +395,7 @@ class BuilderCallThroughFactory(BuilderCallBase):
         self.assertIn(report["pids"][1], end["builder_left_running"]["stopped"])
         self.assertEqual(end["builder_left_running"]["left"], [])
         # and the ports are given back
-        book = json.loads((self.runs / sandbox.BUILDER_PORTS_FILE).read_text())
+        book = json.loads((self.ports_home / sandbox.BUILDER_PORTS_FILE).read_text())
         self.assertFalse(set(str(p) for p in ports) & set(book["held"]))
 
     def test_control_a_test_writer_gets_no_private_ports_and_cannot_listen(self):
@@ -388,6 +407,315 @@ class BuilderCallThroughFactory(BuilderCallBase):
         self.assertEqual(report["ports"], [])
         self.assertEqual(report["outside"][str(sandbox.BUILDER_PORT_FIRST + 2)], errno.EPERM)
         self.assertNotIn("builder_ports", self.lines_of("P1.test-writer.1")[0])
+
+
+# ---------------------------------------------------------------------------
+# red team 12, M1: a leftover that leaves its process group and changes directory
+# ---------------------------------------------------------------------------
+
+# A leftover the builder starts: it leaves the builder's process group (setsid), changes its working folder to "/",
+# listens on the port it is given and, unless told "port-only", keeps a file open in the copy. With "port-only" it
+# closes every file but its listening socket. It writes its process id next to `report` and then waits forever.
+LEFTOVER = r"""
+import os, socket, sys, time
+port, report, mode = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+os.setsid()
+held = None
+if mode != "port-only":
+    held = open(os.path.join(os.path.dirname(report), "held-open.txt"), "w")
+os.chdir("/")
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.bind(("127.0.0.1", port))
+sock.listen(4)
+with open(report + ".tmp", "w") as handle:
+    handle.write(str(os.getpid()))
+os.rename(report + ".tmp", report)
+if mode == "port-only":
+    keep = {sock.fileno()}
+    for fd in range(0, 256):
+        if fd not in keep:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+while True:
+    time.sleep(1)
+"""
+
+# A builder as `factory run` starts it: it starts LEFTOVER on its first private port and ends at once.
+ESCAPING_BUILDER = r"""
+import os, subprocess, sys, time
+ports = [int(p) for p in os.environ.get("FACTORY_BUILDER_PORTS", "").split(",") if p.strip()]
+report = os.path.join(os.getcwd(), "leftover.pid")
+subprocess.Popen([sys.executable, sys.argv[1], str(ports[0]), report, sys.argv[2]], stdin=subprocess.DEVNULL,
+                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+for _ in range(200):
+    if os.path.exists(report):
+        break
+    time.sleep(0.05)
+print("started a leftover on port %d" % ports[0])
+"""
+
+
+def start_leftover(root, port, copy, mode):
+    """LEFTOVER started here, outside any sandbox: returns its Popen once it listens."""
+    script = Path(root) / "leftover.py"
+    script.write_text(LEFTOVER)
+    report = Path(copy) / "leftover.pid"
+    if report.exists():
+        report.unlink()
+    process = subprocess.Popen([PY, str(script), str(port), str(report), mode], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+    assert wait_until(report.exists, 10), "the leftover did not start"
+    return process
+
+
+def kill_quietly(pid):
+    try:
+        os.kill(pid, 9)
+    except OSError:
+        pass
+
+
+@NEEDS_MAC
+class LeftoverThatChangesDirectory(BuilderCallBase):
+    def run_escaping_builder(self, mode):
+        leftover = self.root / "leftover.py"
+        leftover.write_text(LEFTOVER)
+        script = self.root / "escaping-builder.py"
+        script.write_text(ESCAPING_BUILDER)
+        done = self.call("maker", "P1.maker.1", [PY, str(script)], leftover, mode)
+        pid_file = self.copy_a / "leftover.pid"
+        pid = int(pid_file.read_text()) if pid_file.exists() else None
+        if pid:
+            self.addCleanup(kill_quietly, pid)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIsNotNone(pid, "the leftover never started: " + done.stdout + done.stderr)
+        return pid, self.lines_of("P1.maker.1")
+
+    def check_stopped_and_port_given_back(self, pid, lines):
+        start, end = lines[0], lines[-1]
+        ports = start["builder_ports"]
+        self.assertTrue(wait_until(lambda: not v3.alive(pid), 5),
+                        "the leftover %d (new session, working folder /) is still running after the call" % pid)
+        self.assertFalse(connects("127.0.0.1", ports[0]), "the leftover still listens on the builder's port")
+        left = end["builder_left_running"]
+        self.assertIn(pid, left["stopped"])
+        self.assertEqual(left["left"], [])
+        self.assertEqual(left["ports_kept"], {})
+        self.assertTrue(left["clean"])
+        book = json.loads((self.ports_home / sandbox.BUILDER_PORTS_FILE).read_text())
+        self.assertFalse(set(str(p) for p in ports) & set(book["held"]), "the ports were not given back")
+
+    def test_a_leftover_that_setsids_and_chdirs_to_root_holding_a_file_and_its_port_is_stopped(self):
+        pid, lines = self.run_escaping_builder("file-and-port")
+        self.check_stopped_and_port_given_back(pid, lines)
+
+    def test_a_leftover_that_closes_every_file_and_only_holds_its_port_is_found_by_the_port_scan(self):
+        pid, lines = self.run_escaping_builder("port-only")
+        self.check_stopped_and_port_given_back(pid, lines)
+
+
+class LeftoverStopsBeforeAPortIsGivenBack(Home):
+    """With the stop failing for one process (os.kill made to miss it), Factory says so, keeps the port reserved with
+    the reason and does not merge the copy; once the process is really gone, the port goes back and the merge may
+    go on. Real processes, real lsof, real sockets."""
+
+    def setUp(self):
+        Home.setUp(self)
+        self.since = time.time()
+        with mock.patch.object(sandbox, "BUILDER_PORT_LAST", sandbox.BUILDER_PORT_FIRST + 2):
+            self.ports = sandbox.reserve_builder_ports(self.runs, "P1.maker.9")
+        self.process = start_leftover(self.root, self.ports[0], self.copy_a, "file-and-port")
+        self.pid = self.process.pid
+        self.addCleanup(lambda: (kill_quietly(self.pid), self.process.wait(timeout=10)))
+        self.addCleanup(lambda: sandbox.release_builder_ports(self.runs, self.ports))
+        real_kill = os.kill
+
+        def missing_kill(pid, signum):
+            if pid == self.pid and signum == 9:
+                return None  # the stop does not reach this one
+            return real_kill(pid, signum)
+
+        self.missing_kill = missing_kill
+
+    def test_a_port_anything_still_holds_is_kept_reserved_with_the_reason_and_never_handed_out(self):
+        with mock.patch.object(sandbox.os, "kill", self.missing_kill):
+            found = sandbox.stop_builder_leftovers(None, [str(self.copy_a)], self.since, sandboxed_only=False,
+                                                   ports=self.ports)
+        self.assertFalse(found["clean"])
+        self.assertIn(self.pid, found["found"])
+        self.assertIn(self.pid, found["left"])
+        self.assertEqual(sorted(found["kept"]), [self.ports[0]])
+        self.assertIn(str(self.pid), found["kept"][self.ports[0]])
+        sandbox.release_builder_ports(self.runs, self.ports, kept=found["kept"], call="P1.maker.9")
+        book = json.loads((self.ports_home / sandbox.BUILDER_PORTS_FILE).read_text())
+        self.assertIn(str(self.ports[0]), book["held"], "a port the leftover still holds was given back")
+        self.assertIn("still held by process %d" % self.pid, book["held"][str(self.ports[0])]["kept"])
+        for port in self.ports[1:]:
+            self.assertNotIn(str(port), book["held"])
+        # its Factory process ending does not free it either: only nothing holding it does
+        dead = subprocess.Popen(["/usr/bin/true"])
+        dead.wait()
+        book["held"][str(self.ports[0])]["pid"] = dead.pid
+        (self.ports_home / sandbox.BUILDER_PORTS_FILE).write_text(json.dumps(book))
+        with mock.patch.object(sandbox, "BUILDER_PORT_FIRST", min(self.ports)), \
+                mock.patch.object(sandbox, "BUILDER_PORT_LAST", max(self.ports)):
+            with self.assertRaises(sandbox.SandboxError):
+                sandbox.reserve_builder_ports(self.runs, "next", count=len(self.ports))
+            kill_quietly(self.pid)
+            self.assertTrue(wait_until(lambda: not connects("127.0.0.1", self.ports[0]), 5))
+            self.assertTrue(wait_until(lambda: not sandbox.port_holders(self.ports[0])[0], 5))
+            again = sandbox.reserve_builder_ports(self.runs, "next", count=len(self.ports))
+        self.assertEqual(sorted(again), sorted(self.ports))
+
+    def test_the_copy_is_not_merged_until_what_the_builder_left_is_gone(self):
+        with mock.patch.object(sandbox.os, "kill", self.missing_kill):
+            found = sandbox.stop_builder_leftovers(None, [str(self.copy_a)], self.since, sandboxed_only=False,
+                                                   ports=self.ports)
+        sandbox.release_builder_ports(self.runs, self.ports, kept=found["kept"], call="P1.maker.9")
+        lib.append(self.build, {"kind": "agent_call", "actor": "maker", "status": "done", "end": lib.now(),
+                                "node": "P1", "call": "P1.maker.9", "span_id": "s-left-9",
+                                "builder_ports": self.ports,
+                                "builder_left_running": {"stopped": found["found"], "left": found["left"],
+                                                         "problem": None, "clean": False,
+                                                         "ports_kept": {str(k): v for k, v in found["kept"].items()},
+                                                         "copy": str(self.copy_a), "since": self.since,
+                                                         "sandboxed": False}})
+        agents = __import__("agents")
+        with mock.patch.object(sandbox.os, "kill", self.missing_kill):
+            reason = agents.builder_leftover_problem(self.build, "P1")
+        self.assertTrue(reason, "the merge guard let a copy with a live leftover through")
+        self.assertIn(str(self.pid), reason)
+        self.assertIsNone(agents.builder_leftover_problem(self.build, "P2"))
+        # now the stop reaches it: the guard stops it by process id, gives the kept port back and lets the merge go
+        self.assertIsNone(agents.builder_leftover_problem(self.build, "P1"))
+        self.assertTrue(wait_until(lambda: not v3.alive(self.pid), 5))
+        book = json.loads((self.ports_home / sandbox.BUILDER_PORTS_FILE).read_text())
+        self.assertNotIn(str(self.ports[0]), book["held"])
+
+
+class LeftoverWaitHooks(FakeDriveHooks):
+    def __init__(self, root, unclean_checks, **kwargs):
+        FakeDriveHooks.__init__(self, root, **kwargs)
+        self.unclean_checks = unclean_checks
+        self.leftover_checks = []
+
+    def leftover_problem(self, piece):
+        self.leftover_checks.append((piece, len(self.merges)))
+        if piece == "A" and len([c for c in self.leftover_checks if c[0] == "A"]) <= self.unclean_checks:
+            return "the builder call A.maker.1 left something running that Factory could not stop"
+        return None
+
+
+class DriverWaitsForACleanCopy(test_e4_drive.E4Case):
+    def test_the_driver_does_not_merge_a_copy_a_builder_leftover_may_still_change(self):
+        hooks = LeftoverWaitHooks(self.tmp, unclean_checks=10 ** 6)
+        result = self.execute(hooks)
+        self.assertNotIn("A", [item["piece"] for item in hooks.merges])
+        self.assertTrue(hooks.leftover_checks)
+        self.assertIn("could not stop", result["message"])
+        self.assertNotIn("B", [item["piece"] for item in hooks.starts])
+
+    def test_control_once_the_copy_is_clean_the_driver_merges_it(self):
+        hooks = LeftoverWaitHooks(self.tmp, unclean_checks=1)
+        result = self.execute(hooks)
+        self.assertEqual([item["piece"] for item in hooks.merges], ["A", "B"], result["message"])
+        self.assertEqual([c for c in hooks.leftover_checks if c[0] == "A"][:2], [("A", 0), ("A", 0)])
+
+
+# ---------------------------------------------------------------------------
+# red team 12, M2: one port book for every Factory home of this user
+# ---------------------------------------------------------------------------
+
+class PortBookAcrossFactoryHomes(Home):
+    def setUp(self):
+        Home.setUp(self)
+        self.state_b = self.root / "state-b"
+        self.build_b = v3.make_build(self.state_b, self.repo)
+        self.runs_b = self.state_b / "runs"
+
+    def test_the_port_book_is_one_private_folder_outside_every_factory_home(self):
+        ports = sandbox.reserve_builder_ports(self.runs, "A")
+        self.addCleanup(sandbox.release_builder_ports, self.runs, ports)
+        self.assertEqual(sandbox.ports_dir(), self.ports_home)
+        self.assertEqual(os.stat(str(self.ports_home)).st_mode & 0o777, 0o700)
+        book = json.loads((self.ports_home / sandbox.BUILDER_PORTS_FILE).read_text())
+        self.assertEqual(sorted(int(p) for p in book["held"]), sorted(ports))
+        for home in (self.state, self.state_b):
+            self.assertFalse([p for p in home.rglob("*") if "builder-ports" in p.name],
+                             "the port book or its lock is still kept in a Factory home")
+        # closed to every sandbox, like the Factory home
+        self.assertIn(sandbox.real(self.ports_home), sandbox.guarded({}, self.build))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(sandbox.PORTS_DIR_ENV, None)
+            where = sandbox.ports_dir_candidates()
+        if sys.platform == "darwin":
+            self.assertEqual(where[0], Path(sandbox.owner_home()) / "Library" / "Application Support" / "factory"
+                             / "ports")
+        self.assertEqual(where[-1].name, "factory-ports-%d" % os.getuid())
+
+    def test_two_factory_homes_reserving_at_the_same_time_never_get_the_same_port(self):
+        import threading
+        with mock.patch.object(sandbox, "BUILDER_PORT_LAST", sandbox.BUILDER_PORT_FIRST + 5):
+            for attempt in range(12):
+                gate = threading.Barrier(2)
+                got = {}
+
+                def take(name, runs):
+                    gate.wait()
+                    try:
+                        got[name] = sandbox.reserve_builder_ports(runs, "%s.maker.%d" % (name, attempt))
+                    except sandbox.SandboxError as exc:
+                        got[name] = exc
+
+                # two fresh Factory homes each time, so nothing either home kept before can keep them apart
+                homes = (self.root / ("home-a-%d" % attempt) / "runs", self.root / ("home-b-%d" % attempt) / "runs")
+                threads = [threading.Thread(target=take, args=("A", homes[0])),
+                           threading.Thread(target=take, args=("B", homes[1]))]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(60)
+                a, b = got["A"], got["B"]
+                self.assertIsInstance(a, list, a)
+                self.assertIsInstance(b, list, b)
+                self.assertFalse(set(a) & set(b), "two Factory homes got the same builder port: %s and %s" % (a, b))
+                sandbox.release_builder_ports(homes[0], a)
+                sandbox.release_builder_ports(homes[1], b)
+
+    @NEEDS_MAC
+    def test_a_builder_from_one_factory_home_cannot_reach_a_builder_port_of_another_home(self):
+        first = sandbox.BUILDER_PORT_FIRST
+        with mock.patch.object(sandbox, "BUILDER_PORT_LAST", first + 2):
+            ports_a = sandbox.reserve_builder_ports(self.runs, "P1.maker.1")
+            self.addCleanup(sandbox.release_builder_ports, self.runs, ports_a)
+            # home B's builder asks while home A holds every port of the range: it gets none of them
+            with self.assertRaises(sandbox.SandboxError):
+                sandbox.reserve_builder_ports(self.runs_b, "P1.maker.1", count=1)
+        with mock.patch.object(sandbox, "BUILDER_PORT_LAST", first + 3):
+            ports_b = sandbox.reserve_builder_ports(self.runs_b, "P1.maker.1", count=1)
+            self.addCleanup(sandbox.release_builder_ports, self.runs_b, ports_b)
+        self.assertEqual(ports_b, [first + 3])
+        copy_b = copies.copy_folder(self.build_b, "P1")
+        copy_b.mkdir(parents=True)
+        box_a = sandbox.for_agent({}, self.build, str(self.copy_a), str(self.root / "tmp-a"), "claude",
+                                  builder_ports=ports_a)
+        box_b = sandbox.for_agent({}, self.build_b, str(copy_b), str(self.root / "tmp-b"), "claude",
+                                  builder_ports=ports_b)
+        for box in (box_a, box_b):
+            self.addCleanup(box.close)
+        server = subprocess.Popen(box_b.wrap([PY, "-m", "http.server", str(ports_b[0]), "--bind", "127.0.0.1"]),
+                                  cwd=str(copy_b), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (server.kill(), server.wait(timeout=10)))
+        self.assertTrue(wait_until(lambda: connects("127.0.0.1", ports_b[0])), "home B's builder app did not start")
+        self.assertEqual(self.run_in(box_b, CONNECT, "127.0.0.1", ports_b[0]), "CONNECTED")
+        self.assertEqual(self.run_in(box_a, CONNECT, "127.0.0.1", ports_b[0]), "ERRNO %d" % errno.EPERM)
+        self.assertEqual(self.run_in(box_a, LISTEN, "127.0.0.1", ports_b[0]), "ERRNO %d" % errno.EPERM)
+        # and neither builder can read or change the port book
+        book = str(self.ports_home / sandbox.BUILDER_PORTS_FILE)
+        for box in (box_a, box_b):
+            self.assertEqual(self.run_in(box, READ_OR_WRITE, book), "ERRNO %d ERRNO %d" % (errno.EPERM, errno.EPERM))
 
 
 # ---------------------------------------------------------------------------
