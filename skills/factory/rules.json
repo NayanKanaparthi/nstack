@@ -1574,6 +1574,49 @@
         "When a leftover could not be found or stopped, the closing line says so (`builder_left_running.clean` false, with `why`), and the driver does not merge that piece's copy: before each merge it looks again, by process id, and stops what that call left; it merges once nothing is left, and otherwise waits and tells you why.",
         "A builder may start the app it builds on its `FACTORY_BUILDER_PORTS` to try it (on 127.0.0.1), and Factory stops everything it started when its call ends."
       ]
+    },
+    {
+      "id": "test-writer-told-about-breaks",
+      "status": "enforced",
+      "text": "The test writer's first prompt says that Factory plants small bugs in the goal's files and rejects tests that miss them (with the fixed share that must be caught), and asks for exact values and behaviour, the negative and edge cases the contract names, no mock or fake of the thing the goal is about, and, for a goal whose contract is about a web page, the real page driven in a headless browser.",
+      "tests": [
+        "test_the_test_writer_prompt_says_factory_plants_bugs_and_what_strong_tests_do",
+        "test_the_test_writer_prompt_asks_for_a_headless_browser_on_a_web_goal",
+        "test_a_weak_test_is_strengthened_by_the_test_writer_relocked_on_the_record_and_the_goal_passes"
+      ],
+      "claims": [
+        "The test writer is told up front that Factory plants small bugs in the goal's files and rejects tests that miss them, and is asked for exact values and behaviour, the negative and edge cases the contract names, no mock or fake of the thing the goal is about, and, for a goal about a web page, the real page driven in a headless browser."
+      ]
+    },
+    {
+      "id": "weak-tests-back-to-test-writer",
+      "status": "enforced",
+      "text": "When a goal fails only because too many of Factory's breaks survived and the piece's tests were written and locked by the test writer role, the loop run by Factory's driver records the planner role's ruling, sends the surviving breaks (file, line, what changed) and the contract to the test writer, locks the new tests again only after that ruling and edit, and runs the check and the contracts again in the same round, at most limits.strengthen_rounds times (default 2) before the piece stops and asks the owner. Each round is a sealed tests_strengthened line that factory drive prints. Only Factory's own gate result starts a round; a builder cannot start one or change a locked test, factory log event cannot write that line, and such a line on the record only uses rounds up.",
+      "tests": [
+        "test_a_weak_test_is_strengthened_by_the_test_writer_relocked_on_the_record_and_the_goal_passes",
+        "test_a_test_writer_that_stays_weak_stops_after_the_limit_and_asks_the_owner",
+        "test_a_builder_cannot_change_the_locked_tests_or_start_a_strengthening_round",
+        "test_a_strengthening_line_put_on_the_record_by_hand_only_uses_rounds_up_and_never_starts_one"
+      ],
+      "claims": [
+        "When the only thing wrong is that too many of Factory's breaks survived, Factory's driver sends the surviving breaks and the contract to the test writer, records the planner role's ruling, the test writer's edit and the new lock, and runs the goal again.",
+        "After `limits.strengthen_rounds` rounds (default 2) the piece stops and asks you.",
+        "After `limits.strengthen_rounds` rounds (default 2) the piece stops and asks the owner.",
+        "A builder can never start a strengthening round or change a locked test."
+      ]
+    },
+    {
+      "id": "web-goal-browser-test",
+      "status": "enforced",
+      "text": "A contract whose subject.kind is web is refused at plan time (factory contracts check, approval, review and run) when its check runs no browser test: no browser test config (Playwright, Cypress, WebdriverIO, Nightwatch, TestCafe, Puppeteer, CodeceptJS) in its check folder and no such tool or config named by its check command, unless the contract gives the owner's reason in action.browser_waiver, which the owner's approval covers.",
+      "tests": [
+        "test_a_web_goal_whose_check_runs_no_browser_test_is_refused_at_plan_time",
+        "test_a_browser_test_config_in_the_check_folder_or_named_by_the_command_is_accepted",
+        "test_the_owner_may_allow_a_web_goal_without_a_browser_test_with_a_reason"
+      ],
+      "claims": [
+        "`factory contracts check` and approval refuse a contract whose `subject.kind` is `web` when its check runs no browser test, unless the contract gives the owner's reason in `action.browser_waiver`."
+      ]
     }
   ]
 }

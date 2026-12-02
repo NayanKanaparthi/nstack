@@ -414,6 +414,56 @@ def lock_problems(contract):
     return out
 
 
+# A goal about a web page is checked by driving the real page in a headless browser. A check counts as a browser
+# test when its check folder holds one of these tools' settings files, or its command names the tool or such a file.
+BROWSER_CONFIGS = ("playwright.config.*", "cypress.config.*", "cypress.json", "wdio.conf.*", "nightwatch.conf.*",
+                   "nightwatch.json", ".testcaferc.*", "jest-puppeteer.config.*", ".puppeteerrc.*",
+                   "puppeteer.config.*", "codecept.conf.*")
+BROWSER_TOOLS = ("playwright", "cypress", "webdriverio", "wdio", "nightwatch", "testcafe", "puppeteer", "selenium",
+                 "codeceptjs")
+
+
+def _names_browser_tool(cmd):
+    words = cmd if isinstance(cmd, list) else (str(cmd).split() if cmd else [])
+    for word in words:
+        low = str(word).lower()
+        name = low.rsplit("/", 1)[-1]
+        if any(tool in low for tool in BROWSER_TOOLS) or any(fnmatch.fnmatchcase(name, p) for p in BROWSER_CONFIGS):
+            return True
+    return False
+
+
+def browser_configs(contract, repo):
+    """The browser test settings files inside the contract's check folder (BROWSER_CONFIGS), as project paths."""
+    folder = check_dir_of(contract)
+    if not folder or repo is None:
+        return []
+    return [name for name in folder_files(repo, folder)
+            if any(fnmatch.fnmatchcase(name.rsplit("/", 1)[-1], p) for p in BROWSER_CONFIGS)]
+
+
+def browser_problems(contract, repo=None):
+    """A plain refusal when a goal about a web page (subject.kind web) has a check that runs no browser test:
+    neither its check folder holds a browser test config nor its command names one. The owner may allow it with
+    a reason in action.browser_waiver, which the owner's approval of the contract covers."""
+    if not isinstance(contract, dict):
+        return []
+    subject = contract.get("subject") if isinstance(contract.get("subject"), dict) else {}
+    if subject.get("kind") != "web":
+        return []
+    action = contract.get("action") if isinstance(contract.get("action"), dict) else {}
+    if _text(action.get("browser_waiver")):
+        return []
+    if _names_browser_tool(action.get("check_cmd")) or browser_configs(contract, repo):
+        return []
+    goal = contract.get("goal") if isinstance(contract.get("goal"), str) else "a contract"
+    folder = check_dir_of(contract)
+    return ["%s: this goal is about a web page, but its check runs no browser test. Drive the real page in a headless "
+            "browser: put a Playwright (or other browser test) config in the check folder%s, or name the browser test "
+            "in action.check_cmd (for example npx playwright test). If the page cannot be tested in a browser yet, the "
+            "owner can allow it with the reason in action.browser_waiver." % (goal, " " + folder if folder else "")]
+
+
 def _host_ok(host):
     import sandbox
     return sandbox.host_ok(host)
@@ -516,6 +566,9 @@ def check_one(contract):
         if action.get("check_dir") is not None and not _folder(action["check_dir"]):
             bad('"action.check_dir" must name one project folder (a path inside the project, no "..", no '
                 'wildcards) that holds the whole check, for example "checks"')
+        if action.get("browser_waiver") is not None and not _text(action["browser_waiver"]):
+            bad('"action.browser_waiver" must give the reason this web page is checked without a browser test '
+                '(the owner allows it by approving the contract)')
         if action.get("check_files") is not None and not _file_list(action["check_files"]):
             bad('"action.check_files" must list project files (paths inside the project, no folders or "..") '
                 'that the check runs, for example ["checks/run.py", "tests/test_export.py"]')
@@ -596,6 +649,7 @@ def check_contracts(data, criteria=None, pieces=None, repo=None):
         out.extend(problems)
         if not problems:
             out.extend(lock_problems(item))
+            out.extend(browser_problems(item, repo))
         goal = item.get("goal") if isinstance(item, dict) else None
         if isinstance(goal, str):
             if goal in seen:
@@ -1097,6 +1151,9 @@ def show_text(contracts, states=None):
         lines.append("  What Factory does: runs the check %s%s" % (
             _cmd_text(action.get("check_cmd")),
             " with a fresh input each run" if action.get("fresh_input") else " (same input every run)"))
+        if subject.get("kind") == "web" and _text(action.get("browser_waiver")):
+            lines.append("  No browser test for this web page; approving this contract allows that. Reason: %s"
+                         % action["browser_waiver"])
         expect = item.get("expect") or {}
         for text in expect.get("must") or []:
             lines.append("  Must see: %s" % text)

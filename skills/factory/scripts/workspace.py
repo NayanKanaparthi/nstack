@@ -1009,6 +1009,18 @@ def _read_contract_words(repo, cfg):
     return out
 
 
+def _read_contract_kinds(repo, cfg):
+    """{goal: the contract's subject.kind} (web, api, ...): the test writer is told to drive a web page in a browser."""
+    sched = importlib.import_module("sched")
+    try:
+        data = json.loads((sched._plan_dir(Path(repo), cfg) / "CONTRACTS.json").read_text(encoding="utf-8"))
+        items = [c for c in data.get("contracts") or [] if isinstance(c, dict)]
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return {item["goal"]: item["subject"].get("kind") for item in items
+            if isinstance(item.get("goal"), str) and isinstance(item.get("subject"), dict)}
+
+
 def _read_check_files(repo, cfg):
     """{goal: [project files its check and confirmation run]}: locked with the tests (red team 3, item 6)."""
     sched = importlib.import_module("sched")
@@ -1060,6 +1072,7 @@ def build_driver_spec(build_arg, cwd):
     spec_pieces, loop_specs = [], {}
     proofs = _read_proofs(repo)
     contract_words = _read_contract_words(repo, cfg)
+    contract_kinds = _read_contract_kinds(repo, cfg)
     check_files = _read_check_files(repo, cfg)
     for piece in pieces:
         lists, fields = piece["lists"], piece["fields"]
@@ -1071,6 +1084,9 @@ def build_driver_spec(build_arg, cwd):
             "criteria": {c: goals.get(c, c) for c in lists["criteria"]},
             "criteria_proof": {c: proofs[c] for c in lists["criteria"] if c in proofs},
             "criteria_contract": {c: contract_words[c] for c in lists["criteria"] if c in contract_words},
+            "criteria_kind": {c: contract_kinds[c] for c in lists["criteria"] if c in contract_kinds},
+            # weak tests go back to the test writer at most this many times per piece (limits.strengthen_rounds)
+            "strengthen_rounds": limits.get("strengthen_rounds", 2),
             "max_rounds": fields.get("max_rounds", 5), "max_minutes": fields.get("max_minutes", 60),
             "no_progress_rounds": fields.get("no_progress_rounds", 2), "check_cmd": fields.get("check_cmd"),
             "owns_files": lists["owns_files"], "test_files": lists["test_files"],
