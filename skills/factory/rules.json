@@ -2138,6 +2138,17 @@
       "claims": [
         "The design step follows the kit's other rules: the designer's message carries the fixed machine rules inside its one stream-json message, the screenshot sandbox may read the Playwright tools it runs even inside your personal folders, a design reviewer stopped by a usage limit opens your usage question, your decisions can name the designer and the design reviewer, the designer gets the request `factory new --request` saved, and the brief beside your own `DESIGN.md` is never merged while a change to your `DESIGN.md` is refused."
       ]
+    },
+    {
+      "id": "build-list-by-project",
+      "status": "enforced",
+      "text": "The build list groups builds under their project (display only): the project's plain name and a count, projects that need the owner first, hidden and older builds outside the groups, no line for a project with nothing shown; the browser check T-DB-123 checks the page.",
+      "tests": [
+        "test_each_build_carries_its_project_s_plain_name"
+      ],
+      "claims": [
+        "The build list groups the builds under their project: one line per project with its plain name (the name recorded in the build's settings as `project_name`, else the project id with a capital letter) and a count of its builds, the projects with a build that needs you first, each project's builds in the usual order; hidden and older builds stay out of the groups behind their own lines, and a project with no build shown has no line."
+      ]
     }
   ]
 }

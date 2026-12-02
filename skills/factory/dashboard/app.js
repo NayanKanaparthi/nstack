@@ -967,6 +967,23 @@
     return parts.join(' ') || 'No builds yet.';
   }
 
+  /* One line per project: its plain name and its builds by word, always with the whole count. */
+  function projectLine(name, builds) {
+    var c = {needs: 0, working: 0, done: 0};
+    builds.forEach(function (b) {
+      var k = str(b.simple_key, 'working');
+      if (k === 'stuck' || k === 'needs') c.needs += 1; else if (k === 'done') c.done += 1; else c.working += 1;
+    });
+    if (builds.length === 1) {
+      return name + ': ' + (c.needs ? '1 build needs you.' : c.done ? '1 build. It is done.' : '1 build. It is working.');
+    }
+    var parts = [];
+    if (c.needs) parts.push(c.needs + (c.needs === 1 ? ' needs you' : ' need you'));
+    if (c.working) parts.push(c.working + (c.working === 1 ? ' is working' : ' are working'));
+    if (c.done) parts.push(c.done + (c.done === 1 ? ' is done' : ' are done'));
+    return name + ': ' + builds.length + ' builds. ' + parts.join(', ') + '.';
+  }
+
   function buildsView() {
     var frag = document.createDocumentFragment();
     frag.appendChild(label(h('h2', 'fs-yb', 'Your builds')));
@@ -993,7 +1010,26 @@
       row.addEventListener('click', function () { choose(key); });
       list.appendChild(row);
     }
-    st.builds.filter(function (b) { return !isOld(b) && !isHidden(b); }).forEach(addRow);
+    /* grouped under their project (display only): a project with something that needs you first, then the
+       others in the order of their newest build; builds keep the existing order; hidden and older builds stay out
+       of the groups, and a project with no build shown here has no heading */
+    var groups = [], byProject = {};
+    st.builds.filter(function (b) { return !isOld(b) && !isHidden(b); }).forEach(function (b) {
+      var p = str(b.project, '');
+      if (!byProject[p]) { byProject[p] = {project: p, name: str(b.project_name, p), builds: []}; groups.push(byProject[p]); }
+      byProject[p].builds.push(b);
+    });
+    function needsYou(g) {
+      return g.builds.some(function (b) { var k = str(b.simple_key, ''); return k === 'needs' || k === 'stuck'; });
+    }
+    groups = groups.filter(needsYou).concat(groups.filter(function (g) { return !needsYou(g); }));
+    groups.forEach(function (g) {
+      var head = plain(fx(h('h3', 'fs-proj', projectLine(g.name, g.builds)), 'project'));
+      attr(head, 'data-project', g.project);
+      attr(head, 'data-name', g.name);
+      list.appendChild(head);
+      g.builds.forEach(addRow);
+    });
     if (old.length) {
       var more = label(fx(btn('fs-showold', st.showOld ? 'Hide the older builds' :
         (old.length === 1 ? 'Show 1 older build' : 'Show ' + old.length + ' older builds')), 'show-old'));

@@ -395,5 +395,45 @@ class TheLookOnTheBoard(unittest.TestCase):
         self.assertEqual(lib.look_shot_bytes(shop.folder, rel)[0], 409)
 
 
+# ---------------------------------------------------------------------------
+# the build list grouped under each project (display only; also the browser check's home: make_projects_home)
+# ---------------------------------------------------------------------------
+
+def make_projects_home(home):
+    """Three projects with builds shown and one whose only build is hidden (T-DB-123): shop (one build needs you,
+    one done), notes (one done, its plain name recorded in its settings) and toy (one done, one hidden); maps has
+    only a hidden build, so it gets no heading."""
+    Shop(home, "basket")                                                    # needs you: a gap
+    Shop(home, "basket-2", gate_b_recorded=True, b_redone=True)             # done
+    Shop(home, "memory", gate_b_recorded=True, b_redone=True, project="notes", title="Notes memory",
+         extra_meta={"project_name": "Notes app"})
+    Shop(home, "shout", gate_b_recorded=True, b_redone=True, project="toy", title="Shout page")
+    Shop(home, "shout-old", gate_b_recorded=True, b_redone=True, project="toy", title="Shout page, first go")
+    Shop(home, "routes", gate_b_recorded=True, b_redone=True, project="maps", title="Routes")
+    (Path(home) / "config.json").write_text(json.dumps({"hidden_builds": ["toy/shout-old", "maps/routes"]}) + "\n")
+
+
+class BuildListByProject(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory(prefix="fx-alldesign-projects-", dir="/tmp")
+        self.home = Path(self._tmp.name) / "factory-home"
+        make_projects_home(self.home)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_each_build_carries_its_project_s_plain_name(self):
+        with mock.patch.dict(os.environ, {"FACTORY_HOME": str(self.home)}):
+            builds = {"%s/%s" % (b["project"], b["id"]): b for b in lib.list_builds(self.home, NOW)}
+        self.assertEqual(builds["notes/memory"]["project_name"], "Notes app")   # recorded in its settings
+        self.assertEqual(builds["shop/basket"]["project_name"], "Shop")          # else the id with a capital
+        self.assertEqual(builds["maps/routes"]["project_name"], "Maps")
+        self.assertTrue(builds["maps/routes"]["hidden"])
+        self.assertEqual(lib.project_plain_of("memory-core"), "Memory core")
+        # a recorded name that is not a plain label is not shown
+        self.assertEqual(lib.project_plain_of("x", {"project_name": "x" * 80}), "X")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4235,6 +4235,16 @@ def _owner_board(plan, waiting_items, meta, state, state_label, feature_closed, 
             "next_deadline": nxt, "deadlines": deadlines, "deadline_text": deadline_text}
 
 
+def project_plain_of(project, meta=None):
+    """The project's plain name for the build list (display only): the name recorded in the build's settings
+    (build.json "project_name") when it is a short plain label, else the project id with a capital letter."""
+    name = (meta or {}).get("project_name") if isinstance(meta, dict) else None
+    if isinstance(name, str) and name.strip() and len(name.strip()) <= 60 and not plain_label_check(name.strip()):
+        return name.strip()
+    text = str(project).replace("-", " ").replace("_", " ").strip()
+    return text[:1].upper() + text[1:]
+
+
 def title_plain_of(project, build_id, title):
     """The owner's build title, else `Project: Build id words` (PAGE-SPEC 4.1)."""
     if isinstance(title, str) and title.strip():
@@ -7066,6 +7076,7 @@ def list_builds(factory_home=None, now_value=None, cfg=None):
                 found.append({"project": project, "id": build, "state": "idle",
                               "state_label": "Log could not be read", "last_activity": None, "waiting": 0,
                               "title": None, "title_plain": title_plain_of(project, build, None),
+                              "project_name": project_plain_of(project, load_meta(path)),
                               "state_word": "Quiet", "simple_word": "Stuck", "simple_key": "stuck",
                               "simple_line": "Factory could not read this build's log.", "old": False,
                               "older": False, "older_label": None, "older_note": None,
@@ -7088,6 +7099,7 @@ def list_builds(factory_home=None, now_value=None, cfg=None):
                           "last_activity": data["build"]["last_activity"],
                           "waiting": waiting, "title": title,
                           "title_plain": title_plain_of(project, build, title), "state_word": word,
+                          "project_name": project_plain_of(project, meta),
                           "simple_word": data["simple"]["word"], "simple_key": data["simple"]["word_key"],
                           "simple_line": data["simple"]["line"], "old": old, "older": bool(older),
                           "older_label": older.get("label"), "older_note": older.get("note"),

@@ -41,12 +41,14 @@ def _plan(folder, name, generated, pieces):
 class Shop(object):
     """Writes the record through the kit itself (sealed and anchored), with fixed times."""
 
-    def __init__(self, home, build_id, gate_b_recorded=False, b_redone=False, d_added_late=True):
-        self.folder = Path(home) / "runs" / "shop" / build_id
+    def __init__(self, home, build_id, gate_b_recorded=False, b_redone=False, d_added_late=True, project="shop",
+                 title="Basket with totals", extra_meta=None):
+        self.folder = Path(home) / "runs" / project / build_id
         self.folder.mkdir(parents=True)
-        (self.folder / "build.json").write_text(json.dumps({
-            "project": "shop", "build": build_id, "title": "Basket with totals", "started": _at(0),
-            "stop_times": [{"label": "GATE B", "at": "2026-06-01T14:00:00Z", "plain": "Release decision"}]}))
+        (self.folder / "build.json").write_text(json.dumps(dict({
+            "project": project, "build": build_id, "title": title, "started": _at(0),
+            "stop_times": [{"label": "GATE B", "at": "2026-06-01T14:00:00Z", "plain": "Release decision"}]},
+            **(extra_meta or {}))))
         (self.folder / "trace.jsonl").write_text("")
         _plan(self.folder, "plan.json", _at(1), [("A", "Add to basket"), ("B", "Basket total"),
                                                 ("C", "Show totals with tax")]

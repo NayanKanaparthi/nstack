@@ -1445,8 +1445,67 @@ async function lookCases(browser, temp) {
     equal(result.status, 0, result.stderr);
     equal(JSON.parse(result.stdout), [], 'strings that fail the plain-words check');
     check(dump.length >= 30, `too few strings collected: ${dump.length}`);
-    dump.forEach((item) => check(!/—/.test(item.text), `bad word in ${item.text}`));
+    dump.forEach((item) => check(!/\u2014/.test(item.text), `bad word in ${item.text}`));
     dump.filter((item) => !item.deep).forEach((item) => check(!LEVEL3_WORDS.test(item.text), `Level 3 word on Level 1 or 2: ${item.text}`));
+  });
+}
+
+/* ---------- the build list grouped under each project (display only) ---------- */
+async function projectCases(browser, temp) {
+  const home = path.join(temp, 'projects-home');
+  const made = runSync('/usr/bin/python3', ['-I', OLDER_FIXTURE, home, 'projects'], null, 60000);
+  if (made.status !== 0) fail(`projects fixture generation failed: ${made.stdout}${made.stderr}`);
+
+  await test('T-DB-123', async () => {
+    const state = await openState(browser, home, 'projects', {seen: true, now: '2026-06-02T18:00:00Z', path: '/?view=builds'});
+    await settleData(state.page);
+    // the top headline stays as it is
+    equal(await state.page.locator('[data-fx=builds-count]').innerText(), '1 build needs you. 3 are done.');
+    // one heading per project with its plain name and a one-line count; the one that needs you first;
+    // a project whose builds are all hidden has no heading
+    equal(await state.page.locator('[data-fx=project]').evaluateAll((ns) => ns.map((n) => [n.getAttribute('data-project'), n.textContent])),
+      [['shop', 'Shop: 2 builds. 1 needs you, 1 is done.'], ['toy', 'Toy: 1 build. It is done.'], ['notes', 'Notes app: 1 build. It is done.']]);
+    // under each heading its builds, in the existing order; hidden builds stay out of their group
+    const order = await state.page.locator('[data-fx=builds] > *').evaluateAll((ns) => ns.map((n) =>
+      n.getAttribute('data-project') ? 'project:' + n.getAttribute('data-project') :
+      n.getAttribute('data-build') ? n.getAttribute('data-build') : n.getAttribute('data-fx')));
+    equal(order, ['project:shop', 'shop/basket-2', 'shop/basket', 'project:toy', 'toy/shout', 'project:notes', 'notes/memory', 'show-hidden']);
+    equal(await state.page.locator('[data-fx=show-hidden]').innerText(), 'Show 2 hidden builds');
+    equal(await state.page.locator('[data-fx=build-row][data-build="shop/basket"] [data-fx=build-word]').innerText(), 'Needs you');
+    equal(await unmarkedText(state.page), [], 'unmarked text');
+    const dump = [];
+    await collectMarked(state.page, 'projects', dump, 'projects');
+
+    await settleMotion(state.page);
+    await state.page.screenshot({path: shot('T-DB-123-builds-by-project.png'), fullPage: true});
+    // shown on request, the hidden builds are listed at the bottom as before, outside every group
+    await state.page.locator('[data-fx=show-hidden]').click();
+    const shown = await state.page.locator('[data-fx=builds] > *').evaluateAll((ns) => ns.map((n) =>
+      n.getAttribute('data-build') || n.getAttribute('data-fx')));
+    equal(shown[shown.length - 3], 'show-hidden');
+    check(shown.slice(-2).sort().join() === ['maps/routes', 'toy/shout-old'].join(), `hidden builds at the bottom: ${shown}`);
+    equal(await state.page.locator('[data-fx=project][data-project="maps"]').count(), 0);
+    await collectMarked(state.page, 'projects:hidden', dump, 'projects');
+    await settleMotion(state.page);
+    await state.page.screenshot({path: shot('T-DB-123-builds-by-project-hidden-shown.png'), fullPage: true});
+    // the top headline stays as it was before the groups, so it is not part of this check
+    dump.splice(0, dump.length, ...dump.filter((item) => item.text !== '1 build needs you. 3 are done.'));
+    const file = path.join(EVIDENCE, 'dashboard-text-projects.json');
+    fs.writeFileSync(file, `${JSON.stringify(dump, null, 2)}\n`);
+    const checker = [
+      'import importlib.util, json, sys',
+      'spec = importlib.util.spec_from_file_location("fl", sys.argv[1]); lib = importlib.util.module_from_spec(spec); spec.loader.exec_module(lib)',
+      'bad = []',
+      'for item in json.load(open(sys.argv[2])):',
+      '    found = (lib.plain_check if item["kind"] == "plain" else lib.plain_label_check)(item["text"])',
+      '    if found: bad.append([item, found])',
+      'print(json.dumps(bad))'].join('\n');
+    const result = runSync('/usr/bin/python3', ['-I', '-c', checker, FACTORYLIB, file], {PYTHONDONTWRITEBYTECODE: '1'}, 60000);
+    equal(result.status, 0, result.stderr);
+    equal(JSON.parse(result.stdout), [], 'strings that fail the plain-words check');
+    dump.filter((item) => !item.deep).forEach((item) => check(!LEVEL3_WORDS.test(item.text), `Level 3 word on the build list: ${item.text}`));
+    await finishGuards(state);
+    await cleanupState(state);
   });
 }
 
@@ -1478,6 +1537,7 @@ async function main() {
     await olderCases(browser, temp);
     await honestCases(browser, temp);
     await lookCases(browser, temp);
+    await projectCases(browser, temp);
   } finally {
     for (const server of Array.from(liveServers)) await stopServer(server);
     await browser.close();
