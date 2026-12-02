@@ -39,6 +39,8 @@ COMMAND_HELP = (
     ("status", "show the live board in the terminal"),
     ("dashboard", "open the board in your browser (this computer only, read-only)"),
     ("finish", "mark the build finished (refuses while work is open)"),
+    ("hide", "hide a build from the dashboard's build list (nothing is deleted)"),
+    ("unhide", "show a hidden build in the build list again"),
     ("preflight", "check that the machine is ready"),
     ("trace-report", "write the run's trace report"),
     ("report-card", "write the run's report card"),
@@ -976,6 +978,8 @@ def render_status(data):
     if upcoming:
         nearest = min(upcoming, key=lambda stop: stop["mins_left"])
         head.append("%s in %s" % (nearest["label"], lib.words_for_duration(nearest["mins_left"] * 60)))
+    if head_build.get("hidden"):
+        head.append("Hidden from the build list")
     lines = ["   ".join(head)]
     goals = data.get("goals") or {}
     if goals.get("summary"):
@@ -1063,6 +1067,8 @@ def cmd_status(argv):
             return lib.EXIT.OK
         for item in builds:
             extra = "   %d waiting on you" % item["waiting"] if item["waiting"] else ""
+            if item.get("hidden"):
+                extra += "   hidden from the build list"
             print("%s/%s   %s   last activity %s%s" % (
                 item["project"], item["id"], item["state_label"], item["last_activity"] or "not recorded", extra))
         return lib.EXIT.OK
@@ -1094,6 +1100,38 @@ def cmd_status(argv):
 
 
 _DASH_BUILD_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+def _hide_command(argv, hidden):
+    """factory hide / unhide: one list in <Factory home>/config.json; never a build folder or its record."""
+    name = "hide" if hidden else "unhide"
+    p = _parser(name, "Hide a build from the dashboard's build list. Nothing is deleted: Factory only writes "
+                      "its name in the hidden_builds list of your settings file (config.json in the Factory "
+                      "home). The build still opens by its link." if hidden else
+                "Show a hidden build in the dashboard's build list again (takes it off hidden_builds).")
+    p.add_argument("build", help="the build, written project/id")
+    args = p.parse_args(argv)
+    key = args.build
+    if not lib.valid_build_key(key):
+        _fail(lib.EXIT.USAGE, "write the build as project/id, for example demo/greeter", "build name is not project/id")
+    project, build = key.split("/", 1)
+    if hidden and not (lib.build_dir_of(project, build) / "trace.jsonl").is_file():
+        _fail(lib.EXIT.MISSING, "no build called %s under %s" % (key, lib.runs_root()), "no such build")
+    changed = lib.set_build_hidden(key, hidden)
+    if hidden:
+        print(("%s is hidden from the build list. Nothing was deleted. To show it again: factory unhide %s"
+               % (key, key)) if changed else "%s was already hidden." % key)
+    else:
+        print("%s shows in the build list again." % key if changed else "%s was not hidden." % key)
+    return lib.EXIT.OK
+
+
+def cmd_hide(argv):
+    return _hide_command(argv, True)
+
+
+def cmd_unhide(argv):
+    return _hide_command(argv, False)
 
 
 def cmd_dashboard(argv):
@@ -1261,6 +1299,8 @@ def cmd_finish(argv):
 LOCAL = {"init": cmd_init, "new": cmd_new, "phase": cmd_phase, "log": cmd_log, "status": cmd_status}
 LOCAL["dashboard"] = cmd_dashboard
 LOCAL["finish"] = cmd_finish
+LOCAL["hide"] = cmd_hide
+LOCAL["unhide"] = cmd_unhide
 
 
 def _installed(name):

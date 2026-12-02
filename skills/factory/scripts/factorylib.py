@@ -1912,6 +1912,7 @@ KNOWN_KEYS += ("install_cmd", "run_as")  # the clean runner (runner.py)
 KNOWN_KEYS += ("services",)
 KNOWN_KEYS += ("research",)  # the researcher (research.py): in_build, stack, timeout_s
 KNOWN_KEYS += ("sandbox",)  # Factory's sandbox (sandbox.py): machine settings file only
+KNOWN_KEYS += ("hidden_builds",)  # builds hidden from the build list (factory hide), machine settings file
 # red team 7, C4: release commands (release.preflight, release.steps, release.smoke) run outside the sandbox with
 # the owner's keys, so only the owner's machine settings file defines them, per project folder:
 # "release": {"/path/to/project": {"preflight": [...], "steps": [...], "smoke": [...]}}
@@ -2251,6 +2252,10 @@ def _check_layer(raw, label, is_project, base_dir, effective_notify):
     words = raw.get("plain_words_ok")
     if words is not None and (not isinstance(words, list) or not all(isinstance(w, str) for w in words)):
         bad('"plain_words_ok" must be a list of words')
+
+    hidden = raw.get(HIDDEN_KEY)
+    if hidden is not None and (not isinstance(hidden, list) or not all(valid_build_key(item) for item in hidden)):
+        bad('"%s" must be a list of builds written project/id' % HIDDEN_KEY)
 
     timers = raw.get("timers")
     if timers is not None:
@@ -4127,9 +4132,11 @@ def _span_when(span, *fields):
     return None
 
 
-def _finish_marker(spans):
+def _finish_marker(spans, ignore_helpers=False):
     """The finish marker (TONIGHT-SPEC 2.2), or None: a `feature` span closed with status done and
-    no agent_call or command that started after its end. {"end": text, "end_e": epoch, "leftovers": list}."""
+    no agent_call or command that started after its end. {"end": text, "end_e": epoch, "leftovers": list}.
+    `ignore_helpers` (the board): the summary writer's own calls after the end do not reopen the build, as
+    they are never work on it (is_helper_call)."""
     best = None
     for span in spans:
         if span.get("kind") != "feature" or span.get("status") != "done":
@@ -4143,7 +4150,7 @@ def _finish_marker(spans):
         return None
     end_e, span = best
     for other in spans:
-        if other.get("kind") in ("agent_call", "command"):
+        if other.get("kind") in ("agent_call", "command") and not (ignore_helpers and is_helper_call(other)):
             started = _span_when(other, "start", "event")
             if started is not None and started > end_e:
                 return None
@@ -5071,7 +5078,12 @@ def goals_board(build_dir, plan_pieces=None, now_e=None):
     Read only. Returns {"items": [...], "summary": {...} or None, "warnings": [...], "words": [...],
     "pass_means": text}."""
     build_dir = Path(build_dir)
-    trusted, findings = trusted_record(build_dir, readonly=True)
+    trusted, findings, era = board_record(build_dir)
+    if era == ERA_OLDER:
+        # made with an older Factory: no goal, result, pass or badge is shown from it (not verified)
+        return {"items": [], "summary": None, "warnings": [], "words": [
+            {"word": w, "meaning": m} for w, m in GOAL_WORDS], "pass_means": WHAT_A_PASS_MEANS, "sandbox": None,
+            "older": True}
     if findings:
         # red team 7, C1: a record that does not match its seals or its anchor backs no result at all, so the
         # board shows one plain warning instead of results (no goal, pass or badge from a record in doubt)
@@ -5285,7 +5297,8 @@ def _first_sentence_lower(item):
 SIMPLE_WORDS = {"works": "Works", "broken": "Broken", "untested": "Not tested yet",
                 "choice": "Not tested, your choice", "person": "Needs a person to check"}
 SIMPLE_ORDER = ("broken", "untested", "choice", "person", "works")
-SIMPLE_BUILD_WORDS = {"working": "Working", "needs": "Needs you", "stuck": "Stuck", "done": "Done"}
+SIMPLE_BUILD_WORDS = {"working": "Working", "needs": "Needs you", "stuck": "Stuck", "done": "Done",
+                      "old": "Old, not finished"}
 PART_WORDS = {"done": "Done", "working": "Working", "stopped": "Stopped", "waiting": "Waits",
               "needs": "Needs you", "fixing": "Being fixed", "review": "Waits for a test"}
 OWNER_REQUEST_KIND = "owner_request"
@@ -5306,6 +5319,151 @@ NOTHING_LEFT_TEXT = "Nothing. Everything you asked for works, and the build is c
 SAFETY_BOXED = "All tests ran in a closed space on your Mac, away from your private files."
 SAFETY_OPEN = "These tests ran on this computer as your own user, so they could reach your files."
 SAFETY_NONE = "Factory has not run any tests of its own in this build yet."
+SAFETY_OLDER = "Factory cannot say how the tests in this build ran, because it was made with an older Factory."
+
+# Builds made before Factory anchored its records (display only). A record with no anchor at all (no anchor
+# file, no record.anchored marker) whose lines all predate the first kit that anchors records, and that holds
+# none of the line kinds only that kit writes, was made by an older Factory: the board shows its plain status
+# read from the record as it is, marked not verified, and never a checked result, a badge or anything else
+# from it. Nothing here is authority: approvals, waivers, merges and locks read trusted_record, which this
+# does not change. A record with no anchor that is new enough to have one is in doubt, like any record that
+# does not match its anchor.
+ANCHOR_ERA_START = "2026-11-30T00:00:00Z"
+ANCHOR_ERA_KINDS = GOAL_LINE_KINDS + (OWNER_REQUEST_KIND, AGENT_STEP_KIND, REFUSAL_KIND)
+_ERA_TIME_FIELDS = ("ts", "start", "end", "event")
+ERA_CURRENT, ERA_OLDER, ERA_NO_ANCHOR = "current", "older", "missing_anchor"
+OLDER_LABEL = "Made with an older Factory"
+OLDER_NOTE = "Not verified: this build was made before Factory sealed its records."
+OLDER_ACTIVITY = ("This build was made with an older Factory. What you see is read from its record as it is, "
+                  "and it is not verified.")
+ANCHOR_MISSING_FINDING = ("Record integrity: the record has no anchor, but it was written after Factory began "
+                          "anchoring its records, so lines removed from its end could not be found")
+# A build not finished and with no activity for longer than timers.old_s is old: one word, below active builds.
+OLD_AFTER_S = 7 * 24 * 3600
+OLD_WORD = SIMPLE_BUILD_WORDS["old"]
+
+
+def record_era(build_dir):
+    """ERA_CURRENT (the record has an anchor, or had one), ERA_OLDER (made before anchors, see above) or
+    ERA_NO_ANCHOR (no anchor, but new enough to have one). Read only; for display only."""
+    build_dir = Path(build_dir)
+    if read_anchor(build_dir) is not None or _anchored_marker(build_dir).exists():
+        return ERA_CURRENT
+    if anchor_path(build_dir).exists():
+        return ERA_NO_ANCHOR  # an anchor that cannot be read is no anchor
+    start = to_epoch(ANCHOR_ERA_START)
+    for line in raw_lines(build_dir):
+        if line.get("kind") in ANCHOR_ERA_KINDS:
+            return ERA_NO_ANCHOR
+        for field in _ERA_TIME_FIELDS:
+            when = to_epoch(line.get(field)) if isinstance(line.get(field), str) else None
+            if when is not None and when >= start:
+                return ERA_NO_ANCHOR
+    return ERA_OLDER
+
+
+def board_record(build_dir):
+    """(trusted lines, findings, era) for what the board shows. An older record backs nothing and is not in
+    doubt; a record with no anchor that should have one is in doubt; else trusted_record, read only."""
+    era = record_era(build_dir)
+    if era == ERA_OLDER:
+        return [], [], era
+    if era == ERA_NO_ANCHOR:
+        return [], [ANCHOR_MISSING_FINDING], era
+    trusted, findings = trusted_record(build_dir, readonly=True)
+    return trusted, findings, era
+
+
+def old_after_s(cfg=None, factory_home=None):
+    """timers.old_s from the settings given, else from <factory home>/config.json, else 7 days."""
+    given = cfg
+    if given is None:
+        try:
+            given = json.loads((Path(factory_home or home()) / "config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            given = None
+    timers = given.get("timers") if isinstance(given, dict) else None
+    value = timers.get("old_s") if isinstance(timers, dict) else None
+    return value if _is_number(value) and value > 0 else OLD_AFTER_S
+
+
+# Builds the owner hid from the build list (factory hide / unhide). Display only: one list, "hidden_builds", in the
+# machine settings file (<Factory home>/config.json). Hiding never touches a build folder or its record, and a
+# hidden build still opens by its link.
+HIDDEN_KEY = "hidden_builds"
+BUILD_KEY_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+def valid_build_key(text):
+    """True for "project/build" with two plain names (no path parts such as . or ..)."""
+    if not isinstance(text, str) or not BUILD_KEY_RE.match(text):
+        return False
+    return all(part not in (".", "..") for part in text.split("/"))
+
+
+def hidden_builds(factory_home=None):
+    """The set of "project/build" names hidden from the build list. Never raises."""
+    try:
+        value = json.loads((Path(factory_home or home()) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    listed = value.get(HIDDEN_KEY) if isinstance(value, dict) else None
+    if not isinstance(listed, list):
+        return set()
+    return {item for item in listed if valid_build_key(item)}
+
+
+def set_build_hidden(build_key, hidden, factory_home=None):
+    """Add `build_key` to the hidden list (hidden=True) or take it off. Returns True when the list changed.
+    Writes only <Factory home>/config.json, keeping every other setting, through a temporary file and a
+    rename. Raises ConfigError when the file is not a JSON object (it is then never rewritten)."""
+    path = Path(factory_home or home()) / "config.json"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = None
+    except OSError as exc:
+        raise ConfigError("factory: %s can't be read (%s)" % (path, exc.strerror or exc))
+    settings = {}
+    if text is not None:
+        try:
+            settings = json.loads(text, object_pairs_hook=_no_repeated_keys)
+        except ValueError as exc:
+            raise ConfigError("factory: %s is not valid JSON (%s), so it was not changed" % (path, exc))
+        if not isinstance(settings, dict):
+            raise ConfigError("factory: %s must hold a JSON object, so it was not changed" % path)
+    listed = settings.get(HIDDEN_KEY, [])
+    if not isinstance(listed, list) or not all(isinstance(item, str) for item in listed):
+        raise ConfigError('factory: "%s" in %s must be a list of builds written project/id, so it was not '
+                          'changed' % (HIDDEN_KEY, path))
+    if hidden and build_key in listed:
+        return False
+    if not hidden and build_key not in listed:
+        return False
+    settings[HIDDEN_KEY] = listed + [build_key] if hidden else [item for item in listed if item != build_key]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".%d.tmp" % os.getpid())
+    mode = (path.stat().st_mode & 0o777) if text is not None else 0o644
+    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        _write_all(fd, (json.dumps(settings, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(str(temp), str(path))
+    return True
+
+
+def _old_age_s(board_out, now_e):
+    """Seconds since the build's last activity when it is not finished and nothing runs, else None."""
+    build = board_out.get("build") or {}
+    if build.get("state") in ("done", "running", "waiting"):
+        return None
+    last = to_epoch(build.get("last_activity"))
+    if last is None or now_e is None:
+        return None
+    return max(0, now_e - last)
+
+
 _TOOL_WORDS = {"read": "Read", "edit": "Changed", "write": "Wrote", "multiedit": "Changed", "notebookedit": "Changed",
                "file_change": "Changed", "glob": "Looked for files", "grep": "Searched", "ls": "Listed",
                "webfetch": "Read a web page", "websearch": "Searched the web", "todowrite": "Wrote its to-do list",
@@ -5625,7 +5783,7 @@ def _duration_label_s(value):
 def _new_kind_lines(build_dir):
     """(owner request text, agent steps, refusals, in_doubt) from trusted record lines only."""
     try:
-        trusted, findings = trusted_record(build_dir, readonly=True)
+        trusted, findings, _era = board_record(build_dir)
     except Exception:
         trusted, findings = [], ["unreadable"]
     if findings:
@@ -5971,8 +6129,11 @@ def _safety(goals):
     return {"text": SAFETY_OPEN, "tone": "open"}
 
 
-def simple_board(board_out, build_dir, spans, states, now_e):
-    """The plain first screen (simple dashboard): see the section comment above. Never raises on content."""
+def simple_board(board_out, build_dir, spans, states, now_e, era=ERA_CURRENT, old_s=None):
+    """The plain first screen (simple dashboard): see the section comment above. Never raises on content.
+    `era` ERA_OLDER marks the build made with an older Factory (not verified); a build not finished and
+    quiet for longer than `old_s` seconds is old (one word, OLD_WORD)."""
+    older = era == ERA_OLDER
     goals = board_out.get("goals") or {}
     owner = board_out.get("owner") or {}
     plan_out = board_out.get("plan") or {}
@@ -6040,6 +6201,13 @@ def simple_board(board_out, build_dir, spans, states, now_e):
         word = "working"
         line = ("%d of %d parts done. Nothing is running right now." % (done, total)) if total else \
             "Nothing has been built yet."
+    age = _old_age_s(board_out, now_e)
+    old = bool(old_s) and age is not None and age > old_s
+    if old:
+        days = int(age // 86400)
+        word = "old"
+        line = "Nothing has happened in this build for %s, and it was never finished." % (
+            "1 day" if days == 1 else "%d days" % days)
     # what to do next: at most 2 actions, broken things first, then untested ones
     actions, later, busy = [], None, None
     if running:
@@ -6092,7 +6260,9 @@ def simple_board(board_out, build_dir, spans, states, now_e):
         else:
             actions.append({"title": "Ask Claude what comes next.", "say": "What happens next in this build?"})
     rows = _activity_rows(spans, states, plan_out, goal_items, names, steps, refusals, now_e)
-    if in_doubt:
+    if older:
+        missing = OLDER_ACTIVITY
+    elif in_doubt:
         missing = ("What was saved for this build was changed outside Factory, so the agent steps and the test "
                    "runs are not shown.")
     elif not steps:
@@ -6105,12 +6275,13 @@ def simple_board(board_out, build_dir, spans, states, now_e):
                  "outside Factory.")
     return {
         "word": SIMPLE_BUILD_WORDS[word], "word_key": word, "line": line, "alert": alert,
+        "older": {"label": OLDER_LABEL, "note": OLDER_NOTE} if older else None, "old": old,
         "asked": {"text": asked, "recorded": asked is not None,
                   "missing": None if asked is not None else (ASKED_DOUBT if in_doubt else ASKED_MISSING)},
         "answer": answer, "list": listing,
         "next": {"title": NEXT_TITLE, "actions": actions[:2], "later": later, "text": busy},
         "now": _now_panel(board_out, spans, states, names, steps, now_e, in_doubt),
-        "stuck": stuck, "safety": _safety(goals),
+        "stuck": stuck, "safety": {"text": SAFETY_OLDER, "tone": "none"} if older else _safety(goals),
         "activity": {"rows": rows, "missing": missing, "steps_recorded": bool(steps), "in_doubt": in_doubt,
                      "tag": NOT_RECORDED_TAG},
         "not_recorded_tag": NOT_RECORDED_TAG,
@@ -6298,7 +6469,7 @@ def board(build_dir, now_value=None, cfg=None):
         pieces.append(entry)
 
     # build header
-    marker = _finish_marker(spans)
+    marker = _finish_marker(spans, ignore_helpers=True)
     feature_closed = marker is not None
     running_any = any(s.get("kind") in ("agent_call", "command") and states[s["span_id"]] == "running"
                       and not is_helper_call(s) for s in spans)
@@ -6435,7 +6606,9 @@ def board(build_dir, now_value=None, cfg=None):
         # the phase was never moved on, but pieces were built
         shown_phase = "Building"
 
-    goal_rows = _goal_board(build_dir)
+    era = record_era(build_dir)
+    # proof.goal_board's results and badges come only from a record that is (or was) anchored
+    goal_rows = _goal_board(build_dir) if era == ERA_CURRENT else {"goals": [], "summary": {"total": 0, "line": None}}
     by_piece = {}
     for row in goal_rows["goals"]:
         by_piece.setdefault(row.get("piece"), []).append(row)
@@ -6467,8 +6640,14 @@ def board(build_dir, now_value=None, cfg=None):
         "deviations": _deviation_counts(build_dir),
         "goals": goals,
         "generated": now_text,
+        "record": {"era": era, "label": OLDER_LABEL if era == ERA_OLDER else None,
+                   "note": OLDER_NOTE if era == ERA_OLDER else None},
     }
-    out["simple"] = simple_board(out, build_dir, spans, states, now_e)
+    factory_home = build_dir.parent.parent.parent if build_dir.parent.parent.name == "runs" else None
+    out["build"]["hidden"] = factory_home is not None and "%s/%s" % (
+        build_dir.parent.name, build_dir.name) in hidden_builds(factory_home)
+    out["simple"] = simple_board(out, build_dir, spans, states, now_e, era=era,
+                                 old_s=old_after_s(cfg, factory_home))
     return out
 
 
@@ -6482,8 +6661,11 @@ def _goal_board(build_dir):
 
 
 def list_builds(factory_home=None, now_value=None, cfg=None):
-    """Every build under <home>/runs/<project>/<id>/, most recent activity first (SPEC 5.1)."""
+    """Every build under <home>/runs/<project>/<id>/, most recent activity first (SPEC 5.1); old builds (not
+    finished, quiet for longer than timers.old_s) come after every active one. `older` marks a build made with
+    an older Factory (record_era), whose status is read from its record as it is and is not verified."""
     root = runs_root(factory_home)
+    hidden = hidden_builds(factory_home)
     found = []
     try:
         projects = sorted(os.listdir(str(root)))
@@ -6508,12 +6690,17 @@ def list_builds(factory_home=None, now_value=None, cfg=None):
                               "state_label": "Log could not be read", "last_activity": None, "waiting": 0,
                               "title": None, "title_plain": title_plain_of(project, build, None),
                               "state_word": "Quiet", "simple_word": "Stuck", "simple_key": "stuck",
-                              "simple_line": "Factory could not read this build's log."})
+                              "simple_line": "Factory could not read this build's log.", "old": False,
+                              "older": False, "older_label": None, "older_note": None,
+                              "hidden": "%s/%s" % (project, build) in hidden})
                 continue
             meta = load_meta(path)
             title = meta.get("title") if isinstance(meta.get("title"), str) and meta.get("title") else None
             waiting = len(data["waiting_on_you"])
-            word = ("Needs you" if waiting > 0 or data["owner"].get("needs_you")
+            old = bool(data["simple"].get("old"))
+            older = data["simple"].get("older") or {}
+            word = (OLD_WORD if old
+                    else "Needs you" if waiting > 0 or data["owner"].get("needs_you")
                     else "Working" if data["build"]["state"] == "running"
                     else "Finished" if data["build"]["state"] == "done"
                     else "Stalled" if data["owner"].get("stalled")
@@ -6525,8 +6712,11 @@ def list_builds(factory_home=None, now_value=None, cfg=None):
                           "waiting": waiting, "title": title,
                           "title_plain": title_plain_of(project, build, title), "state_word": word,
                           "simple_word": data["simple"]["word"], "simple_key": data["simple"]["word_key"],
-                          "simple_line": data["simple"]["line"]})
-    found.sort(key=lambda item: (item["last_activity"] or "", item["project"], item["id"]), reverse=True)
+                          "simple_line": data["simple"]["line"], "old": old, "older": bool(older),
+                          "older_label": older.get("label"), "older_note": older.get("note"),
+                          "hidden": "%s/%s" % (project, build) in hidden})
+    found.sort(key=lambda item: (not item["old"], item["last_activity"] or "", item["project"], item["id"]),
+               reverse=True)
     return found
 
 

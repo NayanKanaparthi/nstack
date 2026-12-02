@@ -1601,6 +1601,92 @@
       "claims": [
         "Each refusal of Factory's agent relay, and each tool step that failed with \"Operation not permitted\", is a sealed refusal line."
       ]
+    },
+    {
+      "id": "board-older-builds",
+      "status": "enforced",
+      "text": "A build whose record has no anchor at all and predates the anchoring kit shows as made with an older Factory: its plain status as saved, marked not verified, with no goal result, pass or badge.",
+      "tests": [
+        "test_old_finished_build_is_made_with_an_older_factory_and_finished",
+        "test_old_sealed_build_shows_no_checked_results"
+      ],
+      "claims": [
+        "Builds made before Factory anchored its records: a build whose record has no anchor at all (no anchor file and no `record.anchored` marker), whose lines all predate 2026-11-30, and that holds none of the line kinds only the anchoring kit writes (`contract_run`, `contract_approval`, `goal_result`, `owner_request`, `agent_step`, `refusal`) shows on the dashboard as \"Made with an older Factory\": its plain status is read from the record as it is, marked \"Not verified\", and the board shows no goal result, pass or badge from it."
+      ]
+    },
+    {
+      "id": "board-older-display-only",
+      "status": "enforced",
+      "text": "Showing a build as made with an older Factory is display only: every authority reading still goes through trusted_record, unchanged.",
+      "tests": [
+        "test_authority_still_fails_closed_on_older_records"
+      ],
+      "claims": [
+        "This is display only: approvals, waivers, verdicts, merges and locks still read the record through `trusted_record`, which it does not change."
+      ]
+    },
+    {
+      "id": "board-no-anchor-warns",
+      "status": "enforced",
+      "text": "A record with no anchor that is new enough to have one shows the warning about a record changed outside Factory.",
+      "tests": [
+        "test_new_build_with_its_anchor_deleted_still_warns",
+        "test_new_build_with_its_anchor_and_marker_deleted_still_warns",
+        "test_an_anchor_era_line_kind_makes_a_record_new"
+      ],
+      "claims": [
+        "A record with no anchor that is newer than that, or that holds one of those kinds, shows the warning about a record changed outside Factory, like any record that does not match its anchor."
+      ]
+    },
+    {
+      "id": "board-finish-ignores-summaries",
+      "status": "enforced",
+      "text": "The summary writer's own calls after factory finish do not reopen a finished build on the board.",
+      "tests": [
+        "test_old_finished_build_is_made_with_an_older_factory_and_finished"
+      ],
+      "claims": [
+        "The summary writer's own calls after `factory finish` do not reopen a finished build on the board."
+      ]
+    },
+    {
+      "id": "build-list-old-builds",
+      "status": "enforced",
+      "text": "A build not finished and quiet for longer than timers.old_s shows Old, not finished, is listed after the active builds and is hidden behind one line; the headline counts only active builds.",
+      "tests": [
+        "test_old_abandoned_build_is_old_not_finished",
+        "test_old_builds_are_listed_after_active_ones",
+        "test_the_old_setting"
+      ],
+      "claims": [
+        "Old builds: a build that is not finished and has had no activity for longer than `timers.old_s` seconds (7 days unless you set it in `<Factory home>/config.json`) shows \"Old, not finished\" instead of Stuck or Stalled, is listed after every active build, and the build list hides old builds behind one \"Show N older builds\" line; the build list's headline counts only active builds."
+      ]
+    },
+    {
+      "id": "hide-writes-settings-only",
+      "status": "enforced",
+      "text": "factory hide and unhide change only the hidden_builds list in the machine settings file, never a build folder or its record.",
+      "tests": [
+        "test_hide_writes_the_list_and_touches_no_build",
+        "test_unhide_takes_it_off_the_list",
+        "test_a_settings_file_that_is_not_valid_json_is_never_overwritten",
+        "test_a_build_that_does_not_exist_is_refused_and_nothing_is_written"
+      ],
+      "claims": [
+        "Hidden builds: `factory hide <project/build>` writes the build's name in the `hidden_builds` list of your machine settings file (`<Factory home>/config.json`), keeping every other setting, and `factory unhide <project/build>` takes it off; neither touches a build folder or its record, and nothing is deleted."
+      ]
+    },
+    {
+      "id": "hidden-builds-shown-on-request",
+      "status": "enforced",
+      "text": "The build list leaves hidden builds out behind one line; a hidden build opens by its link, and status and the board mark it hidden.",
+      "tests": [
+        "test_the_build_list_board_and_status_mark_a_hidden_build",
+        "test_the_dashboard_still_opens_a_hidden_build_and_never_picks_it_first"
+      ],
+      "claims": [
+        "The build list leaves hidden builds out of the list and its headline, and one \"Show N hidden builds\" line shows them; a hidden build still opens by its link, the dashboard never opens one first, and `factory status` and the board data mark a build as hidden."
+      ]
     }
   ]
 }

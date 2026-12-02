@@ -402,11 +402,13 @@ class BuildListWordsExplained(_Case):
     """6. The word guide explains every word the build list uses, one plain line each."""
 
     def test_every_list_word_has_one_plain_line(self):
-        """The simple build list uses four words (Working, Needs you, Stuck, Done), each explained."""
+        """The simple build list uses four words (Working, Needs you, Stuck, Done), each explained, then the three
+        for older builds (Old, not finished; Made with an older Factory)."""
         app = (DASHBOARD / "app.js").read_text()
         block = app[app.index("var BUILD_WORDS = ["):app.index("var MEANING")]
         rows = re.findall(r"\['([^']+)', '([^']+)'\]", block)
-        self.assertEqual([r[0] for r in rows], ["Working", "Needs you", "Stuck", "Done"])
+        self.assertEqual([r[0] for r in rows], ["Working", "Needs you", "Stuck", "Done", "Old, not finished",
+                                                "Made with an older Factory"])
         for word, line in rows:
             with self.subTest(word=word):
                 self.assertEqual(self.lib.plain_label_check(word), [])
@@ -415,7 +417,8 @@ class BuildListWordsExplained(_Case):
         self.assertIn("rows(BUILD_WORDS);", app)
         self.assertIn("BUILD_WORDS.forEach(function (row) {", app)
         # every word the board can give a build in the list is explained
-        self.assertEqual(set(self.lib.SIMPLE_BUILD_WORDS.values()), {r[0] for r in rows})
+        self.assertEqual(set(self.lib.SIMPLE_BUILD_WORDS.values()) | {self.lib.OLDER_LABEL},
+                         {r[0] for r in rows})
         self.assertIn("pill(b.simple_key, b.simple_word)", app)
 
 

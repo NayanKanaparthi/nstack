@@ -31,7 +31,9 @@
     ['Working', 'The AI is working on this build, or it was busy a short time ago.'],
     ['Needs you', 'A question or a decision waits for you, or some things you asked for still need a fix or a test.'],
     ['Stuck', 'A part stopped early because something ran out or got stuck, or nothing has run for a long time.'],
-    ['Done', 'The build is closed and everything you asked for works. Nothing is left to do.']
+    ['Done', 'The build is closed and everything you asked for works. Nothing is left to do.'],
+    ['Old, not finished', 'Nothing has happened in this build for more than 7 days (you can change this in the settings), and it was never finished. Old builds are listed last, and hidden until you show them.'],
+    ['Made with an older Factory', 'Factory made this build before it began to seal its records. Its word and line are read from what was saved, as it is, and they are not verified.']
   ];
   var MEANING = {waiting: 0, building: 1, checking: 2, sent_back: 3, done: 4, stopped: 5, needs_you: 7, built: 9};
   var STATE_WORD = {
@@ -73,7 +75,9 @@
     itemTech: false,    // its technical details open
     agent: '',          // the open agent in "Right now"
     filter: 'all',
-    row: ''             // the open row in the Activity view
+    row: '',            // the open row in the Activity view
+    showOld: false,     // the build list shows the old builds (memory only)
+    showHidden: false   // the build list shows the builds the owner hid (factory hide; memory only)
   };
   var el = {};
 
@@ -719,6 +723,12 @@
     frag.appendChild(topRow(s));
     frag.appendChild(askedLine(s));
     if (str(s.alert, '')) frag.appendChild(plain(fx(h('div', 'fs-alert', s.alert), 'alert')));
+    if (s.older && typeof s.older === 'object') {
+      var ob = fx(h('div', 'fs-olderbox'), 'older');
+      add(ob, label(fx(h('b', 'fs-oldertag', str(s.older.label, 'Made with an older Factory')), 'older-label')),
+          document.createTextNode(' '), exempt(fx(h('span', '', str(s.older.note, '')), 'older-note'), 'older-record'));
+      frag.appendChild(ob);
+    }
     if (s.stuck) {
       frag.appendChild(stuckCard(s));
       var below = h('div', 'fs-below');
@@ -825,9 +835,14 @@
   }
 
   /* ---------- the build list ---------- */
+  function isHidden(b) { return b && b.hidden === true; }
+  function isOld(b) { return b && b.old === true && !isHidden(b); }
+
   function countLine() {
     var c = {needs: 0, working: 0, done: 0};
-    st.builds.forEach(function (b) {
+    var active = st.builds.filter(function (b) { return !isOld(b) && !isHidden(b); });
+    if (!active.length && st.builds.length) return 'No build is active right now.';
+    active.forEach(function (b) {
       var k = str(b.simple_key, 'working');
       if (k === 'stuck' || k === 'needs') c.needs += 1; else if (k === 'done') c.done += 1; else c.working += 1;
     });
@@ -848,17 +863,45 @@
     frag.appendChild(label(h('h2', 'fs-yb', 'Your builds')));
     frag.appendChild(plain(fx(h('p', 'fs-lead', countLine()), 'builds-count')));
     var list = fx(h('div', 'fs-builds'), 'builds');
-    st.builds.forEach(function (b) {
+    var old = st.builds.filter(isOld);
+    function addRow(b) {
       var key = buildKey(b);
-      var row = fx(btn('fs-brow' + (key === st.selected ? ' fs-sel' : '')), 'build-row');
+      var row = fx(btn('fs-brow' + (key === st.selected ? ' fs-sel' : '') + (isOld(b) ? ' fs-old' : '')), 'build-row');
       attr(row, 'data-build', key);
+      if (isOld(b)) attr(row, 'data-old', '1');
+      if (isHidden(b)) attr(row, 'data-hidden', '1');
       var left = h('span', 'fs-bleft');
       add(left, exempt(fx(h('span', 'fs-bname', str(b.title_plain, str(b.title, key))), 'build-row-name'), 'build-title'),
           plain(fx(h('span', 'fs-bline', str(b.simple_line, '')), 'build-row-line')));
+      if (isHidden(b)) left.appendChild(label(fx(h('span', 'fs-hiddentag', 'Hidden'), 'hidden-label')));
+      if (b.older === true) {
+        var older = fx(h('span', 'fs-bolder'), 'build-row-older');
+        add(older, label(fx(h('span', 'fs-oldertag', str(b.older_label, 'Made with an older Factory')), 'older-label')),
+            exempt(fx(h('span', 'fs-oldernote', str(b.older_note, '')), 'older-note'), 'older-record'));
+        left.appendChild(older);
+      }
       add(row, left, pill(b.simple_key, b.simple_word), h('span', 'fs-chev', '›'));
       row.addEventListener('click', function () { choose(key); });
       list.appendChild(row);
-    });
+    }
+    st.builds.filter(function (b) { return !isOld(b) && !isHidden(b); }).forEach(addRow);
+    if (old.length) {
+      var more = label(fx(btn('fs-showold', st.showOld ? 'Hide the older builds' :
+        (old.length === 1 ? 'Show 1 older build' : 'Show ' + old.length + ' older builds')), 'show-old'));
+      attr(more, 'aria-expanded', st.showOld ? 'true' : 'false');
+      more.addEventListener('click', function () { st.showOld = !st.showOld; render(true); });
+      list.appendChild(more);
+      if (st.showOld) old.forEach(addRow);
+    }
+    var hid = st.builds.filter(isHidden);
+    if (hid.length) {
+      var reveal = label(fx(btn('fs-showold', st.showHidden ? 'Stop showing the hidden builds' :
+        (hid.length === 1 ? 'Show 1 hidden build' : 'Show ' + hid.length + ' hidden builds')), 'show-hidden'));
+      attr(reveal, 'aria-expanded', st.showHidden ? 'true' : 'false');
+      reveal.addEventListener('click', function () { st.showHidden = !st.showHidden; render(true); });
+      list.appendChild(reveal);
+      if (st.showHidden) hid.forEach(addRow);
+    }
     frag.appendChild(list);
     var d = deep(fx(h('details', 'fs-howbuilt fs-wordguide'), 'build-words'));
     d.appendChild(label(h('summary', '', 'What do these words mean?')));

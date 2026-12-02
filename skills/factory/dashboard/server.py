@@ -183,7 +183,8 @@ def _payload(lib, home, wanted):
     if wanted is None:
         if not builds:
             return 200, {"ok": True, "builds": [], "selected": None, "board": None}
-        wanted = "%s/%s" % (builds[0]["project"], builds[0]["id"])
+        shown = [b for b in builds if not b.get("hidden")] or builds  # a hidden build opens only by its link
+        wanted = "%s/%s" % (shown[0]["project"], shown[0]["id"])
     project, build = wanted.split("/", 1)
     build_dir = root / project / build
     if not build_dir.is_dir():

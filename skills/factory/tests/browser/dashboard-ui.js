@@ -11,6 +11,8 @@ const readline = require('readline');
 const ROOT = path.resolve(__dirname, '../../../..');
 const FACTORY = path.join(ROOT, 'skills/factory/scripts/factory.py');
 const FIXTURE = path.join(ROOT, 'skills/factory/tests/fixtures/dashboard/make_dashboard_fixtures.py');
+const OLDER_FIXTURE = path.join(ROOT, 'skills/factory/tests/fixtures/dashboard/make_older_fixtures.py');
+const OLDER_NOW = '2026-12-02T18:30:00Z';
 const FACTORYLIB = path.join(ROOT, 'skills/factory/scripts/factorylib.py');
 const EVIDENCE = path.resolve(process.env.FACTORY_UI_SCREENSHOT_DIR || path.join(os.tmpdir(), 'factory-dashboard-evidence'));
 const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -533,10 +535,10 @@ async function pageCases(browser, home) {
   await test('T-DB-58', async () => {
     const state = await openState(browser, home, 'pg1', {seen: true}); await settleData(state.page);
     await openLegend(state.page);
-    // ten words for the pieces, then the four words the build list uses
-    equal(await state.page.locator('[data-fx=legend-row]').count(), 14);
+    // ten words for the pieces, then the six words the build list uses (four, then two for older builds)
+    equal(await state.page.locator('[data-fx=legend-row]').count(), 16);
     equal(await state.page.locator('[data-fx=legend-title]').allInnerTexts(), ['Waiting', 'Building', 'Being checked', 'Sent back', 'Done', 'Stopped', "Didn't finish (shown as 'failed' in technical details)", 'Waiting for you', 'Try 2', 'Built, not reviewed yet',
-      'Working', 'Needs you', 'Stuck', 'Done']);
+      'Working', 'Needs you', 'Stuck', 'Done', 'Old, not finished', 'Made with an older Factory']);
     equal(await state.page.locator('[data-fx=legend-group]').textContent(), 'Words in the build list');
     await cleanupState(state);
   });
@@ -983,7 +985,7 @@ async function goalCases(browser, home) {
     await state.page.getByText('What do these words mean?', {exact: true}).click();
     equal(await state.page.locator('[data-fx=legend-group]').allTextContents(), ['Words in the build list', 'Words about goals']);
     const titles = await state.page.locator('[data-fx=legend-title]').allInnerTexts();
-    equal(titles.length, 14 + 20);
+    equal(titles.length, 16 + 20);
     for (const word of ['Its check passed', 'Failed', "Couldn't tell", 'Not checked for real', 'Not checked yet', 'Used the real service',
       "Caught Factory's code changes", 'Sandboxed (macOS)', 'Not sandboxed', 'Same user', 'Needs review', 'Normal run', 'Break by Factory', 'Thrown out',
       'Wrong reply', 'Service down', 'Control run', 'Evidence', 'Contract', 'Goal']) check(titles.includes(word), `${word} missing from the word guide`);
@@ -1133,12 +1135,13 @@ async function simpleCases(browser, home) {
   });
 
   await test('T-DB-102', async () => {
-    // The build list explains its four words in plain lines (Level 3, closed).
+    // The build list explains its words in plain lines (Level 3, closed): four, then two for older builds.
     const state = await openState(browser, home, 'pg1', {seen: true, path: '/?view=builds'}); await settleData(state.page);
     equal(await state.page.title(), 'Your builds · factory');
     check(!(await state.page.locator('details[data-fx=build-words]').evaluate((d) => d.open)), 'the word guide is open');
     await state.page.locator('details[data-fx=build-words] > summary').click();
-    equal(await state.page.locator('[data-fx=build-word-row] b').allInnerTexts(), ['Working', 'Needs you', 'Stuck', 'Done']);
+    equal(await state.page.locator('[data-fx=build-word-row] b').allInnerTexts(), ['Working', 'Needs you', 'Stuck', 'Done',
+      'Old, not finished', 'Made with an older Factory']);
     await cleanupState(state);
   });
 
@@ -1174,6 +1177,110 @@ async function simpleCases(browser, home) {
   });
 }
 
+/* ---------- older builds: made with an older Factory, and old builds never finished ---------- */
+async function olderCases(browser, temp) {
+  const home = path.join(temp, 'older-home');
+  const made = runSync('/usr/bin/python3', ['-I', OLDER_FIXTURE, home], null, 60000);
+  if (made.status !== 0) fail(`older fixture generation failed: ${made.stdout}${made.stderr}`);
+  const open = (suffix) => openState(browser, home, 'older', {seen: true, now: OLDER_NOW, path: suffix});
+
+  await test('T-DB-110', async () => {
+    // The build list: the headline counts only active builds, old builds hide behind one line, last.
+    const state = await open('/?view=builds'); await settleData(state.page);
+    equal(await state.page.locator('[data-fx=builds-count]').innerText(), '2 builds need you. 2 are done.');
+    const rows = () => state.page.locator('[data-fx=build-row]').evaluateAll((nodes) => nodes.map((n) => [
+      n.getAttribute('data-build'), n.querySelector('[data-fx=build-word]').textContent]));
+    equal(await rows(), [['toy/new-no-anchor', 'Needs you'], ['toy/active', 'Needs you'],
+      ['notes/old-sealed', 'Done'], ['factory/old-finished', 'Done']]);
+    equal(await state.page.locator('[data-fx=show-old]').innerText(), 'Show 3 older builds');
+    equal(await state.page.locator('[data-fx=show-old]').getAttribute('aria-expanded'), 'false');
+    const finished = state.page.locator('[data-fx=build-row][data-build="factory/old-finished"]');
+    equal(await finished.locator('[data-fx=older-label]').innerText(), 'Made with an older Factory');
+    equal(await finished.locator('[data-fx=older-note]').innerText(), 'Not verified: this build was made before Factory sealed its records.');
+    equal(await finished.locator('[data-fx=older-note]').getAttribute('data-exempt-kind'), 'older-record');
+    equal(await finished.locator('[data-fx=build-row-line]').innerText(), 'Everything is finished. Nothing is left to do.');
+    equal(await state.page.locator('[data-fx=build-row][data-build="toy/active"] [data-fx=build-row-older]').count(), 0);
+    equal(await unmarkedText(state.page), [], 'unmarked build list text');
+    for (const line of await levelOneTwoStrings(state.page)) check(!LEVEL3_WORDS.test(line), `Level 3 word on the build list: ${line}`);
+    await settleMotion(state.page);
+    await state.page.screenshot({path: shot('T-DB-110-older-build-list.png'), fullPage: true});
+    await state.page.locator('[data-fx=show-old]').click();
+    equal(await state.page.locator('[data-fx=show-old]').innerText(), 'Hide the older builds');
+    equal((await rows()).slice(4), [['toy/old-shout', 'Old, not finished'], ['proj/old-first-try', 'Old, not finished'],
+      ['demo/old-abandoned', 'Old, not finished']]);
+    equal(await state.page.locator('[data-fx=build-row][data-old="1"]').count(), 3);
+    equal(await state.page.locator('[data-fx=build-row][data-build="demo/old-abandoned"] [data-fx=build-row-line]').innerText(),
+      'Nothing has happened in this build for 11 days, and it was never finished.');
+    equal(await state.page.locator('[data-fx=builds-count]').innerText(), '2 builds need you. 2 are done.');
+    await settleMotion(state.page);
+    await state.page.screenshot({path: shot('T-DB-110-older-build-list-shown.png'), fullPage: true});
+    await state.page.locator('details[data-fx=build-words] > summary').click();
+    equal(await state.page.locator('[data-fx=build-word-row] b').allInnerTexts(),
+      ['Working', 'Needs you', 'Stuck', 'Done', 'Old, not finished', 'Made with an older Factory']);
+    await finishGuards(state);
+    await cleanupState(state);
+  });
+
+  await test('T-DB-111', async () => {
+    // A build made with an older Factory: its status as saved, not verified, no alarm, nothing checked.
+    const state = await open('/?build=factory/old-finished'); await settleData(state.page);
+    equal(await state.page.locator('[data-fx=build-word]').innerText(), 'Done');
+    equal(await state.page.locator('[data-fx=older] [data-fx=older-label]').innerText(), 'Made with an older Factory');
+    equal(await state.page.locator('[data-fx=older] [data-fx=older-note]').innerText(), 'Not verified: this build was made before Factory sealed its records.');
+    equal(await state.page.locator('[data-fx=alert]').count(), 0, 'no changed-outside-Factory alarm on an older build');
+    equal(await state.page.locator('[data-fx=thing]').count(), 0, 'nothing shown as checked');
+    check(!(await state.page.locator('.fx2-data').innerText()).includes('changed outside Factory'), 'changed outside Factory shown');
+    equal(await state.page.locator('[data-fx=asked-missing]').innerText(), 'Factory did not save your own words for this build.');
+    equal(await unmarkedText(state.page), [], 'unmarked older build text');
+    for (const line of await levelOneTwoStrings(state.page)) check(!LEVEL3_WORDS.test(line), `Level 3 word on the first screen: ${line}`);
+    await settleMotion(state.page);
+    await state.page.screenshot({path: shot('T-DB-111-older-finished.png'), fullPage: true});
+    await finishGuards(state);
+    await cleanupState(state);
+    // a new build whose anchor was deleted still says its record was changed outside Factory
+    const doubt = await open('/?build=toy/new-no-anchor'); await settleData(doubt.page);
+    check((await doubt.page.locator('[data-fx=alert]').innerText()).includes('changed outside Factory'), 'the doubt alert is missing');
+    equal(await doubt.page.locator('[data-fx=older]').count(), 0);
+    await settleMotion(doubt.page);
+    await doubt.page.screenshot({path: shot('T-DB-111-new-no-anchor.png'), fullPage: true});
+    await finishGuards(doubt);
+    await cleanupState(doubt);
+  });
+
+  await test('T-DB-112', async () => {
+    // Builds the owner hid (factory hide): left out of the list and the headline, one line shows them,
+    // and a hidden build still opens by its link.
+    for (const build of ['factory/old-finished', 'proj/old-first-try']) {
+      const hid = runSync('/usr/bin/python3', [FACTORY, 'hide', build],
+        {FACTORY_HOME: home, HOME: path.dirname(home), FACTORY_OSASCRIPT_BIN: '/usr/bin/false', PYTHONDONTWRITEBYTECODE: '1'}, 20000);
+      if (hid.status !== 0) fail(`factory hide ${build} failed: ${hid.stdout}${hid.stderr}`);
+    }
+    const state = await open('/?view=builds'); await settleData(state.page);
+    equal(await state.page.locator('[data-fx=builds-count]').innerText(), '2 builds need you. 1 is done.');
+    const shown = () => state.page.locator('[data-fx=build-row]').evaluateAll((nodes) => nodes.map((n) => n.getAttribute('data-build')));
+    equal(await shown(), ['toy/new-no-anchor', 'toy/active', 'notes/old-sealed']);
+    equal(await state.page.locator('[data-fx=show-old]').innerText(), 'Show 2 older builds');
+    equal(await state.page.locator('[data-fx=show-hidden]').innerText(), 'Show 2 hidden builds');
+    await state.page.locator('[data-fx=show-hidden]').click();
+    equal(await state.page.locator('[data-fx=show-hidden]').innerText(), 'Stop showing the hidden builds');
+    equal(await state.page.locator('[data-fx=build-row][data-hidden="1"]').evaluateAll((nodes) => nodes.map((n) => n.getAttribute('data-build'))),
+      ['factory/old-finished', 'proj/old-first-try']);
+    equal(await state.page.locator('[data-fx=build-row][data-hidden="1"] [data-fx=hidden-label]').allInnerTexts(), ['Hidden', 'Hidden']);
+    equal(await state.page.locator('[data-fx=builds-count]').innerText(), '2 builds need you. 1 is done.');
+    equal(await unmarkedText(state.page), [], 'unmarked build list text');
+    for (const line of await levelOneTwoStrings(state.page)) check(!LEVEL3_WORDS.test(line), `Level 3 word on the build list: ${line}`);
+    await settleMotion(state.page);
+    await state.page.screenshot({path: shot('T-DB-112-hidden-builds-shown.png'), fullPage: true});
+    await finishGuards(state);
+    await cleanupState(state);
+    const link = await open('/?build=factory/old-finished'); await settleData(link.page);
+    equal(await link.page.locator('[data-fx=build-name]').innerText(), 'Make the factory loop on goals');
+    equal(await link.page.locator('[data-fx=build-word]').innerText(), 'Done');
+    await finishGuards(link);
+    await cleanupState(link);
+  });
+}
+
 async function main() {
   let version;
   try { version = require('playwright/package.json').version; }
@@ -1199,6 +1306,7 @@ async function main() {
     await screenshotCases(browser, home);
     await goalCases(browser, home);
     await simpleCases(browser, home);
+    await olderCases(browser, temp);
   } finally {
     for (const server of Array.from(liveServers)) await stopServer(server);
     await browser.close();
