@@ -64,6 +64,8 @@ COMMAND_HELP = (
     ("breaks", "preview the small deliberate breaks Factory makes to test a check"),
     ("research", "look up how others solve a problem: options with sources and one recommendation"),
     ("report", "the facts for the owner, and a check of a draft message against them"),
+    ("spend", "the owner's spending and usage rules, and the answer to a usage question"),
+    ("decide", "record an owner instruction in the owner's words, and what it covers"),
 )
 # One fixed table from command to file. A part that is not built yet says so, and a file added
 # later is found without changing this file (G0.2).
@@ -77,6 +79,8 @@ SEAMS = {
 SEAMS["services"] = "gateway"
 SEAMS["research"] = "research"
 SEAMS["report"] = "report"
+SEAMS["spend"] = "spend"
+SEAMS["decide"] = "decide"
 # Help for the engine commands, printed by factory itself: asking for help never runs a command.
 SEAM_HELP = {
     "graph": ("factory graph check [plan folder or GRAPH.yaml] [--json]",
@@ -137,6 +141,21 @@ SEAM_HELP["report"] = (
     "this way go there. --check-message checks a draft and never saves it: each number must match the field it "
     "names, model names must be in the facts, and claim words such as independent, all tests pass, proven, "
     "verified, done, ready to ship or secure, and their synonyms, need their flag.")
+SEAM_HELP["spend"] = (
+    "factory spend set --mode keep|save [--lower ROLE=MODEL ...] --note \"...\" | show [--json] | "
+    "answer <question id> --choice wait|fallback|raise|stop [--model NAME] [--until TIME]",
+    "Your spending and usage rules, set at plan approval and run by you, never by an agent: keep (no role is moved to "
+    "a smaller model to save usage) or save (only the roles you list, in that order, never below the model you name). "
+    "When a model call stops for a usage limit, Factory launches nothing smaller and skips no step: it asks you once "
+    "(wait until the reset time, allow a named fallback once, raise the limit, or stop), and answer records your "
+    "choice.")
+SEAM_HELP["decide"] = (
+    "factory decide \"<the owner's words>\" [--roles maker,planner] [--pieces P1] | confirm <decision> --role R | "
+    "--piece P | show [--json]",
+    "Record an instruction in your own words and what it covers. A role is covered only when the words name it "
+    "(builder, planner, checker, ...) or you confirm it yourself with confirm; anything else asked for is refused and "
+    "a ready question is printed. A launch or a settings entry that relies on a decision is refused for a role it does "
+    "not cover. factory status and the owner report show what was recorded.")
 SEAM_HELP["services"] = (
     "factory services check [--connect] [--json]",
     "List each outside service in the settings: whether the gateway can carry it (anything it cannot carry "
@@ -1022,6 +1041,21 @@ def goal_status_lines(item):
     return out
 
 
+def _owner_words(build_dir):
+    """The owner's recorded decisions (decide.py) and spending rules and answers (spend.py), as plain lines."""
+    out = []
+    for name, getter in (("decide", "echo_lines"), ("spend", "summary_lines")):
+        try:
+            module = importlib.import_module(name)
+            lines = getattr(module, getter)(build_dir)
+        except Exception:
+            continue
+        if name == "spend" and len(lines) == 1 and not module.rules(build_dir):
+            continue  # nothing recorded: the board stays as it was
+        out.extend(lines)
+    return out
+
+
 def cmd_status(argv):
     p = _parser("status", "Show the live board for the current build.")
     p.add_argument("--build")
@@ -1042,9 +1076,12 @@ def cmd_status(argv):
         return lib.EXIT.OK
     build = lib.select_build(args)
     data = lib.board(build.dir, None, cfg)
+    owner_words = _owner_words(build.dir)
     if args.json:
         if args.raw_lines:
             data["raw_lines"] = lib.raw_lines(build.dir)
+        if owner_words:
+            data["owner_decisions"] = owner_words
         print(json.dumps(data, indent=2))
         return lib.EXIT.OK
     if not lib.read_build(build.dir)["spans"]:
@@ -1053,6 +1090,11 @@ def cmd_status(argv):
             print("WARNING " + warning)
         return lib.EXIT.OK
     print(render_status(data))
+    if owner_words:
+        # issues 13 and 35: what was recorded from the owner, in the owner's words, and what it covers
+        print("What you decided, as recorded:")
+        for text in owner_words:
+            print("  " + text)
     missing = len(lib.spans_needing_plain(lib.read_build(build.dir)["spans"]))
     if missing:
         print("%d step%s no plain summary yet. Run: factory plain" % (

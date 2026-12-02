@@ -134,10 +134,12 @@ OWNER_TERMINAL = TESTS_DIR / "owner_terminal.py"
 
 
 def owner_argv(argv):
-    """The owner's approvals and waivers run as from the owner's own terminal (owner_terminal.py): never
-    as a child of the agent that may be running these tests, which Factory refuses."""
+    """The owner's approvals and waivers, spending rules, usage answers and decision confirmations (issues 13 and
+    35) run as from the owner's own terminal (owner_terminal.py): never as a child of the agent that may be running
+    these tests, which Factory refuses."""
     args = list(argv)
-    if args[2:4] in (["contracts", "approve"], ["contracts", "waive"]):
+    if args[2:4] in (["contracts", "approve"], ["contracts", "waive"], ["spend", "set"], ["spend", "answer"],
+                     ["decide", "confirm"]):
         return [sys.executable, str(OWNER_TERMINAL)] + args
     return args
 

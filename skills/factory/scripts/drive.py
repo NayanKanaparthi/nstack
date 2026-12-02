@@ -99,6 +99,7 @@ def launch_question(name, reason, plain_check=None):
 
 
 LAUNCH_RECOMMEND = "Fix the settings, then reopen the piece and run the build again."
+USAGE_MARK = "a usage question is open for the owner"  # spend.MARK: the launch stopped for usage and asked already
 
 
 class _Driver(object):
@@ -462,6 +463,8 @@ class _Driver(object):
         opener = getattr(self.hooks, "open_question", None)
         if not callable(opener):
             return
+        if USAGE_MARK in str(detail or ""):
+            return  # issue 13: the usage limit already opened its one question for the owner (spend.py)
         check = None
         try:
             check = importlib.import_module("factorylib").plain_check

@@ -903,8 +903,8 @@ class _Gate(object):
         if self.stop == "call_limit":
             out["stop"] = "call_limit"
             name = self.ctx.get("plain_name") or "This piece"
-            out["question"] = ("%s reached your limit on real calls to outside services. Raise the limit, "
-                               "or stop it?" % name)
+            out["question"] = ("%s reached your limit on real calls to outside services, so its checks stopped and "
+                               "none was skipped. Raise the limit, or stop it?" % name)
             out["sent_back"].append("The owner's limit on real calls to outside services was reached, so the "
                                     "contract runs stopped.")
         out["summary"] = checker_summary(out)

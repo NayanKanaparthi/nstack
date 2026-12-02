@@ -92,9 +92,9 @@
     {
       "id": "never-delete",
       "status": "on trust",
-      "text": "Nothing that existed before the build is deleted or overwritten.",
+      "text": "Never delete or overwrite anything that existed before this build; scratch the build made itself may go.",
       "claims": [
-        "Outputs are new files."
+        "Never delete or overwrite anything that existed before this build; scratch the build made itself may go."
       ]
     },
     {
@@ -1573,6 +1573,78 @@
         "Then each port is checked once more: a port that anything still holds, or that lsof could not check, is not given back but kept reserved with the reason (`ports_kept` on the closing line, `kept` in the port book), and no builder gets it until lsof finds nothing on it.",
         "When a leftover could not be found or stopped, the closing line says so (`builder_left_running.clean` false, with `why`), and the driver does not merge that piece's copy: before each merge it looks again, by process id, and stops what that call left; it merges once nothing is left, and otherwise waits and tells you why.",
         "A builder may start the app it builds on its `FACTORY_BUILDER_PORTS` to try it (on 127.0.0.1), and Factory stops everything it started when its call ends."
+      ]
+    },
+    {
+      "id": "personal-areas-closed",
+      "status": "enforced",
+      "text": "Agents and project commands cannot read the owner's personal areas (Desktop, Documents, Downloads, Pictures, Movies, Music, the Library folder with iCloud Drive, the Trash and other volumes) except their own folders, their copy's git folder, the kit and the tool folders they need, a project kept on the Desktop still works from its copy, and every agent prompt starts with the stay-in-your-folder block.",
+      "tests": [
+        "test_an_agent_cannot_search_the_owners_personal_areas",
+        "test_a_project_command_cannot_search_the_owners_personal_areas",
+        "test_a_project_kept_on_the_desktop_still_works_from_its_copy",
+        "test_the_tools_an_agent_needs_still_work_inside_the_sandbox",
+        "test_every_agent_prompt_carries_the_stay_in_your_folder_block",
+        "test_G3_3_prompt_starts_with_exact_fixed_boundary_and_notifications_are_off"
+      ],
+      "claims": [
+        "Agents and project commands cannot read your personal areas (Desktop, Documents, Downloads, Pictures, Movies, Music, the Library folder with iCloud Drive, the Trash and other volumes), so a search of your home folder or the whole disk finds nothing there and shows no privacy prompt; they may still read their own folders, the git folder their copy points to, the kit and the tool folders they need.",
+        "A project you keep on your Desktop still works: its piece copies live in the Factory copies folder, and git inside a copy may read the project's git folder.",
+        "Every agent prompt starts with the fixed machine rules, which say to stay in the work folder and to find a program with `which` or `command -v`, never with a search of the home folder or the whole disk."
+      ]
+    },
+    {
+      "id": "keep-what-was-there",
+      "status": "enforced",
+      "text": "A merge that deletes or replaces a file that existed before the build and that the piece does not own is refused, and inside the sandbox agents and project commands cannot rewrite the owner's git history or delete outside their copy and temporary folders.",
+      "tests": [
+        "test_a_merge_that_deletes_a_file_from_before_the_build_is_refused",
+        "test_a_merge_that_replaces_a_file_from_before_the_build_is_refused",
+        "test_files_the_piece_owns_and_files_the_build_made_still_merge",
+        "test_an_agent_cannot_rewrite_the_owners_history",
+        "test_an_agent_cannot_delete_outside_its_copy_and_temporary_folder",
+        "test_a_project_command_cannot_delete_outside_its_run_folders"
+      ],
+      "claims": [
+        "A merge that deletes or replaces a file that was in the project before this build and that the piece does not own is refused, and nothing is merged.",
+        "Inside the sandbox, agents and project commands cannot rewrite your git history (reset, amend, rebase, moving or deleting a branch or tag, expiring the reflog, pruning, force pushing) and cannot delete anything outside their copy and temporary folders."
+      ]
+    },
+    {
+      "id": "usage-is-the-owners",
+      "status": "enforced",
+      "text": "When a model call stops for a usage limit, Factory launches nothing smaller and skips no step: it opens one owner question and records the owner's answer; a role is moved to a smaller model to save usage only through the owner's spending rules, an answered question or a decision that covers it; preflight shows headroom where it can be read and says plainly where it cannot.",
+      "tests": [
+        "test_a_usage_limit_opens_one_question_and_launches_nothing_lower",
+        "test_the_picker_never_moves_down_from_a_spent_model_and_a_fallback_is_used_once_on_the_owners_answer",
+        "test_a_wait_answer_holds_the_role_until_the_time_given",
+        "test_only_the_owner_answers_and_an_agent_cannot",
+        "test_an_override_to_save_usage_is_refused_without_rules_and_below_the_floor",
+        "test_the_owners_save_rules_allow_the_listed_role_down_to_its_floor",
+        "test_a_settings_change_after_approval_that_lowers_a_role_is_refused",
+        "test_spending_rules_are_the_owners_only",
+        "test_preflight_says_plainly_where_remaining_usage_cannot_be_read"
+      ],
+      "claims": [
+        "When a model call stops for a usage limit, Factory launches nothing smaller and skips no step: it opens one plain question with your choices (wait until the reset time when it is known, allow a named fallback once, raise the limit, or stop) and records your answer.",
+        "A role is moved to a smaller model to save usage only through your spending rules (`factory spend set`), your answer to that question, or a decision of yours that covers that role; a later settings change that gives a role a smaller model than at plan approval is refused at launch without one.",
+        "Preflight shows the real calls left to an outside service in the current build, and says plainly that Claude Code's and Codex's remaining usage cannot be read."
+      ]
+    },
+    {
+      "id": "decision-scope",
+      "status": "enforced",
+      "text": "An owner decision covers only the roles its words name or the owner confirms; a launch or a role's settings that rely on it are refused for other roles, and status and the owner report echo it in the owner's words.",
+      "tests": [
+        "test_the_cheaper_model_for_builders_does_not_cover_the_planner_and_a_ready_question_is_printed",
+        "test_the_role_word_table",
+        "test_a_launch_relying_on_a_decision_is_refused_for_a_role_it_does_not_cover",
+        "test_a_settings_entry_relying_on_a_decision_is_refused_until_the_owner_confirms",
+        "test_status_and_the_owner_report_echo_what_was_recorded"
+      ],
+      "claims": [
+        "`factory decide` keeps your words and covers only the roles they name (builder, planner, checker and so on) or that you confirm yourself; a role it does not name is refused and a ready question for you is printed.",
+        "A launch or a role's settings that rely on a decision are refused for a role it does not cover, and `factory status` and the owner report show each decision in your words with what it covers."
       ]
     }
   ]
