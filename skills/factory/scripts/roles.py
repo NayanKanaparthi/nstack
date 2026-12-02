@@ -411,6 +411,7 @@ def cmd_run_role(argv):
     p.add_argument("--builder-failures", dest="builder_failures", type=int, default=None)
     p.add_argument("--text-only", dest="text_only", action="store_true")
     p.add_argument("--research", action="store_true")
+    p.add_argument("--explore")  # the explorer (explore.py): its session file in the build folder
     args = p.parse_args(list(argv))
 
     if args.model is not None:
@@ -474,6 +475,23 @@ def cmd_run_role(argv):
     restricted = _restricted(model, cfg, runner_name)
     # --text-only (the contract review): the reviewer gets only the prompt. Its verified text-only command
     # when the runner has one, and always an empty folder to work in, never the project.
+    session = None
+    if args.explore is not None:
+        # The explorer: only a session explore.py put in the build folder and on the sealed record, with the app it
+        # explores already started on the call's own private port (explore.py, launch_problem)
+        import explore
+        session, problem = explore.launch_session(args.explore, lib.select_build(args).dir, args.call, args.role,
+                                                   args.input)
+        if problem:
+            _fail(lib.EXIT.USAGE, problem, "explorer session not prepared by Factory")
+        if not _is_claude(runner_name, _fill(runner.get("cmd") or [], chosen, effort)):
+            _fail(lib.EXIT.USAGE, "the explorer runs only with the claude runner: it is the one Factory starts with "
+                  "exactly one MCP server (the browser tool) and no other tools. Not launched.",
+                  "explorer runner is not claude")
+        if restricted or args.text_only or args.research:
+            _fail(lib.EXIT.USAGE, "the explorer uses a browser tool, so it never runs on a free model, a model that may "
+                  "keep what it is sent, or as a text-only or research call. Not launched.",
+                  "explorer on a restricted model")
     text_only = bool(args.text_only) or restricted or args.research
     key = "text_only_cmd" if restricted or (args.text_only and runner.get("text_only_verified") is True
                                             and runner.get("text_only_cmd")) else "cmd"
@@ -518,7 +536,9 @@ def cmd_run_role(argv):
         if problem:
             _fail(lib.EXIT.USAGE, problem, "research prompt not approved or not plain public words")
     argv_out = _fill(cmd, chosen, effort)
-    if _is_claude(runner_name, argv_out):
+    if session is not None:
+        argv_out = explore.explorer_argv(argv_out, session)
+    elif _is_claude(runner_name, argv_out):
         argv_out = _with_web_tools_only(argv_out) if args.research else _with_empty_tools(argv_out)
     prompt = MACHINE_BOUNDARY_TEXT + BOUNDARY_SEPARATOR + user_text
 
@@ -534,6 +554,8 @@ def cmd_run_role(argv):
         "group": args.group, "no_expected": not args.call,
         "extra": dict({"text_only": True} if text_only else {}, **({"research": True} if args.research else {})),
     }
+    if session is not None:
+        spec["extra"] = {"explore": session["id"], "explore_ports": list(session["ports"])}
     if args.override_model:
         _write_deviation(build, args.role, planned, chosen, args.reason.strip())
 
@@ -546,6 +568,9 @@ def cmd_run_role(argv):
     saved = os.environ.get(NOTIFY_ENV[0])
     os.environ[NOTIFY_ENV[0]] = NOTIFY_ENV[1]
     try:
+        if session is not None:
+            spec["cwd"] = session["work"]
+            return agents._execute(build, spec, finalize)
         if text_only:
             with tempfile.TemporaryDirectory(prefix="factory-research-" if args.research else "factory-text-only-") as empty:
                 spec["cwd"] = empty

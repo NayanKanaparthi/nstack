@@ -1574,6 +1574,89 @@
         "When a leftover could not be found or stopped, the closing line says so (`builder_left_running.clean` false, with `why`), and the driver does not merge that piece's copy: before each merge it looks again, by process id, and stops what that call left; it merges once nothing is left, and otherwise waits and tells you why.",
         "A builder may start the app it builds on its `FACTORY_BUILDER_PORTS` to try it (on 127.0.0.1), and Factory stops everything it started when its call ends."
       ]
+    },
+    {
+      "id": "explorer-proposals-only",
+      "status": "enforced",
+      "text": "An explorer's finding is never a pass or a fail: it is sealed on the record as a proposed test and shown plainly, it changes no goal result, and nothing is kept from a run whose trace shows no browser action.",
+      "tests": [
+        "test_a_fake_explorer_reports_findings_and_factory_seals_and_shows_them",
+        "test_a_finding_never_changes_a_goal_result",
+        "test_no_browser_action_means_nothing_the_explorer_said_is_kept",
+        "test_control_a_hand_written_finding_line_is_not_shown"
+      ],
+      "claims": [
+        "Its opinion never counts as a pass: each problem it finds becomes a proposed test that goes through the normal path, a contract change you approve or a new locked test the test writer writes for an existing goal.",
+        "Each problem it reports is sealed on the record and shown in `factory status` and on the board, and a finding never changes a goal result.",
+        "A run whose trace shows no browser action keeps nothing it said."
+      ]
+    },
+    {
+      "id": "explorer-one-browser-tool",
+      "status": "enforced",
+      "text": "The explorer is started only from a session and prompt Factory put on the sealed record, with exactly one MCP server (the headless browser, strict), only that server's tools allowed, its code-running tool refused and no built-in tools.",
+      "tests": [
+        "test_the_launch_has_exactly_one_mcp_server_strict_and_only_its_tools",
+        "test_explorer_argv_drops_every_tool_flag_and_adds_the_strict_server",
+        "test_a_session_not_on_the_sealed_record_is_refused"
+      ],
+      "claims": [
+        "The explorer gets exactly one tool, a headless browser it drives live (the Playwright MCP server, with a fresh browser profile in its own folder), and no other tools, servers or settings.",
+        "The prompt and a session file go in the build folder and on the sealed record before the call; `factory run --role explorer --explore <session>` refuses a session or prompt that is not on the record, a port the book does not hold for that call, and any runner but claude."
+      ]
+    },
+    {
+      "id": "explorer-own-port",
+      "status": "enforced",
+      "text": "Factory starts the explored app from a fresh copy of the merged code on the explorer call's own private port inside the sandbox; the explorer reaches only that port and never listens; the app is stopped and the port given back when the call ends.",
+      "tests": [
+        "test_the_app_runs_on_the_explorers_private_port_and_is_stopped_after",
+        "test_the_explorer_reaches_only_its_app_not_another_port",
+        "test_the_explorer_profile_reaches_its_port_and_never_listens",
+        "test_only_the_explored_apps_profile_listens_on_the_private_port"
+      ],
+      "claims": [
+        "Factory starts the app from a fresh copy of the merged code on one private port of the explorer call's own, inside the sandbox; the explorer can reach only that port, and Factory stops the app and gives the port back when the call ends."
+      ]
+    },
+    {
+      "id": "explorer-accept-owner-only",
+      "status": "enforced",
+      "text": "Only the owner accepts an explorer finding, with the same refusals as approving a contract; it becomes a proposed contract change or a test writer's task for an existing goal of the piece.",
+      "tests": [
+        "test_accept_is_owner_only",
+        "test_accept_as_test_gives_the_test_writer_a_new_test_file_for_an_existing_goal"
+      ],
+      "claims": [
+        "Only you can accept a finding, as a proposed change to a goal's contract or as a new test for the test writer, with the same refusals as approving a contract.",
+        "Only the owner can accept a finding, as a proposed change to a goal's contract or as a new test for the test writer, with the same refusals as approving a contract."
+      ]
+    },
+    {
+      "id": "explorer-after-goals",
+      "status": "enforced",
+      "text": "With explorer.after_goals on, the driver starts the explorer on a piece once it is merged and its fast tests passed, and never when they failed.",
+      "tests": [
+        "test_the_driver_starts_the_explorer_once_a_piece_is_merged_and_its_tests_pass",
+        "test_control_not_when_the_tests_fail_after_the_merge",
+        "test_only_when_the_settings_ask_for_it"
+      ],
+      "claims": [
+        "With `explorer.after_goals` on, the driver starts the explorer on each piece in the background once the piece is merged and its fast tests passed, and never when they failed."
+      ]
+    },
+    {
+      "id": "explorer-test-route",
+      "status": "enforced",
+      "text": "A finding the owner accepts as a new test reaches the test writer only as quoted text, for one new test file of an existing goal; a finished piece is opened again and the driver runs it again, and the new file is locked once written.",
+      "tests": [
+        "test_accept_as_test_gives_the_test_writer_a_new_test_file_for_an_existing_goal",
+        "test_the_test_writer_gets_only_the_new_file_and_the_quoted_task",
+        "test_a_finished_piece_opened_again_runs_again"
+      ],
+      "claims": [
+        "An accepted test goes to the test writer as quoted text, for a new test file next to the piece's first test file; a finished piece is opened again, the driver runs it, and Factory locks the new file once it is written."
+      ]
     }
   ]
 }

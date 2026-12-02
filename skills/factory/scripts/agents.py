@@ -572,13 +572,19 @@ def _execute(build, spec, finalize=None):
         except sandbox.SandboxError as exc:
             _fail(lib.EXIT.NO, str(exc), "no private ports for the builder")
         start_fields["builder_ports"] = builder_ports
+    # An explorer call (explore.py) reaches only its own private port, where Factory started the app it explores;
+    # explore.py reserved it before the call and gives it back after. Recorded on the call's start line.
+    explore_ports = [p for p in ((spec.get("extra") or {}).get("explore_ports") or []) if isinstance(p, int)] \
+        if kind == "agent_call" else []
+    if explore_ports:
+        start_fields["explore_ports"] = explore_ports
 
     # red team 12, M1: a port that anything still holds when the call ends is never given back; it stays reserved
     # with the reason (sandbox.release_builder_ports), filled in by the leftover stop below
     ports_kept = {}
     try:
         return _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fields, input_text, sandbox,
-                                 builder_ports, is_builder, ports_kept)
+                                 builder_ports, is_builder, ports_kept, explore_ports)
     finally:
         if builder_ports:
             try:
@@ -589,7 +595,7 @@ def _execute(build, spec, finalize=None):
 
 
 def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fields, input_text, sandbox,
-                      builder_ports, is_builder, ports_kept):
+                      builder_ports, is_builder, ports_kept, explore_ports=()):
     with lib.transaction(build.dir) as tx:
         gate = spec.get("release_gate")
         if gate:
@@ -676,7 +682,7 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
                 program = sandbox.program_name(argv, spec.get("runner"))
                 box = sandbox.for_agent(cfg, build.dir, os.path.realpath(spec.get("cwd") or os.getcwd()),
                                         agent_tmp, program, "the agent %s" % (spec.get("call") or spec["actor"]),
-                                        builder_ports=builder_ports)
+                                        builder_ports=builder_ports, reach_ports=explore_ports)
                 if not shell:
                     command, had = sandbox.codex_own_sandbox(command)
                     if had:
@@ -744,6 +750,18 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
             stopped["copy"] = os.path.realpath(spec.get("cwd") or os.getcwd())
             stopped["since"] = launched_at
             stopped["sandboxed"] = box is not None
+        elif explore_ports and process is not None:
+            # what the explorer started (its browser tool and the browser) is stopped now, by process id: its process
+            # group, then sandboxed processes working in or holding a file in its folders. The app it explored was
+            # started by Factory before the call, so it is not among them; explore.py stops it.
+            try:
+                stopped = sandbox.stop_builder_leftovers(
+                    process.pid, [os.path.realpath(spec.get("cwd") or os.getcwd()), agent_tmp], launched_at,
+                    sandboxed_only=box is not None, ports=())
+            except Exception as exc:
+                stopped = {"found": [], "left": [], "kept": {}, "clean": False,
+                           "problem": "the leftover scan failed (%s)" % type(exc).__name__}
+            stopped["explorer"] = True
         if box is not None:
             box.close()
         if folders is not None:
@@ -805,7 +823,11 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
             fields["pid"] = os.getpid()  # every call line carries the process to stop
             if builder_ports:
                 fields["builder_ports"] = builder_ports
-            if stopped is not None:
+            if stopped is not None and stopped.get("explorer"):
+                fields["explore_ports"] = list(explore_ports)
+                fields["explorer_left_running"] = {"stopped": stopped["found"], "left": stopped["left"],
+                                                   "problem": stopped["problem"], "clean": bool(stopped.get("clean"))}
+            elif stopped is not None:
                 kept = {str(k): v for k, v in sorted((stopped.get("kept") or {}).items())}
                 fields["builder_left_running"] = {
                     "stopped": stopped["found"], "left": stopped["left"], "problem": stopped["problem"],

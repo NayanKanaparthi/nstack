@@ -1888,6 +1888,7 @@ KNOWN_KEYS += ("limits",)
 KNOWN_KEYS += ("install_cmd", "run_as")  # the clean runner (runner.py)
 KNOWN_KEYS += ("services",)
 KNOWN_KEYS += ("research",)  # the researcher (research.py): in_build, stack, timeout_s
+KNOWN_KEYS += ("explorer",)  # the explorer (explore.py): after_goals, timeout_s, path, mcp_cmd, browser_path
 KNOWN_KEYS += ("sandbox",)  # Factory's sandbox (sandbox.py): machine settings file only
 # red team 7, C4: release commands (release.preflight, release.steps, release.smoke) run outside the sandbox with
 # the owner's keys, so only the owner's machine settings file defines them, per project folder:
@@ -5578,8 +5579,18 @@ def board(build_dir, now_value=None, cfg=None):
         "plan": plan_out,
         "deviations": _deviation_counts(build_dir),
         "goals": goals,
+        "explorer_findings": _explorer_board(build_dir),
         "generated": now_text,
     }
+
+
+def _explorer_board(build_dir):
+    """The explorer's sealed findings (explore.board_data): never a goal result. Never raises."""
+    try:
+        import importlib
+        return importlib.import_module("explore").board_data(build_dir)
+    except Exception:
+        return []
 
 
 def _goal_board(build_dir):

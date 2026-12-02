@@ -462,7 +462,8 @@ def _deputies(allowed_services=()):
     return text
 
 
-def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), work=(), trap=(), deny_read=()):
+def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), work=(), trap=(), deny_read=(),
+                    explored_ports=()):
     """The Seatbelt profile for one project command. ports: the loopback ports it may reach (this run's own
     app, spare ports, gateway and proxy); listen: the ones it may listen on (its app and spare ports);
     work: the copies whose git metadata it may never write. trap (red team 7, C2): folders the command may
@@ -470,10 +471,12 @@ def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), 
     own folders and its results): the sandbox stops the command at once (SIGKILL), so the run sees it.
     deny_read (red team 8, H1): files the command may not read at all (a contract check: the files its piece owns
     that are not the code under test). A builder's private ports (BUILDER_PORT_FIRST to BUILDER_PORT_LAST) are
-    never reached or listened on by a project command, whatever it is given."""
+    never reached or listened on by a project command, whatever it is given, except explored_ports: the app an
+    explorer call uses (explore.py) listens on that call's own private port, and only that app's profile is given it."""
     write = list(write) + list(extra_write)
-    ports = [p for p in _ports(ports) if not in_builder_range(p)]
-    listen = [p for p in _ports(listen) if not in_builder_range(p)]
+    explored = [p for p in _ports(explored_ports) if in_builder_range(p)]
+    ports = [p for p in _ports(ports) if not in_builder_range(p)] + explored
+    listen = [p for p in _ports(listen) if not in_builder_range(p)] + explored
     text = "(version 1)\n(allow default)\n"
     text += "; files: written only in the run's own folders\n(deny file-write*)\n"
     text += _rule("allow", "file-write*", _filters(write) + list(DEVICE_WRITES))
@@ -504,7 +507,8 @@ def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), 
     return text
 
 
-def agent_profile(write, guard, private, program_paths, extra_write=(), work=(), loopback=(), builder_ports=()):
+def agent_profile(write, guard, private, program_paths, extra_write=(), work=(), loopback=(), builder_ports=(),
+                  reach_ports=()):
     """The Seatbelt profile for one agent run. program_paths: {"read", "write", "protect", "services"} of its
     program. work: the folder it works in, whose git metadata it never writes. loopback: the only ports on this
     computer it may reach (agent_loopback_ports, with Factory's agent proxy); every other one is closed (red team 7,
@@ -517,7 +521,9 @@ def agent_profile(write, guard, private, program_paths, extra_write=(), work=(),
     builder_ports: a builder's own private ports (reserve_builder_ports): it may listen on them and reach them, so it
     can start the app it builds and try it. Seatbelt's address filter names only localhost and *, and its localhost
     matches every address of this computer, so the listen rule cannot keep a server to 127.0.0.1 (tried on this Mac:
-    0.0.0.0 and the network address bind too). Every other private port is closed to every agent, this one included."""
+    0.0.0.0 and the network address bind too). reach_ports: an explorer call's own private ports (explore.py), where
+    Factory started the app it explores: it may reach them, never listen on them. Every other private port is
+    closed to every agent, this one included."""
     own = list(write) + list(extra_write)
     builder_ports = [p for p in _ports(builder_ports) if in_builder_range(p)]
     loopback = [p for p in _ports(loopback) if not in_builder_range(p)]
@@ -556,6 +562,10 @@ def agent_profile(write, guard, private, program_paths, extra_write=(), work=(),
         text += "; a builder's own private ports: it may start its app there and try it, and no one else may\n"
         text += _rule("allow", "network-bind network-inbound", ['(local ip "localhost:%d")' % p for p in builder_ports])
         text += _rule("allow", "network-outbound", ['(remote ip "localhost:%d")' % p for p in builder_ports])
+    reach = [p for p in _ports(reach_ports) if in_builder_range(p) and p not in builder_ports]
+    if reach:
+        text += "; an explorer's own private ports: the app Factory started for it; it may reach them, not listen\n"
+        text += _rule("allow", "network-outbound", ['(remote ip "localhost:%d")' % p for p in reach])
     text += _rule("deny", "network-outbound", ['(remote ip "localhost:%d")' % p for p in NEVER_PORTS])
     return text
 
@@ -713,13 +723,14 @@ def _refuse_inside(what, folders, guard):
 
 
 def for_project(cfg, build_dir, write, hosts=(), what="the project's command", listen=(), reach=(), work=None,
-                avoid=()):
+                avoid=(), explored_ports=()):
     """The Box for one project command, or None when the sandbox is off. Raises SandboxError when it is
     on and cannot be used. write: the run's own folders (its copy, HOME, TMPDIR, results).
     listen: this run's own app port (it may listen there and reach it); reach: this run's gateway ports.
     Every other port on this computer is closed to it, as is listening anywhere else (red team 6, H3, H4).
     work: the copies whose git metadata it may never write (default: each write folder that holds .git).
-    avoid: ports its spare ports must not be (a contract run's setup ports, red team 9, C1)."""
+    avoid: ports its spare ports must not be (a contract run's setup ports, red team 9, C1).
+    explored_ports: the private port of the explorer call this app is started for (explore.py): it may listen on it."""
     conf = config(cfg)
     if conf["mode"] != "on":
         return None
@@ -735,7 +746,8 @@ def for_project(cfg, build_dir, write, hosts=(), what="the project's command", l
     spare = free_ports(SPARE_PORTS, avoid)
     own = _ports(list(listen or ()) + spare)
     ports = _ports(own + list(reach or ()) + ([proxy.port] if proxy else []))
-    profile = project_profile(write, guard, conf["private"], conf["write"], ports, own, work)
+    profile = project_profile(write, guard, conf["private"], conf["write"], ports, own, work,
+                              explored_ports=explored_ports)
     why = applies(profile)
     if why:
         if proxy is not None:
@@ -819,11 +831,12 @@ def _is_local_host(host):
         return False
 
 
-def for_agent(cfg, build_dir, folder, tmp, program, what="the agent", builder_ports=()):
+def for_agent(cfg, build_dir, folder, tmp, program, what="the agent", builder_ports=(), reach_ports=()):
     """The Box for one agent run, or None when the sandbox is off. folder: the folder it works in (its
     piece's copy); tmp: its own temporary folder. builder_ports: a builder call's own private ports
-    (reserve_builder_ports), which only this box may listen on and reach. Raises SandboxError when it is on and
-    cannot be used."""
+    (reserve_builder_ports), which only this box may listen on and reach. reach_ports: an explorer call's own
+    private ports, where Factory started the app it explores; it may reach them only. Raises SandboxError when it is
+    on and cannot be used."""
     conf = config(cfg)
     if conf["mode"] != "on":
         return None
@@ -840,7 +853,7 @@ def for_agent(cfg, build_dir, folder, tmp, program, what="the agent", builder_po
     loopback = agent_loopback_ports(cfg) + [proxy.port]
     builder_ports = [p for p in _ports(builder_ports) if in_builder_range(p)]
     profile = agent_profile([p for p in (folder, tmp) if p], guard, conf["private"], paths, conf["write"],
-                            [folder] if folder else [], loopback, builder_ports)
+                            [folder] if folder else [], loopback, builder_ports, reach_ports)
     why = applies(profile)
     if why:
         proxy.stop()
