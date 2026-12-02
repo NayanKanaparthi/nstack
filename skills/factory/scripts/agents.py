@@ -287,8 +287,12 @@ def strip_terminal_codes(text):
 class _Capture(object):
     """Streams a program's output to its file and to the caller, keeping a bounded tail."""
 
-    def __init__(self, stream, out_path, echo=True, strip_codes=False):
+    def __init__(self, stream, out_path, echo=True, strip_codes=False, reader=None):
         self.strip_codes = strip_codes
+        # steps.StepReader: records the agent's tool steps as its events stream by, and gives back the text to
+        # write (the agent's plain answer when Factory asked it for events, else the output unchanged)
+        self.reader = reader
+        self.reader_closed = False
         self.stream = stream
         self.out = open(str(out_path), "a", encoding="utf-8")
         self.chars = 0
@@ -364,6 +368,18 @@ class _Capture(object):
     def _withheld(self, size):
         self._emit("[output line withheld: %d bytes]\n" % size)
 
+    def _read_steps(self, text, done):
+        """The text to write after the step reader saw it; the raw text when the reader fails (nothing is lost)."""
+        try:
+            out = self.reader.push(text)
+            if done:
+                self.reader_closed = True
+                out += self.reader.close()
+            return out
+        except Exception:
+            self.reader = None
+            return text
+
     def _pump(self):
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         held = ""         # text not yet written (normal mode)
@@ -378,6 +394,8 @@ class _Capture(object):
                     text = decoder.decode(raw)
                 else:
                     text, done = decoder.decode(b"", True), True
+                if self.reader is not None:
+                    text = self._read_steps(text, done)
                 if skipped is not None:
                     # Withholding: the unit ends at a line end where it is no longer open.
                     # Checked at the first line end after the next non-space char (whitespace
@@ -421,6 +439,13 @@ class _Capture(object):
             # A leftover descendant still holds the pipe: end the group so the wrapper can return.
             _signal_group(process.pid, signal.SIGKILL)
             self.thread.join(2.0)
+        if self.reader is not None and not self.reader_closed and not self.thread.is_alive():
+            # the output ended without its end being read: the steps still open are written as failed
+            self.reader_closed = True
+            try:
+                self._emit(lib.redact(self._clean(self.reader.close())))
+            except Exception:
+                pass
         try:
             self.out.close()
         except OSError:
@@ -538,6 +563,13 @@ def _execute(build, spec, finalize=None):
     timers = lib.timers_of(cfg)
     kind = spec["kind"]
     argv = list(spec["argv"]) if spec.get("argv") is not None else None
+    # an agent that can use tools prints one event per line (Claude: stream-json, Codex: exec --json), so Factory
+    # records each tool step as it happens (steps.py); its plain answer is written to its output as before
+    spec["stream"] = None
+    extra = spec.get("extra") or {}
+    if (kind == "agent_call" and argv is not None and spec.get("shell") is None
+            and not extra.get("text_only") and not extra.get("research")):
+        argv, spec["stream"] = importlib.import_module("steps").stream_flags(argv)
     start_fields = {
         "kind": kind, "actor": spec["actor"], "status": "running", "start": lib.now(),
         "cmd": _program_text(spec)[:CMD_TEXT_LIMIT], "call": spec.get("call"),
@@ -619,6 +651,25 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
     _release_agent_limit()
 
     out_path, out_ref = _out_file(build.dir, span_id)
+    recorder = reader = None
+    if kind == "agent_call":
+        steps = importlib.import_module("steps")
+        recorder = steps.Recorder(build.dir, spec["actor"], spec.get("call") or span_id)
+        touched = [0.0]
+
+        def alive():
+            # Factory reads the events itself, so the output file only grows at the end: keep its time fresh, so
+            # a working agent is never taken for a quiet one
+            now_value = time.monotonic()
+            if spec.get("stream") and now_value - touched[0] >= steps.TOUCH_S:
+                touched[0] = now_value
+                try:
+                    os.utime(str(out_path), None)
+                except OSError:
+                    pass
+
+        reader = steps.StepReader(spec.get("stream"), os.path.realpath(spec.get("cwd") or os.getcwd()),
+                                  recorder.step, recorder.refusal, on_event=alive)
     started = time.monotonic()
     state = {"interrupt": None, "armed": True}
 
@@ -677,6 +728,8 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
                 box = sandbox.for_agent(cfg, build.dir, os.path.realpath(spec.get("cwd") or os.getcwd()),
                                         agent_tmp, program, "the agent %s" % (spec.get("call") or spec["actor"]),
                                         builder_ports=builder_ports)
+                if box is not None and box.proxy is not None and recorder is not None:
+                    box.proxy.on_refuse = recorder.relay  # each destination the relay refuses: a refusal line
                 if not shell:
                     command, had = sandbox.codex_own_sandbox(command)
                     if had:
@@ -703,7 +756,7 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
             launch_error = ("program could not be started: %s" % (exc.strerror or exc), 126)
         if process is not None:
             capture = _Capture(process.stdout, out_path, echo=not spec.get("quiet"),
-                               strip_codes=kind == "agent_call")
+                               strip_codes=kind == "agent_call", reader=reader)
             if feed:
                 writer = threading.Thread(target=_feed, args=(process.stdin, input_text.encode("utf-8")))
                 writer.daemon = True
@@ -828,6 +881,9 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
                 fields["round"] = start_fields["round"]
             if spec.get("call"):
                 fields["call"] = spec["call"]
+            if recorder is not None and (spec.get("stream") or recorder.steps or recorder.steps_left_out
+                                         or recorder.refusals or recorder.refusals_left_out):
+                fields.update(recorder.closing_fields())
         lib.append(build.dir, fields)
     except (OSError, lib.FactoryError) as exc:
         _stderr("factory: the program finished but its closing line could not be written (%s)" % exc)
