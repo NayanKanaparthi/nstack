@@ -1914,6 +1914,7 @@ KNOWN_KEYS += ("research",)  # the researcher (research.py): in_build, stack, ti
 KNOWN_KEYS += ("explorer",)  # the explorer (explore.py): after_goals, timeout_s, path, mcp_cmd, browser_path
 KNOWN_KEYS += ("sandbox",)  # Factory's sandbox (sandbox.py): machine settings file only
 KNOWN_KEYS += ("hidden_builds",)  # builds hidden from the build list (factory hide), machine settings file
+KNOWN_KEYS += ("design",)  # the design step (design.py): references_mcp, pages, screenshot_cmd, on
 # red team 7, C4: release commands (release.preflight, release.steps, release.smoke) run outside the sandbox with
 # the owner's keys, so only the owner's machine settings file defines them, per project folder:
 # "release": {"/path/to/project": {"preflight": [...], "steps": [...], "smoke": [...]}}

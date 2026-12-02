@@ -69,6 +69,7 @@ COMMAND_HELP = (
     ("explore", "let an AI explorer use the app like a person; its findings become proposed tests, never a pass"),
     ("spend", "the owner's spending and usage rules, and the answer to a usage question"),
     ("decide", "record an owner instruction in the owner's words, and what it covers"),
+    ("design", "the look of web pieces: status, approve (owner only), fix"),
 )
 # One fixed table from command to file. A part that is not built yet says so, and a file added
 # later is found without changing this file (G0.2).
@@ -85,6 +86,7 @@ SEAMS["report"] = "report"
 SEAMS["explore"] = "explore"
 SEAMS["spend"] = "spend"
 SEAMS["decide"] = "decide"
+SEAMS["design"] = "design"
 # Help for the engine commands, printed by factory itself: asking for help never runs a command.
 SEAM_HELP = {
     "graph": ("factory graph check [plan folder or GRAPH.yaml] [--json]",
@@ -168,6 +170,14 @@ SEAM_HELP["decide"] = (
     "(builder, planner, checker, ...) or you confirm it yourself with confirm; anything else asked for is refused and "
     "a ready question is printed. A launch or a settings entry that relies on a decision is refused for a role it does "
     "not cover. factory status and the owner report show what was recorded.")
+SEAM_HELP["design"] = (
+    "factory design status [--json] | approve <piece> --note \"...\" [--by owner] | fix <piece> [--note \"...\"] "
+    "[--build project/id]",
+    "The design step for web pieces. Before the builder starts, a designer writes a brief (DESIGN.md) from real "
+    "references it finds in one design reference library; after the piece's goals pass, a design reviewer from "
+    "another model looks at screenshots of the real app and answers a fixed checklist. Its answer is a finding, never "
+    "a pass. A web piece shows Needs a person to check: the look until the owner approves it with design approve "
+    "(owner only). design fix sends the findings back to the builder as a new round.")
 SEAM_HELP["services"] = (
     "factory services check [--connect] [--json]",
     "List each outside service in the settings: whether the gateway can carry it (anything it cannot carry "

@@ -26,10 +26,16 @@
     "summaries": {"runner": "ollama", "model": "qwen3:14b", "effort": "low",
                   "fallback": [{"runner": "claude", "model": "claude-haiku-5-5"}]},
     "researcher": {"runner": "claude", "model": "claude-opus-5-5", "effort": "medium"},
-    "explorer": {"runner": "claude", "model": "claude-opus-5-5", "effort": "medium"}
+    "explorer": {"runner": "claude", "model": "claude-opus-5-5", "effort": "medium"},
+    "designer": {"runner": "claude", "model": "claude-sonnet-5-5", "effort": "medium"},
+    "design-reviewer": {"runner": "codex", "model": "gpt-5.6-sol", "effort": "medium",
+                        "fallback": [{"runner": "claude", "model": "claude-fable-5-2"}]}
   },
   "research": {"in_build": true, "stack": "Python 3, standard library only", "timeout_s": 600},
   "explorer": {"after_goals": false, "timeout_s": 900, "path": "/"},
+  "design": {"on": true, "references_mcp": "screenrove", "pages": ["/"],
+             "screenshot_cmd": ["playwright", "screenshot", "--browser", "chromium", "--viewport-size", "1280,900",
+                                "--full-page", "{url}", "{out}"]},
   "vendors": {"required": ["claude"], "optional": ["codex", "opencode", "ollama", "cursor"]},
   "runners": {
     "opencode": {"text_only_verified": false, "retains_data": true, "private_safe_prefixes": ["ollama/"],

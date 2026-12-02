@@ -426,6 +426,10 @@ def cmd_check(argv):
         if isinstance(entry, dict) and entry.get("model") and names and entry["model"] not in names:
             _fail(lib.EXIT.USAGE, "role %s names the model %s, which is not in the models list"
                   % (role, entry["model"]), "role model not in models list")
+    import design
+    wrong = design.settings_problems(cfg)
+    if wrong:
+        _fail(lib.EXIT.USAGE, "the design settings have problems: %s" % "; ".join(wrong), "design settings wrong")
     missing = effort_problems(cfg)
     if missing:
         _fail(lib.EXIT.USAGE, "%s. Every role the engine starts needs an effort: low, medium, high or xhigh."
@@ -499,6 +503,8 @@ def cmd_run_role(argv):
     p.add_argument("--research", action="store_true")
     p.add_argument("--explore")  # the explorer (explore.py): its session file in the build folder
     p.add_argument("--decision")
+    p.add_argument("--design", choices=("references", "review"))  # the design step (design.py)
+    p.add_argument("--images")
     args = p.parse_args(list(argv))
 
     if args.model is not None:
@@ -596,6 +602,17 @@ def cmd_run_role(argv):
                   "keep what it is sent, or as a text-only or research call. Not launched.",
                   "explorer on a restricted model")
     text_only = bool(args.text_only) or restricted or args.research
+    if args.design:
+        # The design step (design.py): the designer gets exactly one reference server and no built-in tools, in an
+        # empty folder; the design reviewer sees only its screenshots. Both use tools, so never a restricted model.
+        import design
+        if restricted:
+            _fail(lib.EXIT.USAGE, "the model %s is free or may keep what it is sent, so it cannot be the %s: the "
+                  "design roles use tools. Not launched." % (chosen, args.role), "restricted model in a design role")
+        if args.design == "review" and not (args.images and Path(args.images).is_dir()):
+            _fail(lib.EXIT.USAGE, "the design reviewer needs --images <folder of screenshots>. Not launched.",
+                  "design review without images")
+        text_only = True
     key = "text_only_cmd" if restricted or (args.text_only and runner.get("text_only_verified") is True
                                             and runner.get("text_only_cmd")) else "cmd"
     if args.research:
@@ -609,6 +626,9 @@ def cmd_run_role(argv):
             _fail(lib.EXIT.USAGE, "the research command of runner %s is not verified (runners.%s.research_verified "
                   "is not true). Confirm it allows only web search and web reading, then set it. Not launched."
                   % (runner_name, runner_name), "research command not verified")
+    if args.design == "review":
+        key = design.reviewer_cmd_key(runner_name) if isinstance(runner.get(design.reviewer_cmd_key(runner_name)),
+                                                                  list) else "cmd"
     cmd = runner.get(key)
     if not isinstance(cmd, list) or not cmd:
         if restricted:
@@ -639,11 +659,35 @@ def cmd_run_role(argv):
         if problem:
             _fail(lib.EXIT.USAGE, problem, "research prompt not approved or not plain public words")
     argv_out = _fill(cmd, chosen, effort)
+    design_extra = {}
     if session is not None:
         argv_out = explore.explorer_argv(argv_out, session)
+    elif args.design == "references":
+        if not _is_claude(runner_name, argv_out):
+            _fail(lib.EXIT.USAGE, "the designer must run on claude, whose per-call MCP setting gives it exactly one "
+                  "reference server (runner %s). Not launched." % runner_name, "designer not on claude")
+        try:
+            server = design.references_server(cfg)
+        except design.Problem as exc:
+            _fail(lib.EXIT.USAGE, "%s. Not launched." % exc, "design reference server not usable")
+        shown = sorted(str(p) for p in Path(args.images).iterdir() if p.suffix.lower() == ".png") \
+            if args.images and Path(args.images).is_dir() else []
+        argv_out = design.designer_argv(argv_out, server, images=bool(shown))
+        design_extra = {"design": "designer", "references_mcp": server["name"], "references_url": server["url"],
+                        "images": len(shown)}
+    elif args.design == "review":
+        images = sorted(str(p) for p in Path(args.images).iterdir() if p.suffix.lower() == ".png")
+        try:
+            argv_out = design.reviewer_argv(argv_out, runner_name, images, _is_claude(runner_name, argv_out))
+        except design.Problem as exc:
+            _fail(lib.EXIT.USAGE, "%s. Not launched." % exc, "design reviewer cannot see images")
+        design_extra = {"design": "review", "images": len(images)}
     elif _is_claude(runner_name, argv_out):
         argv_out = _with_web_tools_only(argv_out) if args.research else _with_empty_tools(argv_out)
     prompt = MACHINE_BOUNDARY_TEXT + BOUNDARY_SEPARATOR + user_text
+    if args.design == "references" and design_extra.get("images"):
+        # the designer sees the pages as they are now as images in its one message: no file tool is needed
+        prompt = design.stream_input(prompt, shown)
 
     if args.cwd and not Path(args.cwd).is_dir():
         _fail(lib.EXIT.MISSING, "--cwd folder not found: %s" % args.cwd, "--cwd folder not found")
@@ -654,7 +698,8 @@ def cmd_run_role(argv):
         "iteration": args.iteration, "model": chosen, "effort": effort, "runner": runner_name,
         "argv": argv_out, "input_text": prompt, "input_as_arg": False, "timeout": timeout,
         "group": args.group, "no_expected": not args.call,
-        "extra": dict({"text_only": True} if text_only else {}, **({"research": True} if args.research else {})),
+        "extra": dict({"text_only": True} if text_only else {}, **({"research": True} if args.research else {}),
+                      **design_extra),
     }
     if session is not None:
         spec["extra"] = {"explore": session["id"], "explore_ports": list(session["ports"])}
@@ -680,8 +725,12 @@ def cmd_run_role(argv):
             # the explorer works in its own session folder; a usage stop is the owner's question like any other
             spec["cwd"] = session["work"]
             code = agents._execute(build, spec, finalize)
+        elif args.design == "review":
+            spec["cwd"] = os.path.realpath(args.images)  # the screenshots and nothing else
+            code = agents._execute(build, spec, finalize)
         elif text_only:
-            with tempfile.TemporaryDirectory(prefix="factory-research-" if args.research else "factory-text-only-") as empty:
+            with tempfile.TemporaryDirectory(prefix="factory-research-" if args.research else "factory-design-"
+                                             if args.design else "factory-text-only-") as empty:
                 spec["cwd"] = empty
                 code = agents._execute(build, spec, finalize)
         else:

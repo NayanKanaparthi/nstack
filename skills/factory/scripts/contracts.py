@@ -628,6 +628,9 @@ def check_one(contract):
     review = contract.get("kind_of_review")
     if review is not None and review not in REVIEW_KINDS:
         bad('"kind_of_review" must be null or one of %s' % ", ".join(REVIEW_KINDS))
+    import design  # the design step's own fields: design, design_pages
+    for text in design.contract_problems(contract):
+        bad(text)
     return out
 
 

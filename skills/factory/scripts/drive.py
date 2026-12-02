@@ -28,6 +28,11 @@ DRIVER_RULE = "pieces are started by the driver"
 TESTS_TAIL = 40
 
 
+def _design():
+    import design
+    return design
+
+
 def _loop():
     return importlib.import_module("loop")
 
@@ -229,8 +234,11 @@ class _Driver(object):
         # a finished piece the owner opened again after its approval (factory reopen, or an explorer finding accepted
         # as a new test) runs again: its next round starts where the record left off
         later = self.lines[next((i for i, line in enumerate(self.lines) if line is verdict), len(self.lines)) + 1:]
-        return not any(line.get("kind") == "deviation" and line.get("node") == piece
-                       and line.get("failure_class") == "reopened" for line in later)
+        if any(line.get("kind") == "deviation" and line.get("node") == piece
+               and line.get("failure_class") == "reopened" for line in later):
+            return False
+        # the owner sent the look back (factory design fix, design.py): the piece is built again as a new round
+        return not _design().sent_back_after_approval(self.lines, piece)
 
     def merge_state(self, piece):
         """What an approved piece still lacks: "merge", "tests", or None when merged and tested."""
