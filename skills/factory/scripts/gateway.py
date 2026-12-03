@@ -506,6 +506,15 @@ def arrival_fields(when):
 # the gateway process
 # ---------------------------------------------------------------------------
 
+def _no_repeated_keys(pairs):
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError("a key is given twice")
+        seen[key] = value
+    return seen
+
+
 class _Service(object):
     def __init__(self, name, entry, mode, key, calls, tokens, cfg):
         self.name = name
@@ -538,6 +547,8 @@ class _Service(object):
         self.sentence = sentence_for(self.run_id)
         self.seen_ids = set()
         self.lock = threading.Lock()
+        self.active = set()  # the connections to the service of the calls in flight
+        self.stopping = threading.Event()
         self.keys = [key] if key else []
 
     def refusal(self, path, body):
@@ -548,13 +559,43 @@ class _Service(object):
         if self.allow_models is not None:
             model = None
             try:
-                parsed = json.loads(body.decode("utf-8")) if body else None
+                # a key given twice is refused: the service might read the other one (outside review)
+                parsed = json.loads(body.decode("utf-8"), object_pairs_hook=_no_repeated_keys) if body else None
                 model = parsed.get("model") if isinstance(parsed, dict) else None
             except ValueError:
                 model = None
             if not isinstance(model, str) or model not in self.allow_models:
                 return "refused_model", "The model is not one the settings allow for this service (allow_models)."
         return None
+
+    def track(self, sock):
+        if sock is None:
+            return
+        with self.lock:
+            self.active.add(sock)
+        if self.stopping.is_set():
+            self.cut(sock)
+
+    def untrack(self, sock):
+        with self.lock:
+            self.active.discard(sock)
+
+    @staticmethod
+    def cut(sock):
+        try:
+            if sock is not None:
+                sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def finish_calls(self):
+        """Factory is stopping the gateway: every call still waiting on the service is cut off now, so its handler
+        writes its line (with the fingerprint of what the app got) and ends, and the gateway stops by itself."""
+        self.stopping.set()
+        with self.lock:
+            active = list(self.active)
+        for sock in active:
+            self.cut(sock)
 
     def reserve(self):
         """(allowed, limit info) under the build's lock; an allowed call is counted at once."""
@@ -710,6 +751,7 @@ class _Handler(BaseHTTPRequestHandler):
         def done(**fields):
             line.update(fields)
             line["duration_ms"] = int((time.monotonic() - started) * 1000)
+            self.recorded = True  # one line per call: a later write error adds none (_safe)
             service.record(line)
 
         def refuse(status, text, **fields):
@@ -734,7 +776,7 @@ class _Handler(BaseHTTPRequestHandler):
         line["request_sha256"] = hashlib.sha256(body).hexdigest()
         if not self.path.startswith("/"):
             return refuse(400, "Bad Request", outcome="bad_request", note="The request did not name a path.")
-        refused = service.refusal(line["path"], body)
+        refused = service.refusal(self.path.split("?", 1)[0], body)  # the whole path, never the shortened one
         if refused:
             outcome, note = refused
             return refuse(403, "Forbidden: %s" % note, outcome=outcome, note=note)
@@ -771,6 +813,9 @@ class _Handler(BaseHTTPRequestHandler):
             if body or self.command in ("POST", "PUT", "PATCH"):
                 conn.putheader("Content-Length", str(len(body)))
             conn.endheaders(body or None)
+            # the socket itself: http.client lets go of conn.sock once a reply says it will close
+            self.upstream_sock = conn.sock
+            service.track(self.upstream_sock)
             resp = conn.getresponse()
         except ssl.SSLCertVerificationError:
             self._close(conn)
@@ -791,8 +836,8 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             self._close(conn)
 
-    @staticmethod
-    def _close(conn):
+    def _close(self, conn):
+        self.server.service.untrack(getattr(self, "upstream_sock", None))
         try:
             if conn is not None:
                 conn.close()
@@ -905,8 +950,10 @@ class _Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             note = "The client closed the connection before the reply finished."
-        except (OSError, http.client.HTTPException) as exc:
+        except Exception as exc:  # any trouble mid-stream: the line still says what the app got (outside review)
             note = "The outside service's streamed reply broke off (%s)." % type(exc).__name__
+        if service.stopping.is_set():
+            note = "Factory stopped the gateway before the reply finished, so the app got only part of it."
         reader.feed(b"\n")
         service.add_tokens(reader.usage)
         fields = dict(common)
@@ -920,9 +967,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _safe(self):
         self.arrived = time.time()  # the request's arrival: its first line and headers were just read
+        self.recorded = False
+        self.upstream_sock = None
         try:
             self._handle()
         except Exception as exc:  # the gateway keeps serving; the call is recorded as couldn't tell
+            if self.recorded:
+                return  # its line is written; an error while answering (the app went away) adds no second line
             try:
                 self._plain(502, "Bad Gateway")
             except Exception:
@@ -930,7 +981,8 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 fields = {"method": self.command, "path": (self.path or "").split("?", 1)[0][:300],
                           "status": 502, "outcome": "gateway_error", "couldnt_tell": True,
-                          "response_sha256": hashlib.sha256(self._plain_body("Bad Gateway")).hexdigest(),
+                          "response_sha256": None if self.command == "HEAD" else
+                          hashlib.sha256(self._plain_body("Bad Gateway")).hexdigest(),
                           "note": "The gateway hit a problem (%s)." % type(exc).__name__}
                 fields.update(arrival_fields(getattr(self, "arrived", None)))
                 self.server.service.record(fields)
@@ -1001,8 +1053,11 @@ def _serve():
         if time.monotonic() > deadline:
             break
     for server in servers:
-        server.shutdown()
-        server.server_close()
+        server.shutdown()  # no new call is taken
+    for server in servers:
+        server.service.finish_calls()
+    for server in servers:
+        server.server_close()  # waits for every call in flight to write its line
     return lib.EXIT.OK
 
 
@@ -1126,6 +1181,12 @@ def stop(proc, grace_s=5):
     return False
 
 
+def stopped_cleanly(proc):
+    """True when a gateway started by start() has ended by itself after stop(): every call in flight wrote its line.
+    A gateway that had to be killed may have lost a line, so its record is never sealed for a last step."""
+    return proc is not None and getattr(proc, "returncode", None) == 0
+
+
 def _gone(proc, pid):
     if hasattr(proc, "poll"):
         return proc.poll() is not None
@@ -1157,6 +1218,8 @@ def run_record_bytes(record_path, run_id):
         try:
             line = json.loads(raw.decode("utf-8"))
         except ValueError:
+            if run_id.encode("utf-8") in raw:
+                raise ValueError("a record line of this run is broken")
             continue
         if isinstance(line, dict) and line.get("kind") == "gateway_call" and line.get("run_id") == run_id:
             out.append(raw + b"\n")

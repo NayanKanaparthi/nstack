@@ -147,6 +147,13 @@ class _Handler(BaseHTTPRequestHandler):
         if path.endswith("/v1/slow"):
             time.sleep(2.5)
             return self._json(200, {"id": "slow-1", "text": "late"}, "x-request-id")
+        if path.endswith("/v1/stall"):
+            # one piece, then silence for longer than the gateway's stop grace (a stream kept open)
+            try:
+                self._stream([b"data: {\"text\": \"first\"}\n\n", b"data: [DONE]\n\n"], 8)
+            except OSError:
+                pass
+            return None
         if path.endswith("/v1/stream"):
             return self._stream(self.server.upstream.stream_pieces(), 0.8)
         if path.endswith("/v1/stream-echo"):

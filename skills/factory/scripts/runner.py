@@ -1985,6 +1985,21 @@ class _Run(object):
         self.gateway_record = {"folder": folder.name, "sha256": hashlib.sha256(data).hexdigest(),
                                "lines": data.count(b"\n"), "bytes": len(data), "file": None}
 
+    def recheck_gateway_record(self):
+        """The sealed copy must still be the very bytes sealed, one name, read only. With the sandbox on nothing can
+        change it; with it off only file modes guard it, so a change is found here and the run is couldn't tell."""
+        path = getattr(self, "gateway_record_path", None)
+        if path is None:
+            return
+        try:
+            info = os.lstat(str(path))
+            data = path.read_bytes()
+        except OSError:
+            data, info = None, None
+        if (info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o444
+                or data != self.gateway_record_bytes):
+            raise RunProblem("the sealed gateway record changed while the check's last step ran")
+
     def run_last_step(self):
         """(outcome, reason) of the whole check with its last step: the app stopped, the gateway's record sealed,
         action.after_cmd run in its own profile, and its report counted with the check's."""
@@ -2014,6 +2029,7 @@ class _Run(object):
             else DEFAULT_TIMEOUTS["after"]
         item = self.step("after", action.get("after_cmd"), timeout, "after")
         self.recheck_all("while the check's last step ran")
+        self.recheck_gateway_record()
         data, problem = read_report_bytes(self.after_results)
         report = parse_junit(data if data is not None else b"")
         if data is None:
@@ -2033,6 +2049,8 @@ class _Run(object):
         for key in ("readable", "problem", "tests", "failures", "errors", "skipped", "passed"):
             self.junit[key] = merged.get(key)
         self.junit["cases"] = merged["cases"][:200]
+        # the counts and cases are the check's report (junit.xml) plus the last step's (after-junit.xml, in "after")
+        self.junit["with_last_step"] = True
         exit_code = self.check_exit if self.check_exit else item["exit_code"]
         outcome, reason = classify(exit_code, merged, timed_out=item["timed_out"])
         if item["timed_out"]:

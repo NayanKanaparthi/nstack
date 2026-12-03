@@ -2186,7 +2186,8 @@
       "status": "enforced",
       "text": "A call to a path or a model the service's settings do not allow (allow_paths, allow_models) is refused by the gateway, never sent to the service, not counted, and recorded.",
       "tests": [
-        "test_a_wrong_path_or_model_is_refused_by_the_gateway_with_a_line"
+        "test_a_wrong_path_or_model_is_refused_by_the_gateway_with_a_line",
+        "test_a_repeated_model_key_or_a_longer_path_is_refused"
       ],
       "claims": [
         "A call to a path that is not listed, or whose JSON body names a model that is not listed (or names none), is refused by the gateway with 403, never sent to the service, not counted against the limit, and recorded with its outcome `refused_path` or `refused_model`."
@@ -2203,7 +2204,9 @@
         "test_a_second_run_cannot_see_the_first_runs_lines",
         "test_no_project_command_reads_a_record_copy_and_only_its_own_after_step_may",
         "test_the_record_copy_holds_no_body_text",
-        "test_the_after_step_is_checked_and_locked_like_the_check"
+        "test_the_after_step_is_checked_and_locked_like_the_check",
+        "test_with_the_sandbox_off_a_record_copy_changed_by_the_last_step_is_couldnt_tell",
+        "test_a_stream_still_open_when_factory_stops_the_gateway_is_recorded_and_the_gateway_stops_cleanly"
       ],
       "claims": [
         "When the check passed, Factory stops the app by its own process group and then the run's gateway, so no call can join the run's record any more, and runs the contract's last step, `action.after_cmd`, in its own sandbox profile.",

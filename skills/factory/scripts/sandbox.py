@@ -575,7 +575,7 @@ def _deputies(allowed_services=()):
 # RECORD_COPY_PREFIX + hex. No project command and no agent may read or write one; only the contract's last step
 # (action.after_cmd) of that same run gets one rule that lets it read its own copy (project_profile, read_only).
 RECORD_COPY_PREFIX = "factory-gateway-record-"
-RECORD_COPY_FILTER = '(regex #"/%s[0-9a-f]+(/|$)")' % RECORD_COPY_PREFIX
+RECORD_COPY_FILTER = '(regex #"/%s%s(/|$)")' % (RECORD_COPY_PREFIX, "[0-9a-f]" * 32)  # Seatbelt matches the name as stored, so another case is refused too
 
 
 def _record_copy_rules(read_only=()):

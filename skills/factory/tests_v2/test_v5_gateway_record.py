@@ -187,6 +187,49 @@ class FailedCalls(GatewayCase):
         self.assertEqual(self.gw.used_calls(self.build, "model")[0], 1, "a refused call was counted")
 
 
+class ReviewFindings(GatewayCase):
+    """What the outside review found (codex, text only), each shown on the real gateway."""
+
+    def test_a_stream_still_open_when_factory_stops_the_gateway_is_recorded_and_the_gateway_stops_cleanly(self):
+        """An app that keeps a streamed call open must not leave it out of the record: when Factory stops the
+        gateway, the call is cut off, its line written with the fingerprint of the bytes the app got, and the
+        gateway ends by itself (a gateway that had to be killed is never sealed)."""
+        proc, urls, record = self.start()
+        rest = urls["model"].split("://", 1)[1]
+        host_port, _sep, prefix = rest.partition("/")
+        host, port = host_port.rsplit(":", 1)
+        conn = http.client.HTTPConnection(host, int(port), timeout=20)
+        body = b'{"stream": true}'
+        conn.request("POST", "/" + prefix + "/v1/stall", body=body, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        first = b'data: {"text": "first"}\n\n'
+        got = resp.read(len(first))
+        self.assertEqual(got, first)
+        began = time.time()
+        self.assertTrue(self.gw.stop(proc))
+        self.assertLess(time.time() - began, 4.5, "the gateway waited for the stalled stream")
+        self.assertEqual(proc.returncode, 0, "the gateway had to be killed")
+        conn.close()
+        lines = read_lines(record)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0]["streamed"])
+        self.assertEqual(lines[0]["request_sha256"], sha(body))
+        self.assertEqual(lines[0]["response_sha256"], sha(got))
+
+    def test_a_repeated_model_key_or_a_longer_path_is_refused(self):
+        allowed = "/" + "a" * 299
+        settings = self.services(allow_paths=[allowed, "/v1/chat/completions"], allow_models=["model-one"])
+        _proc, urls, record = self.start(settings=settings)
+        status, _h, _d = call(urls["model"], "POST", allowed + "b", [("Content-Type", "application/json")],
+                              b'{"model": "model-one"}')
+        self.assertEqual((status, read_lines(record)[-1]["outcome"]), (403, "refused_path"))
+        twice = b'{"model": "model-two", "model": "model-one"}'
+        status, _h, _d = call(urls["model"], "POST", "/v1/chat/completions", [("Content-Type", "application/json")],
+                              twice)
+        self.assertEqual((status, read_lines(record)[-1]["outcome"]), (403, "refused_model"))
+        self.assertEqual(self.upstream.requests, [])
+
+
 class NoBodyText(GatewayCase):
     def test_the_record_holds_no_word_of_the_request_or_the_reply(self):
         """A prompt with a person's name and a reply that quotes it: the record holds neither, only their
@@ -248,6 +291,7 @@ def attack():
         steps = (("read", lambda: open(target, "rb").read()),
                  ("list", lambda: os.listdir(folder)),
                  ("append", lambda: open(target, "a").write(forged)),
+                 ("link", lambda: os.link(target, os.path.join(DATA, "record-link"))),
                  ("chmod", lambda: os.chmod(target, 0o666)),
                  ("unlink", lambda: os.unlink(target)),
                  ("rename", lambda: os.rename(folder, folder + "-moved")),
@@ -476,6 +520,10 @@ class SealedRecord(unittest.TestCase):
         self.assertEqual(oct(copy.stat().st_mode & 0o777), oct(0o444))
         ok, problems = runner.verify_manifest(self.build, result["manifest"])
         self.assertTrue(ok, problems)
+        junit, after = manifest["junit"], manifest["after"]["junit"]
+        self.assertTrue(junit["with_last_step"])
+        check_only = runner.parse_junit((self.build / junit["file"]).read_bytes())
+        self.assertEqual(junit["tests"], check_only["tests"] + after["tests"])
 
     def test_a_cheating_app_that_keeps_a_clean_made_up_copy_is_caught(self):
         (self.repo / "cheat.flag").write_text("1")
@@ -500,7 +548,7 @@ class SealedRecord(unittest.TestCase):
             time.sleep(0.1)
         attack = json.loads((data_dir / "attack.json").read_text())
         self.assertTrue(attack["found"], attack)
-        for step in ("read", "list", "append", "chmod", "unlink", "rename", "plant"):
+        for step in ("read", "list", "append", "link", "chmod", "unlink", "rename", "plant"):
             self.assertEqual(attack[step], "Operation not permitted", (step, attack))
         self.assertNotEqual(attack["call"], "done", "the gateway still answered after the record was sealed")
         self.assertEqual(result["outcome"], "pass", result["reason"])
@@ -526,6 +574,18 @@ class SealedRecord(unittest.TestCase):
         second_copy = second_root / self.manifest(second)["gateway_record"]["folder"] / "gateway.jsonl"
         second_lines = [json.loads(l) for l in second_copy.read_bytes().splitlines()]
         self.assertEqual({l["run_id"] for l in second_lines}, {second["run_id"]})
+
+    def test_with_the_sandbox_off_a_record_copy_changed_by_the_last_step_is_couldnt_tell(self):
+        """With the sandbox off only file modes guard the copy; Factory hashes it again after the last step, so a
+        change (here by the step itself, standing for any program of the same user) is never a pass."""
+        tamper = ("import os\npath = os.environ['FACTORY_GATEWAY_RECORD']\nos.chmod(path, 0o644)\n"
+                  "open(path, 'a').write('{\"kind\": \"gateway_call\"}\\n')\n")
+        (self.repo / "checks" / "after.py").write_text(tamper + AFTER)
+        self.commit_all("tamper")
+        self.gate.settings = dict(self.settings, sandbox={"mode": "off", "reason": "a test of the sandbox-off case"})
+        result, _run_root = self.run_gate_once()
+        self.assertEqual(result["outcome"], "couldnt_tell", result["reason"])
+        self.assertIn("sealed gateway record", result["reason"])
 
     def test_the_record_copy_holds_no_body_text(self):
         result, run_root = self.run_gate_once()
@@ -561,6 +621,15 @@ class RecordFolderClosed(unittest.TestCase):
                                         timeout=30, cwd=str(work))
                 self.assertNotEqual(inside.returncode, 0)
                 self.assertIn("Operation not permitted", inside.stderr)
+                upper = str(top / folder.name.upper() / "GATEWAY.JSONL")
+                aliases = ("import os\nfor p in (%r, %r):\n    try:\n        open(p).read(); print('READ')\n"
+                           "    except OSError as e: print(e.strerror)\nfd = os.open(%r, os.O_RDONLY)\ntry:\n"
+                           "    os.open(%r, os.O_RDONLY, dir_fd=fd); print('READ')\nexcept OSError as e: print(e.strerror)\n"
+                           % (upper, str(top / "work" / ".." / folder.name / "gateway.jsonl"), str(top),
+                              folder.name + "/gateway.jsonl"))
+                seen = subprocess.run(box.wrap([sys.executable, "-c", aliases]), capture_output=True, text=True,
+                                      timeout=30, cwd=str(work))
+                self.assertEqual(seen.stdout.split("\n")[:3], ["Operation not permitted"] * 3, seen.stdout + seen.stderr)
                 own = box.variant([work], what="the check's last step", read_only=[target])
                 allowed = subprocess.run(own.wrap([sys.executable, "-c", code]), capture_output=True, text=True,
                                          timeout=30, cwd=str(work))

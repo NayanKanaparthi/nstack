@@ -593,8 +593,8 @@ class _Gate(object):
         def seal(rid):
             # the app has stopped: stop this run's gateway too, so no call can join its record, then hand the runner
             # the record's own bytes for this run (runner.seal_gateway_record)
-            if proc is not None and not gateway.stop(proc):
-                raise RuntimeError("the gateway did not stop")
+            if proc is not None and not (gateway.stop(proc) and gateway.stopped_cleanly(proc)):
+                raise RuntimeError("the gateway did not stop by itself, so its record may miss a call")
             return gateway.run_record_bytes(self.record_path, rid)
 
         try:
