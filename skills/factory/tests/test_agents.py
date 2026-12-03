@@ -59,7 +59,10 @@ class RunTests(AgentCommandCase):
         spans = self.trace()
         start, end = spans[-2:]
         self.assertEqual((start["status"], end["status"], end["exit_code"]), ("running", "done", 0))
-        self.assertEqual((self.build / start["input_ref"]).read_text(), self.prompt.read_text())
+        # what was sent: the fixed machine rules first (issue 21, every agent prompt), then the prompt as given
+        saved = (self.build / start["input_ref"]).read_text()
+        self.assertTrue(saved.startswith("Machine rules for every agent."), saved[:200])
+        self.assertTrue(saved.endswith("\n" + self.prompt.read_text()), saved[-200:])
         output = self.build / end["output_ref"]
         self.assertIn("last line", output.read_text())
         self.assertEqual(end["output_chars"], len(output.read_text()))

@@ -26,7 +26,13 @@ the clock, stopping processes, locking tests, hashing files, asking the owner) l
 
 ``spec`` is a plain dict: node, plain_name, repo, build_dir, criteria {id: text}, max_rounds,
 max_minutes, no_progress_rounds, owns_files, test_files, tests_by, builder_company,
-checker_company, dependents, goals_file, existing_records.
+checker_company, dependents, goals_file, existing_records, criteria_kind {id: the contract's
+subject.kind} and strengthen_rounds (settings limits.strengthen_rounds, default 2).
+
+Weak tests (Factory's planted breaks survived and nothing else failed): the loop, never a builder,
+sends the surviving breaks and the contract back to the test writer, records the planner's ruling
+and the writer's edit, locks the new tests again and runs the check and the contract again in the
+same round, at most strengthen_rounds times; then the piece stops and asks the owner.
 
 Also here: ``factory reopen <piece> --reason ...`` (``main``), ``blocked(piece)`` and the real
 ``files_hash(root, paths)``. Python 3.9 standard library only.
@@ -70,9 +76,34 @@ REASON_WORDS = {
     "contract_not_approved": "its contracts are not approved",
     "copy_out_of_date": "its working copy could not take the work other pieces finished",
     "install_failed": "the project's install step failed in its working copy",
+    "tests_too_weak": "its tests still miss too many of the small bugs Factory plants on purpose",
+    "writer_changed_code": "the test writer changed the piece's own code",
 }
 # stops whose own question (from the hooks) says what happened; used when it reads plainly
-OWN_QUESTION_REASONS = ("call_limit", "contract_not_approved", "copy_out_of_date", "install_failed")
+OWN_QUESTION_REASONS = ("call_limit", "contract_not_approved", "copy_out_of_date", "install_failed",
+                        "tests_too_weak", "writer_changed_code")
+# One strengthening round of the tests, written by the loop only. Kept out of factorylib.KINDS on purpose,
+# so `factory log event` can never write one; the count on the record can only use up rounds, never start one.
+STRENGTHEN_KIND = "tests_strengthened"
+STRENGTHEN_DEFAULT = 2
+# the role whose edit may replace a lock (lock.py): only it strengthens tests
+TEST_WRITER_ROLE = "test-writer"
+# Told to the test writer up front (tests first) and again when it makes weak tests stronger. Short on purpose.
+TEST_GUIDANCE = [
+    "How Factory judges these tests: after the build it plants small bugs in this goal's files, one at a time "
+    "(a comparison turned around, a number changed, a line removed), and runs your tests on each. If too many "
+    "bugs pass your tests (at least %d percent must be caught), the goal does not pass.",
+    "- Assert exact values and behaviour, never only that something came back or nothing crashed.",
+    "- Include the negative and edge cases the contract names: wrong or empty input, limits, what must not happen.",
+    "- Never mock or fake the thing the goal is about; exercise the real thing the contract names.",
+]
+TEST_GUIDANCE_STRENGTHEN = [
+    "Add or sharpen tests so each bug above makes a test fail: assert exact values and behaviour, and add the "
+    "negative and edge cases the contract names. Keep the tests that are right.",
+    "Never mock or fake the thing the goal is about; exercise the real thing the contract names.",
+]
+WEB_GUIDANCE = ("- This goal has a web page: its test must drive the real page in a headless browser (Playwright, or "
+                "the project's own browser test tool), never a copy or a mock of the page.")
 
 # stops whose reason alone does not say what went wrong in the last try
 VAGUE_REASONS = ("round_limit", "no_progress", "time_limit", "no_outside_help")
@@ -460,6 +491,9 @@ class _Loop(object):
         self.last_no_change = False
         self.changed_any = False
         self.history = list(spec.get("existing_records") or [])
+        self.strengthen_limit = _whole(spec.get("strengthen_rounds"), STRENGTHEN_DEFAULT)
+        self.strengthen_note = None
+        self.design_brief = None  # the design step's brief (hooks.design_brief), in every builder prompt
         self._restore(self.history)
         self.locks, self.lock_violation = lockpolicy.preflight(
             self.history, self.node, lambda path: file_sha256(self.repo, path))
@@ -481,10 +515,13 @@ class _Loop(object):
         top = 0
         self.pending_stop = None
         self.last_fail = []
+        self.strengthened = 0
         for item in existing:
             if not isinstance(item, dict) or item.get("node") != self.node:
                 continue
             kind = item.get("kind")
+            if kind == STRENGTHEN_KIND:
+                self.strengthened += 1  # a round used; only the owner's answer below gives them back
             if kind == "verdict" and isinstance(item.get("round"), int):
                 top = max(top, item["round"])
                 self.last_fail = list(item.get("rubric_fail") or [])
@@ -521,6 +558,7 @@ class _Loop(object):
                     self.allowed = extra if had_window else int(self.spec.get("max_rounds", 5)) + extra
                 self.spent = 0.0
                 self.pending_stop = None
+                self.strengthened = 0
                 if item.get("failure_class") == "reopened":
                     self.reopen_reason = item.get("reason")
         self.round = top
@@ -600,6 +638,8 @@ class _Loop(object):
             lines += ["", self.note]
         if self.research_notes:
             lines += ["", self.research_notes]
+        if self.design_brief:
+            lines += ["", self.design_brief.rstrip()]
         lines += ["", "Change only these files: %s" % ", ".join(self.owned),
                   "Do not edit any test file."]
         lines += ["", BUILDER_PORTS_NOTE]
@@ -750,16 +790,28 @@ class _Loop(object):
         if self.stop:
             self._abort_round("the time limit was reached during the build")
             return None
+        self.strengthen_note = None
+        while True:
+            # the check, the contract gate and the checker; "again" after the test writer made the tests
+            # stronger and they were locked again: the same round runs the check and the contracts again
+            outcome = self._judge()
+            if outcome != "again":
+                return outcome
+
+    def _judge(self):
         ids = list(self.criteria)
         raw_check = self.hooks.run_check(self.node, self.round)
         passed, failed, output = read_check(raw_check, ids)
         content_hash = self._hash()
+        extra = {"after_strengthening": self.strengthened} if self.strengthen_note else {}
         self.add("check", round=self.round, passed=list(passed), failed=list(failed),
                  rubric_pass=list(passed), rubric_fail=list(failed),
-                 exit_code=self._exit_code(raw_check), output_tail=_tail(output))
+                 exit_code=self._exit_code(raw_check), output_tail=_tail(output), **extra)
         sent = []
         if self.note:
             sent.append(self.note)
+        if self.strengthen_note:
+            sent.append(self.strengthen_note)
         changed = self._lock_mismatch()
         if changed:
             sent = ["A locked test file changed, which the builder may not do: %s" % ", ".join(changed)] + sent
@@ -794,8 +846,18 @@ class _Loop(object):
             gate = gate_fn(self.node, self.round, content_hash)
             if isinstance(gate, dict):
                 if not gate.get("ok"):
+                    step = self.strengthen(gate) if weak_gate(gate) else None
+                    if step == "again":
+                        return "again"
                     g_pass = [c for c in ids if c in set(gate.get("passed") or [])]
                     g_fail = [c for c in ids if c not in g_pass]
+                    if step == "stop":
+                        # the tests are still too weak after the last strengthening round allowed, or the
+                        # strengthening itself broke a rule: no builder round can fix that
+                        self.verdict("rejected", "kit", g_pass, g_fail, sent + list(gate.get("sent_back") or [])
+                                     + [self.stop_why or REASON_WORDS.get(self.stop, "")], gate=gate.get("gate"))
+                        self._finish_round(g_pass, g_fail)
+                        return None
                     self.verdict("rejected", "kit", g_pass, g_fail, sent + list(gate.get("sent_back") or []),
                                  gate=gate.get("gate"))
                     if gate.get("stop"):
@@ -864,6 +926,173 @@ class _Loop(object):
             self.stop = "no_separate_checker"
             return None
         return self._finish_round(v_pass, v_fail)
+
+    # -- weak tests: back to the test writer ---------------------------------
+
+    stop_why = None
+
+    def can_strengthen(self):
+        """True when the piece's tests were written and locked by the test writer, so it can make them stronger."""
+        return (self.spec.get("tests_by") == TEST_WRITER_ROLE and bool(self.test_files)
+                and all(path in self.locks for path in self.test_files))
+
+    def _breaks_min_percent(self):
+        lib = _factorylib()
+        ratio = getattr(lib, "BREAKS_MIN_RATIO", 0.8) if lib is not None else 0.8
+        return int(round(ratio * 100))
+
+    def strengthen_prompt(self, gate, goals, number):
+        """What the test writer is sent: the surviving breaks (file, line, what changed) and each goal's contract.
+        Written by Factory from its own counts; never the check's output."""
+        details = gate.get("survivor_details") or {}
+        lines = ["Piece: %s" % self.name,
+                 "Make the tests stronger (strengthening round %d of %d)." % (number, self.strengthen_limit),
+                 "Factory planted small bugs in this goal's files, one at a time, and ran the locked tests on "
+                 "each. The tests still passed with these bugs in place, so they missed them:"]
+        for goal in goals:
+            for item in details.get(goal) or []:
+                where = "%s line %s" % (item.get("file"), item.get("line")) if item.get("line") else item.get("file")
+                change = item.get("change")
+                lines.append("- %s: %s%s" % (where, item.get("what") or "a small change",
+                                             " (%s)" % change if change else ""))
+            counts = ((gate.get("goals") or {}).get(goal) or {}).get("counts") or {}
+            valid = counts.get("breaks_caught", 0) + counts.get("breaks_survived", 0)
+            if valid:
+                lines.append("Goal %s: the tests caught %d of %d; at least %d percent must be caught."
+                             % (goal, counts.get("breaks_caught", 0), valid, self._breaks_min_percent()))
+        proofs = self.spec.get("criteria_proof") or {}
+        for goal in goals:
+            lines.append("- %s: %s" % (goal, self._criterion_text(goal)))
+            if proofs.get(goal):
+                lines.append("  Proof: %s" % proofs[goal])
+            contract = (self.spec.get("criteria_contract") or {}).get(goal)
+            if contract:
+                lines.append("  Contract: %s" % contract)
+        lines.append("Change only these test files, and no others:")
+        lines += ["- %s" % path for path in self.test_files]
+        lines.append("Do not change the code under test (%s) or any other file." % ", ".join(self.owned or ["none"]))
+        lines += TEST_GUIDANCE_STRENGTHEN
+        if self._web_goals(goals):
+            lines.append(WEB_GUIDANCE)
+        if self.spec.get("check_cmd"):
+            lines.append("Factory runs the tests with this command: %s" % self.spec["check_cmd"])
+        lines.append("Each test's name or first docstring line must contain its criterion id (%s)."
+                     % ", ".join(self.criteria))
+        lines.append("Factory then locks your tests again and runs the goal again.")
+        return "\n".join(lines) + "\n"
+
+    def _web_goals(self, goals=None):
+        kinds = self.spec.get("criteria_kind") or {}
+        return [g for g in (goals if goals is not None else list(self.criteria)) if kinds.get(g) == "web"]
+
+    def _weak_question(self):
+        lib = _factorylib()
+        for text in ("%s stopped because its tests still miss too many of the small bugs Factory plants on purpose, "
+                     "after the test writer made them stronger %d %s. Do you want to give it more tries, stop it, "
+                     "or change what done means?" % (self.name, self.strengthened,
+                                                     "time" if self.strengthened == 1 else "times"),
+                     "%s stopped because its tests still miss too many of the small bugs Factory plants on purpose. "
+                     "What should happen next?" % self.name):
+            if len(text) <= 300 and (lib is None or not lib.plain_check(text)):
+                return text
+        return "This piece stopped because its tests are too weak. What should happen next?"
+
+    def _strengthen_stop(self, reason, why, question=None):
+        self.stop = reason
+        self.stop_why = why
+        self.gate_question = question
+        return "stop"
+
+    def strengthen(self, gate):
+        """The tests let too many of Factory's breaks pass and nothing else failed. Only this loop (run by
+        Factory's driver) starts this, from Factory's own gate result; a builder never can. For each round:
+        the planner role's ruling that the tests are too weak goes on the record, the test writer gets the
+        surviving breaks and the contract, the new tests are locked again (lock.py: ruling, then the writer's
+        edit, then the new lock) and the round runs the check and the contracts again ("again"). None when
+        the piece has no locked tests from the test writer (the old path: the verdict goes to the builder);
+        "stop" when the limit is used up or a rule broke."""
+        if not self.can_strengthen():
+            return None
+        goals = [g for g in gate.get("failed") or [] if g in (gate.get("weak_tests") or [])]
+        plain_breaks = []
+        for goal in goals:
+            for item in (gate.get("survivor_details") or {}).get(goal) or []:
+                plain_breaks.append("%s%s (%s)" % (item.get("file"), " line %s" % item["line"] if item.get("line")
+                                                   else "", item.get("what") or "a small change"))
+        while True:
+            if self.strengthened >= self.strengthen_limit:
+                return self._strengthen_stop(
+                    "tests_too_weak",
+                    "The tests still missed too many of Factory's planted breaks after %d strengthening round%s "
+                    "by the test writer (the limit is %d)." % (self.strengthened, "" if self.strengthened == 1 else "s",
+                                                              self.strengthen_limit),
+                    self._weak_question())
+            number = self.strengthened + 1
+            reason = ("Factory planted small bugs in the code for %s and the locked tests missed too many of them "
+                      "(%s), so the planner role rules the tests too weak and the test writer makes them stronger "
+                      "(round %d of %d)." % (", ".join(goals), "; ".join(plain_breaks[:5]) or "see the goal result",
+                                            number, self.strengthen_limit))
+            for path in self.test_files:
+                self.add("deviation", failure_class="test-wrong", state="approved", path=path, round=self.round,
+                         decided_by="planner", approved_by="planner", reason=reason, gate=gate.get("gate"),
+                         rule="a locked test changes only by a planner ruling and a test-writer edit",
+                         expected="locked tests that catch at least %d percent of Factory's planted breaks"
+                                  % self._breaks_min_percent(),
+                         actual="the tests missed: %s" % ("; ".join(plain_breaks[:5]) or "too many breaks"),
+                         owner_told="yes", strengthen_round=number)
+            before = content_hash(self.repo, self.owned, [], self.hooks.files_hash)
+            self.call(TEST_WRITER_ROLE, "strengthen", self.strengthen_prompt(gate, goals, number),
+                      paths=list(self.test_files))
+            self.strengthened = number
+            record = {"round": self.round, "strengthen_round": number, "limit": self.strengthen_limit,
+                      "goals": list(goals), "survivors": plain_breaks[:10], "gate": gate.get("gate"),
+                      "decided_by": "factory", "actor": "kit"}
+            if self.stop:  # the time limit was reached during the call
+                self.add(STRENGTHEN_KIND, paths=[], result="stopped", plain=(
+                    "%s: the test writer ran out of time while it made the tests stronger (round %d of %d)."
+                    % (self.name, number, self.strengthen_limit)), **record)
+                return self._strengthen_stop(self.stop, "The time limit was reached while the test writer made "
+                                                        "the tests stronger.")
+            if content_hash(self.repo, self.owned, [], self.hooks.files_hash) != before:
+                self.add(STRENGTHEN_KIND, paths=[], result="refused", plain=(
+                    "%s: the test writer changed the piece's own code while it made the tests stronger, which it "
+                    "may not do (round %d of %d)." % (self.name, number, self.strengthen_limit)), **record)
+                return self._strengthen_stop("writer_changed_code", "The test writer changed the piece's own code "
+                                             "while it made the tests stronger.",
+                                             "%s stopped because the test writer changed the piece's own code while "
+                                             "it made the tests stronger. What should happen next?" % self.name)
+            changed = []
+            for path in self.test_files:
+                try:
+                    now = file_sha256(self.repo, path)
+                except OSError:
+                    now = None
+                if now == self.locks.get(path):
+                    continue
+                if now is None or not self.replace_lock(path):
+                    self.lock_violation = lockpolicy.violation_record(
+                        self.node, path, "the test file is missing after the test writer made the tests stronger")
+                    return self._strengthen_stop(lockpolicy.STOP_REASON, "A locked test file is missing.")
+                changed.append(path)
+            others = self._lock_mismatch()
+            if others:  # the writer changed another locked file (a check file): never allowed
+                self.lock_violation = lockpolicy.violation_record(
+                    self.node, others[0], "the test writer changed a locked file that is not one of its test files")
+                return self._strengthen_stop(lockpolicy.STOP_REASON, "The test writer changed a locked file that "
+                                                                     "is not one of its test files.")
+            if changed:
+                plain = ("%s: Factory's planted breaks survived, so the test writer made the tests stronger (round %d "
+                         "of %d); the new tests were locked again and the goal runs again." % (
+                             self.name, number, self.strengthen_limit))
+            else:
+                plain = ("%s: Factory's planted breaks survived, and the test writer did not change the tests (round "
+                         "%d of %d)." % (self.name, number, self.strengthen_limit))
+            self.add(STRENGTHEN_KIND, paths=changed, result="locked again" if changed else "unchanged", plain=plain,
+                     **record)
+            if changed:
+                self.strengthen_note = ("The test writer made the tests stronger after Factory's planted breaks "
+                                        "survived; they are locked again. Make the code pass them.")
+                return "again"
 
     def hooks_session(self, reply):
         return self._checker_session
@@ -1077,12 +1306,14 @@ class _Loop(object):
                 except (TypeError, ValueError):
                     extra = 1
                 self._answered("more_rounds", "the owner asked for %d more rounds" % extra, extra)
+                self.strengthened = 0  # the owner's answer gives the strengthening rounds back too
                 return self._resume(group, extra)
             if isinstance(decision.get("change_criterion"), dict):
                 for cid, text in decision["change_criterion"].items():
                     self.criteria[cid] = text
                     self.fails[cid] = 0
                 self._answered("rule_changed", "the owner changed a criterion")
+                self.strengthened = 0
                 return self._resume(group, 1)
         return False
 
@@ -1128,9 +1359,19 @@ class _Loop(object):
             if contract:
                 lines.append("  Contract (Factory runs this check itself and breaks the code on purpose to see "
                              "that the tests notice): %s" % contract)
-        if self.test_files:
+        locked = [path for path in self.test_files if path in self.locks]
+        if self.test_files and locked:
+            lines.append("These test files are locked already; do not change them:")
+            lines += ["- %s" % path for path in locked]
+            lines.append("Write the new tests in exactly these files, and no others:")
+            lines += ["- %s" % path for path in todo]
+        elif self.test_files:
             lines.append("Write the tests in exactly these files, and no others:")
             lines += ["- %s" % path for path in self.test_files]
+        for task in self.spec.get("explorer_tests") or []:
+            # a problem Factory's explorer found using the app, which the owner accepted as a new test (explore.py)
+            if isinstance(task, dict) and task.get("path") in todo:
+                lines.append("The owner accepted this problem as a new test: %s" % str(task.get("task"))[:1500])
         if self.owned:
             lines.append("The builder will write the code for this piece in these files, and only these:")
             lines += ["- %s" % path for path in self.owned]
@@ -1142,6 +1383,10 @@ class _Loop(object):
                          "every one of them: %s" % self.spec["check_cmd"])
         lines.append("Each test's name or first docstring line must contain its criterion id "
                      "(%s), so results can be matched to criteria." % ", ".join(self.criteria))
+        lines.append(TEST_GUIDANCE[0] % self._breaks_min_percent())
+        lines += TEST_GUIDANCE[1:]
+        if self._web_goals():
+            lines.append(WEB_GUIDANCE)
         lines.append("Do not write the build.")
         text = "\n".join(lines) + "\n"
         self.call(role, "tests", text, paths=list(self.test_files))
@@ -1231,6 +1476,7 @@ class _Loop(object):
             shown = list(getattr(self, "baseline_failed", []))
             if not self.decide(reason, shown):
                 return self._end(reason, shown)
+        self.design_brief = self._design_brief()
         failed_ids = list(self.criteria)
         while True:
             reason = self.stop_rule()
@@ -1243,6 +1489,7 @@ class _Loop(object):
                 if self.stop == "contract_not_approved":
                     return self._contract_wait(getattr(self, "gate_question", None))
                 if outcome == "approved":
+                    self._design_review()
                     return self._end(None, [])
                 latest = [r for r in self.records if r["kind"] == "verdict"]
                 failed_ids = [c for c in (latest[-1]["rubric_fail"] if latest else [])
@@ -1251,6 +1498,25 @@ class _Loop(object):
             if not self.decide(reason, failed_ids):
                 return self._end(reason, failed_ids)
             failed_ids = [c for c in failed_ids if c in self.criteria] or list(self.criteria)
+
+    def _design_brief(self):
+        """Optional hook (design.py): for a web piece, the designer's brief before the first builder round. Every
+        builder prompt of the piece carries it. None for any other piece."""
+        fn = getattr(self.hooks, "design_brief", None)
+        text = fn(self.node) if callable(fn) else None
+        return text if isinstance(text, str) and text.strip() else None
+
+    def _design_review(self):
+        """Optional hook (design.py): after the goals passed, screenshots of the real app and the design reviewer's
+        findings go on the record. It is never a pass or a fail: nothing it says, and nothing that goes wrong in it,
+        changes the approved verdict already recorded."""
+        fn = getattr(self.hooks, "design_review", None)
+        if not callable(fn):
+            return
+        try:
+            fn(self.node, self.round)
+        except Exception:  # noqa: BLE001  a design review can never change a goal result
+            pass
 
     def _end(self, reason, failed_ids):
         result = {"records": self.records, "rounds": self.round,
@@ -1261,6 +1527,20 @@ class _Loop(object):
             for piece in [self.node] + list(self.spec.get("dependents") or []):
                 _BLOCKED.discard(piece)
         return result
+
+
+def weak_gate(gate):
+    """True when every goal the contract gate failed, failed only because its tests missed too many breaks."""
+    failed = [g for g in gate.get("failed") or []]
+    weak = set(gate.get("weak_tests") or [])
+    return bool(failed) and not gate.get("stop") and all(g in weak for g in failed)
+
+
+def _whole(value, default):
+    """A whole number of 0 or more from the settings, else the default."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return default
+    return value
 
 
 def _factorylib():

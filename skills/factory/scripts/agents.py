@@ -287,8 +287,12 @@ def strip_terminal_codes(text):
 class _Capture(object):
     """Streams a program's output to its file and to the caller, keeping a bounded tail."""
 
-    def __init__(self, stream, out_path, echo=True, strip_codes=False):
+    def __init__(self, stream, out_path, echo=True, strip_codes=False, reader=None):
         self.strip_codes = strip_codes
+        # steps.StepReader: records the agent's tool steps as its events stream by, and gives back the text to
+        # write (the agent's plain answer when Factory asked it for events, else the output unchanged)
+        self.reader = reader
+        self.reader_closed = False
         self.stream = stream
         self.out = open(str(out_path), "a", encoding="utf-8")
         self.chars = 0
@@ -364,6 +368,18 @@ class _Capture(object):
     def _withheld(self, size):
         self._emit("[output line withheld: %d bytes]\n" % size)
 
+    def _read_steps(self, text, done):
+        """The text to write after the step reader saw it; the raw text when the reader fails (nothing is lost)."""
+        try:
+            out = self.reader.push(text)
+            if done:
+                self.reader_closed = True
+                out += self.reader.close()
+            return out
+        except Exception:
+            self.reader = None
+            return text
+
     def _pump(self):
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         held = ""         # text not yet written (normal mode)
@@ -378,6 +394,8 @@ class _Capture(object):
                     text = decoder.decode(raw)
                 else:
                     text, done = decoder.decode(b"", True), True
+                if self.reader is not None:
+                    text = self._read_steps(text, done)
                 if skipped is not None:
                     # Withholding: the unit ends at a line end where it is no longer open.
                     # Checked at the first line end after the next non-space char (whitespace
@@ -421,6 +439,13 @@ class _Capture(object):
             # A leftover descendant still holds the pipe: end the group so the wrapper can return.
             _signal_group(process.pid, signal.SIGKILL)
             self.thread.join(2.0)
+        if self.reader is not None and not self.reader_closed and not self.thread.is_alive():
+            # the output ended without its end being read: the steps still open are written as failed
+            self.reader_closed = True
+            try:
+                self._emit(lib.redact(self._clean(self.reader.close())))
+            except Exception:
+                pass
         try:
             self.out.close()
         except OSError:
@@ -509,6 +534,10 @@ def _closing_plain(spec, fields, how, cfg, notes):
         text = text % (role, lib.plain_duration(spec["timeout"]))
     else:
         text = text % role
+    if fields.get("stop_reason") == "usage_limit":
+        # issue 13: the program said it stopped for a usage limit (set by run --role); the owner is asked
+        reason = "usage_limit"
+        text = "The %s stopped because its AI service hit a usage limit. You are asked what happens next." % role
     if fields.get("notes") == "target not met":
         reason = "error"
         text = ("The %s ran, but its result missed the target. "
@@ -528,6 +557,33 @@ def _closing_plain(spec, fields, how, cfg, notes):
     return extra
 
 
+def with_machine_rules(input_text, argv=None):
+    """The prompt with the fixed machine rules first (issue 21). A prompt sent as stream-json input (the designer's
+    one message with its screenshots, design.stream_input) keeps its shape: the rules go at the start of its first
+    text block, so the message stays one valid JSON line."""
+    roles = importlib.import_module("roles")
+    rules = roles.MACHINE_BOUNDARY_TEXT
+    words = [str(a) for a in (argv or [])]
+    streamed = any(a == "--input-format" and words[i + 1:i + 2] == ["stream-json"] for i, a in enumerate(words)) \
+        or "--input-format=stream-json" in words
+    if streamed:
+        head, sep, rest = input_text.partition("\n")
+        try:
+            message = json.loads(head)
+            blocks = message["message"]["content"]
+            first = next(b for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+        except (ValueError, KeyError, TypeError, StopIteration):
+            message = None
+        if message is not None:
+            if not str(first.get("text") or "").startswith(rules):
+                first["text"] = rules + roles.BOUNDARY_SEPARATOR + str(first.get("text") or "")
+                return json.dumps(message) + sep + rest
+            return input_text
+    if input_text.startswith(rules):
+        return input_text
+    return rules + roles.BOUNDARY_SEPARATOR + input_text
+
+
 def _execute(build, spec, finalize=None):
     """Log and run one program (SPEC 4.4). Returns the wrapper's exit code.
 
@@ -538,6 +594,13 @@ def _execute(build, spec, finalize=None):
     timers = lib.timers_of(cfg)
     kind = spec["kind"]
     argv = list(spec["argv"]) if spec.get("argv") is not None else None
+    # an agent that can use tools prints one event per line (Claude: stream-json, Codex: exec --json), so Factory
+    # records each tool step as it happens (steps.py); its plain answer is written to its output as before
+    spec["stream"] = None
+    extra = spec.get("extra") or {}
+    if (kind == "agent_call" and argv is not None and spec.get("shell") is None
+            and not extra.get("text_only") and not extra.get("research")):
+        argv, spec["stream"] = importlib.import_module("steps").stream_flags(argv)
     start_fields = {
         "kind": kind, "actor": spec["actor"], "status": "running", "start": lib.now(),
         "cmd": _program_text(spec)[:CMD_TEXT_LIMIT], "call": spec.get("call"),
@@ -560,6 +623,11 @@ def _execute(build, spec, finalize=None):
         start_fields["round"] = int(os.environ["FACTORY_ROUND"])  # set by the driver: the round of this launch
     start_fields.update(spec.get("extra") or {})
     input_text = spec.get("input_text")
+    if kind == "agent_call" and isinstance(input_text, str):
+        # issue 21: every agent prompt, on every launch path, starts with the fixed machine rules (stay in your folder,
+        # find tools with which or command -v, no disk-wide searches); `run --role` already put them first
+        input_text = with_machine_rules(input_text, argv)
+        spec["input_text"] = input_text
     # A builder call gets its own private ports (sandbox.reserve_builder_ports, FACTORY_BUILDER_PORTS) to start the
     # app it builds and try it; only its own sandbox may listen on them or reach them. Nothing seen there is
     # evidence: Factory's own contract runs stay the only proof. Recorded on the call's start line.
@@ -572,13 +640,19 @@ def _execute(build, spec, finalize=None):
         except sandbox.SandboxError as exc:
             _fail(lib.EXIT.NO, str(exc), "no private ports for the builder")
         start_fields["builder_ports"] = builder_ports
+    # An explorer call (explore.py) reaches only its own private port, where Factory started the app it explores;
+    # explore.py reserved it before the call and gives it back after. Recorded on the call's start line.
+    explore_ports = [p for p in ((spec.get("extra") or {}).get("explore_ports") or []) if isinstance(p, int)] \
+        if kind == "agent_call" else []
+    if explore_ports:
+        start_fields["explore_ports"] = explore_ports
 
     # red team 12, M1: a port that anything still holds when the call ends is never given back; it stays reserved
     # with the reason (sandbox.release_builder_ports), filled in by the leftover stop below
     ports_kept = {}
     try:
         return _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fields, input_text, sandbox,
-                                 builder_ports, is_builder, ports_kept)
+                                 builder_ports, is_builder, ports_kept, explore_ports)
     finally:
         if builder_ports:
             try:
@@ -589,7 +663,7 @@ def _execute(build, spec, finalize=None):
 
 
 def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fields, input_text, sandbox,
-                      builder_ports, is_builder, ports_kept):
+                      builder_ports, is_builder, ports_kept, explore_ports=()):
     with lib.transaction(build.dir) as tx:
         gate = spec.get("release_gate")
         if gate:
@@ -619,6 +693,25 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
     _release_agent_limit()
 
     out_path, out_ref = _out_file(build.dir, span_id)
+    recorder = reader = None
+    if kind == "agent_call":
+        steps = importlib.import_module("steps")
+        recorder = steps.Recorder(build.dir, spec["actor"], spec.get("call") or span_id)
+        touched = [0.0]
+
+        def alive():
+            # Factory reads the events itself, so the output file only grows at the end: keep its time fresh, so
+            # a working agent is never taken for a quiet one
+            now_value = time.monotonic()
+            if spec.get("stream") and now_value - touched[0] >= steps.TOUCH_S:
+                touched[0] = now_value
+                try:
+                    os.utime(str(out_path), None)
+                except OSError:
+                    pass
+
+        reader = steps.StepReader(spec.get("stream"), os.path.realpath(spec.get("cwd") or os.getcwd()),
+                                  recorder.step, recorder.refusal, on_event=alive)
     started = time.monotonic()
     state = {"interrupt": None, "armed": True}
 
@@ -676,7 +769,10 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
                 program = sandbox.program_name(argv, spec.get("runner"))
                 box = sandbox.for_agent(cfg, build.dir, os.path.realpath(spec.get("cwd") or os.getcwd()),
                                         agent_tmp, program, "the agent %s" % (spec.get("call") or spec["actor"]),
-                                        builder_ports=builder_ports)
+                                        builder_ports=builder_ports, reach_ports=explore_ports,
+                                        argv0=None if shell or not command else str(command[0]))
+                if box is not None and box.proxy is not None and recorder is not None:
+                    box.proxy.on_refuse = recorder.relay  # each destination the relay refuses: a refusal line
                 if not shell:
                     command, had = sandbox.codex_own_sandbox(command)
                     if had:
@@ -703,7 +799,7 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
             launch_error = ("program could not be started: %s" % (exc.strerror or exc), 126)
         if process is not None:
             capture = _Capture(process.stdout, out_path, echo=not spec.get("quiet"),
-                               strip_codes=kind == "agent_call")
+                               strip_codes=kind == "agent_call", reader=reader)
             if feed:
                 writer = threading.Thread(target=_feed, args=(process.stdin, input_text.encode("utf-8")))
                 writer.daemon = True
@@ -744,6 +840,18 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
             stopped["copy"] = os.path.realpath(spec.get("cwd") or os.getcwd())
             stopped["since"] = launched_at
             stopped["sandboxed"] = box is not None
+        elif explore_ports and process is not None:
+            # what the explorer started (its browser tool and the browser) is stopped now, by process id: its process
+            # group, then sandboxed processes working in or holding a file in its folders. The app it explored was
+            # started by Factory before the call, so it is not among them; explore.py stops it.
+            try:
+                stopped = sandbox.stop_builder_leftovers(
+                    process.pid, [os.path.realpath(spec.get("cwd") or os.getcwd()), agent_tmp], launched_at,
+                    sandboxed_only=box is not None, ports=())
+            except Exception as exc:
+                stopped = {"found": [], "left": [], "kept": {}, "clean": False,
+                           "problem": "the leftover scan failed (%s)" % type(exc).__name__}
+            stopped["explorer"] = True
         if box is not None:
             box.close()
         if folders is not None:
@@ -805,7 +913,11 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
             fields["pid"] = os.getpid()  # every call line carries the process to stop
             if builder_ports:
                 fields["builder_ports"] = builder_ports
-            if stopped is not None:
+            if stopped is not None and stopped.get("explorer"):
+                fields["explore_ports"] = list(explore_ports)
+                fields["explorer_left_running"] = {"stopped": stopped["found"], "left": stopped["left"],
+                                                   "problem": stopped["problem"], "clean": bool(stopped.get("clean"))}
+            elif stopped is not None:
                 kept = {str(k): v for k, v in sorted((stopped.get("kept") or {}).items())}
                 fields["builder_left_running"] = {
                     "stopped": stopped["found"], "left": stopped["left"], "problem": stopped["problem"],
@@ -828,6 +940,9 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
                 fields["round"] = start_fields["round"]
             if spec.get("call"):
                 fields["call"] = spec["call"]
+            if recorder is not None and (spec.get("stream") or recorder.steps or recorder.steps_left_out
+                                         or recorder.refusals or recorder.refusals_left_out):
+                fields.update(recorder.closing_fields())
         lib.append(build.dir, fields)
     except (OSError, lib.FactoryError) as exc:
         _stderr("factory: the program finished but its closing line could not be written (%s)" % exc)

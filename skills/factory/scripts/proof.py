@@ -698,15 +698,17 @@ class _Gate(object):
     def decide(self, goal, contract, services, normal, sorted_breaks, badge, faults, control_out, skipped, labels):
         reasons, survivors, plain = [], [], []
         failed = couldnt = False
+        # True once anything but the missed breaks fails or cannot be told: then stronger tests alone cannot help
+        other = False
         n_pass = sum(1 for n in normal if n["outcome"] == "pass")
         for item in normal:
             if item["outcome"] == "fail":
-                failed = True
+                failed = other = True
                 reasons.append("%s: the normal run failed. %s" % (goal, _reason_text(item["reason"])))
                 plain.append("The normal run of the check did not see what the contract asks for.")
                 break
         if not normal or any(n["outcome"] != "pass" for n in normal):
-            couldnt = True
+            couldnt = other = True
             if not failed:
                 bad = [n for n in normal if n["outcome"] != "pass"]
                 reasons.append("%s: Factory could not tell whether the normal run passes. %s" % (
@@ -716,7 +718,7 @@ class _Gate(object):
             what = ("when the service %s gave a wrong answer" if item["what"] == "wrong_reply"
                     else "when the service %s was unavailable") % _safe(item["service"], 40)
             if item["verdict"] == "opposite":
-                failed = True
+                failed = other = True
                 if item["expect"] == "fail":
                     extra = (" The code never called the service in that run." if not item["calls"] else
                              " So the check does not depend on what the service really answers.")
@@ -731,27 +733,29 @@ class _Gate(object):
                     plain.append("When the service was changed on purpose, the check failed, but the contract "
                                  "says it must still pass.")
             elif item["verdict"] == "couldnt_tell":
-                couldnt = True
+                couldnt = other = True
                 reasons.append("%s: %s, Factory could not tell the result. %s" % (goal, what, _reason_text(item["why"])))
                 plain.append("Factory could not tell what the check did when the service was changed on purpose.")
         if control_out is not None:
             if control_out["verdict"] == "opposite":
-                failed = True
+                failed = other = True
                 reasons.append("%s: the check failed after a harmless change (one added line that does nothing, "
                                "or a comment or blank line where no statement fits), so its failures do not show "
                                "that it tests the behaviour." % goal)
                 plain.append("The check failed after a harmless change, so its failures do not show much.")
             elif control_out["verdict"] == "couldnt_tell":
-                couldnt = True
+                couldnt = other = True
                 reasons.append("%s: Factory could not tell whether the check passes after a harmless change. %s"
                                % (goal, _reason_text(control_out["why"])))
                 plain.append("Factory could not tell whether the check still passes after a harmless change.")
         elif not failed:
-            couldnt = True
+            couldnt = other = True
             reasons.append("%s: Factory could not make a harmless control change in the piece's files." % goal)
             plain.append("Factory could not make a harmless change in the piece's files to try the check.")
+        details = []
         for entry in sorted_breaks.get("survived", []):
             survivors.append(break_words(entry.get("mutant")))
+            details.append(break_detail(entry.get("mutant")))
         if badge is not None:
             if badge["status"] == "missed":
                 failed = True
@@ -761,30 +765,33 @@ class _Gate(object):
                                    "; ".join(survivors) or "none"))
                 plain.append("Factory broke the code on purpose, and the check missed too many of the breaks.")
             elif badge["status"] == "unattributed":
-                couldnt = True
+                couldnt = other = True
                 reasons.append("%s: Factory couldn't tell which goal the breaks belong to: the piece has %d goals and "
                                "this contract names no subject.files, so no break counts for it. Name the files "
                                "that make this goal work in subject.files." % (goal, len(self.goals)))
                 plain.append("Factory couldn't tell which goal the breaks belong to, so the breaks cannot count "
                              "for this goal.")
             elif badge["status"] != "caught" and badge["valid"] < badge["min_valid"] and badge.get("all_tried"):
-                couldnt = True
+                couldnt = other = True
                 reasons.append("%s: %s (Factory could make %d break%s in these files and judge %d; at least %d "
                                "needed)." % (goal, TOO_SMALL, badge["valid"] + badge["discarded"],
                                              "" if badge["valid"] + badge["discarded"] == 1 else "s", badge["valid"],
                                              badge["min_valid"]))
                 plain.append(TOO_SMALL[0].upper() + TOO_SMALL[1:] + ".")
             elif badge["status"] != "caught":
-                couldnt = True
+                couldnt = other = True
                 reasons.append("%s: too few of Factory's breaks could be judged (%d of %d; at least %d needed)." % (
                     goal, badge["valid"], badge["valid"] + badge["discarded"], badge["min_valid"]))
                 plain.append("Too few of the breaks Factory made could be judged.")
         if skipped and not failed:
-            couldnt = True
+            couldnt = other = True
         if self.stop == "call_limit":
-            couldnt = True
+            couldnt = other = True
             plain.append("Your limit on real calls to the outside service was reached.")
         result = "failed" if failed else ("couldnt_tell" if couldnt else "passed")
+        # the only thing wrong is that the tests let too many of Factory's breaks pass: stronger tests can fix it
+        # (the loop sends these goals back to the test writer, never to the builder)
+        weak = result == "failed" and badge is not None and badge["status"] == "missed" and not other
         badges = []
         if result == "passed":
             if badge is not None and badge["status"] == "caught":
@@ -811,8 +818,8 @@ class _Gate(object):
         }
         return {"goal": goal, "result": result, "label": RESULT_PLAIN[result], "badges": badges,
                 "counts": counts, "reasons": reasons if result != "passed" else [],
-                "survivors": survivors, "faults": [{k: f[k] for k in ("what", "service", "expect", "verdict")}
-                                                   for f in faults],
+                "survivors": survivors, "survivor_details": details, "weak_tests": weak,
+                "faults": [{k: f[k] for k in ("what", "service", "expect", "verdict")} for f in faults],
                 "breaks_message": badge["message"] if badge else None,
                 "reason_plain": _plain_reason(plain) if result != "passed" else None,
                 "contract_sha256": contracts_mod.contract_hash(contract)}
@@ -900,11 +907,15 @@ class _Gate(object):
             (out["passed"] if item["result"] in ("passed", "not_checked") else out["failed"]).append(goal)
             out["sent_back"].extend(item.get("reasons") or [])
         out["ok"] = not out["failed"] and not self.stop
+        # goals that failed only because the tests missed too many breaks, with each surviving break
+        out["weak_tests"] = [g for g in self.goals if out["goals"][g].get("weak_tests")]
+        out["survivor_details"] = {g: list(out["goals"][g].get("survivor_details") or [])
+                                   for g in out["weak_tests"]}
         if self.stop == "call_limit":
             out["stop"] = "call_limit"
             name = self.ctx.get("plain_name") or "This piece"
-            out["question"] = ("%s reached your limit on real calls to outside services. Raise the limit, "
-                               "or stop it?" % name)
+            out["question"] = ("%s reached your limit on real calls to outside services, so its checks stopped and "
+                               "none was skipped. Raise the limit, or stop it?" % name)
             out["sent_back"].append("The owner's limit on real calls to outside services was reached, so the "
                                     "contract runs stopped.")
         out["summary"] = checker_summary(out)
@@ -923,7 +934,9 @@ class _Gate(object):
                   "piece": self.node, "node": self.node, "label": item["label"],
                   "run_ids": [r for r in self.run_ids.get(item["goal"], []) if r],
                   "reason": reasons[0] if reasons else None, "reasons": reasons,
-                  "survivors": list(item.get("survivors") or [])[:10], "gate": self.gate_id, "round": self.round,
+                  "survivors": list(item.get("survivors") or [])[:10],
+                  "survivor_details": list(item.get("survivor_details") or [])[:10],
+                  "weak_tests": bool(item.get("weak_tests")), "gate": self.gate_id, "round": self.round,
                   "commit": self.commit, "tested_tree": self.tree, "content_hash": self.content_hash,
                   "contract_sha256": item.get("contract_sha256"),
                   "breaks_rule": {"min_ratio": self.min_ratio, "min_valid": self.min_valid}, "start": _now()}
@@ -964,6 +977,17 @@ def break_words(mutant):
     if mutant.get("line"):
         where += " line %s" % mutant["line"]
     return "%s (%s)" % (where, OPERATOR_PLAIN.get(mutant.get("operator"), "a small change"))
+
+
+def break_detail(mutant):
+    """One surviving break for the test writer: the file, the line, what kind of change and the change itself
+    (mutate's own one-line description, redacted). Written by Factory only."""
+    mutant = mutant or {}
+    line = mutant.get("line")
+    return {"file": _safe(mutant.get("file") or "a file"),
+            "line": line if isinstance(line, int) and not isinstance(line, bool) else None,
+            "what": OPERATOR_PLAIN.get(mutant.get("operator"), "a small change"),
+            "change": lib.redact(" ".join(str(mutant.get("description") or "").split()))[:200]}
 
 
 def _sandbox_on(settings):

@@ -24,8 +24,9 @@ import factorylib as lib
 
 PROMPT = "Reply with exactly: OK"
 NOTIFY_TEXT = "Factory preflight test. If you can read this, notifications work."
-CREDIT_LINE = ("Remaining credit cannot be read by this tool. A model that answers now "
-               "may still run out of credit later.")
+CREDIT_LINE = ("Remaining credit and usage are shown above only where an AI tool or the gateway lets Factory read "
+               "them. A model that answers now may still run out later; then Factory asks you and never lowers a "
+               "model by itself.")
 CAFFEINATE_FIX = "run: caffeinate -dimsu -t 43200 &"
 
 DEFAULT_LIMITS = {"claude": 90.0, "codex": 120.0, "opencode": 120.0, "cursor": 20.0, "ollama": 5.0}
@@ -48,7 +49,12 @@ _LOGIN_RE = re.compile(r"(?i)not logged in|not signed in|unauthorized|please log
 _CREDIT_RE = re.compile(r"(?i)usage limit|rate limit|quota|out of credit|insufficient credit|billing")
 _NETWORK_RE = re.compile(r"(?i)ENOTFOUND|network is unreachable|could not resolve host")
 
-GROUPS = ("config", "log-home", "model", "vendor", "role", "sleep", "release", "notify", "tools")
+GROUPS = ("config", "log-home", "model", "vendor", "role", "headroom", "sleep", "release", "notify", "tools")
+# Issue 13: which AI tools show how much usage is left to another program. None of the coding tools Factory runs
+# does today (claude shows it only inside its own session, with /usage; codex only with /status), so preflight says
+# so plainly instead of guessing. A model on this computer (ollama) has no usage limit from an AI company.
+HEADROOM_UNREADABLE = ("remaining usage cannot be read: %s does not show it to other programs; when a call stops for "
+                       "a usage limit, Factory asks you and never moves a role to a smaller model by itself")
 
 
 class Usage(Exception):
@@ -472,6 +478,52 @@ def _model_line(cfg, runner, model, probe):
     return ("FAIL", "%s, %s" % (probe["reason"], klass), probe["fix"])
 
 
+def _level(cfg, name):
+    for entry in cfg.get("models") or []:
+        if isinstance(entry, dict) and entry.get("name") == name:
+            level = entry.get("level")
+            return level if isinstance(level, (int, float)) and not isinstance(level, bool) else 0
+    return 0
+
+
+def _headroom_line(cfg, runner):
+    """(result, detail, fix) for how much usage a runner has left."""
+    if runner == "ollama" or _runner_entry(cfg, runner).get("local") is True:
+        return ("PASS", "runs on this computer, so no AI company's usage limit applies", "")
+    return ("WARN", HEADROOM_UNREADABLE % runner, "")
+
+
+def _service_headroom(service):
+    """(result, detail, fix) for the real calls left to an outside service in the current build: the newest limit you
+    approved (factory contracts approve --call-limit) less the calls the gateway counted."""
+    try:
+        build = lib.select_build(None)
+    except lib.FactoryError:
+        return ("WARN", "calls left cannot be read here: no build is selected, and the limit is set per build", "")
+    limit = None
+    try:
+        import contracts
+        for line in contracts.approval_lines(build.dir):
+            value = (line.get("service_limits") or {}).get(service) if line.get("decision") == "approved" else None
+            if isinstance(value, int) and not isinstance(value, bool):
+                limit = value
+    except Exception:
+        limit = None
+    if limit is None:
+        return ("WARN", "no limit on real calls is approved for this build yet, so calls left cannot be read",
+                "approve the contracts with factory contracts approve --call-limit N")
+    try:
+        import gateway
+        used = gateway.used_calls(build.dir, service)[0]
+    except Exception:
+        return ("WARN", "calls left cannot be read: the gateway's count for this build is unreadable", "")
+    left = max(0, limit - used)
+    if left == 0:
+        return ("WARN", "no real calls left of the %d you approved for this build" % limit,
+                "raise it with factory contracts approve --call-limit, or stop")
+    return ("PASS", "%d of the %d real calls you approved for this build are left" % (left, limit), "")
+
+
 def build_plan(cfg, release):
     checks = []
     tasks = {}  # key -> callable
@@ -527,6 +579,11 @@ def build_plan(cfg, release):
                     chosen = (runner, model)
                     break
             notes = ["%s is only for calls marked non-private" % m for m in skipped]
+            if chosen and "credit" in str(main.get("reason") or "") and _level(cfg, chosen[1]) < _level(cfg, main_model):
+                # issue 13: out of usage is the owner's question, never a quiet move to a smaller model
+                return ("WARN", "%s is out of usage or rate limited right now; Factory will not move the %s role to the "
+                        "smaller %s by itself: when a call stops it asks you (or follows your spending rules)"
+                        % (main_model, role, chosen[1]), "wait for the limit to reset, or set factory spend rules")
             if chosen:
                 where = " (on this machine)" if _is_local(cfg, *chosen) else ""
                 detail = "%s did not answer; will use fallback %s%s" % (main_model, chosen[1], where)
@@ -565,6 +622,18 @@ def build_plan(cfg, release):
             checks.append(Check(
                 "vendor:%s" % name, role_keys,
                 _vendor_compute(cfg, name, status, role_keys, vendor_only, probe_model)))
+
+    # usage headroom (issue 13): shown where it can be read, and said plainly where it cannot
+    used_runners = []
+    for _role, models in roles:
+        for runner, _model in models:
+            if runner not in used_runners:
+                used_runners.append(runner)
+    for runner in used_runners:
+        checks.append(Check("headroom:%s" % runner, [], (lambda res, r=runner: _headroom_line(cfg, r))))
+    services = cfg.get("services") if isinstance(cfg.get("services"), dict) else {}
+    for service in sorted(services):
+        checks.append(Check("headroom:service:%s" % service, [], (lambda res, n=service: _service_headroom(n))))
 
     checks.append(Check("sleep", [local_task(("local", "sleep"), _check_sleep)],
                         lambda res: res[("local", "sleep")]["value"]))

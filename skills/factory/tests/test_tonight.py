@@ -655,7 +655,7 @@ class TonightModelAndDocsTests(FactoryTestCase):
             "Whenever any agent is running", "Eval files hold known answers",
             "Every agent dispatch gets a call id", "`factory check` runs before each gate",
             "Project commands run through", "Raw log lines never go into a model prompt",
-            "Any script whose output feeds", "Never delete or overwrite an existing file",
+            "Any script whose output feeds", "Never delete or overwrite anything that existed before this build",
             "Nothing is pushed, published or merged before GATE B",
         )
         for start in skill_starts:
@@ -695,7 +695,7 @@ class TonightModelAndDocsTests(FactoryTestCase):
             "6. A maker gets a small packet and never the whole plan.",
             "7. A wait timer runs whenever an agent runs.",
             "8. Raw log lines never go into a model prompt.",
-            "9. Nothing that existed before the build is deleted or overwritten.",
+            "9. Never delete or overwrite anything that existed before this build; scratch the build made itself may go.",
             "10. `factory check` runs before each gate, and project commands run only through `factory step`.",
             "11. The model each role uses is the one in your settings. The command that starts an agent takes whatever model is typed.",
             "12. `factory finish` is run at the end. Until it is, the board says the build is not closed.",

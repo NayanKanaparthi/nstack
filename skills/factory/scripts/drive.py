@@ -28,6 +28,11 @@ DRIVER_RULE = "pieces are started by the driver"
 TESTS_TAIL = 40
 
 
+def _design():
+    import design
+    return design
+
+
 def _loop():
     return importlib.import_module("loop")
 
@@ -99,6 +104,7 @@ def launch_question(name, reason, plain_check=None):
 
 
 LAUNCH_RECOMMEND = "Fix the settings, then reopen the piece and run the build again."
+USAGE_MARK = "a usage question is open for the owner"  # spend.MARK: the launch stopped for usage and asked already
 
 
 class _Driver(object):
@@ -223,7 +229,16 @@ class _Driver(object):
 
     def is_approved(self, piece):
         verdict = self.latest_verdict(piece)
-        return bool(verdict and verdict.get("verdict") == "approved")
+        if not (verdict and verdict.get("verdict") == "approved"):
+            return False
+        # a finished piece the owner opened again after its approval (factory reopen, or an explorer finding accepted
+        # as a new test) runs again: its next round starts where the record left off
+        later = self.lines[next((i for i, line in enumerate(self.lines) if line is verdict), len(self.lines)) + 1:]
+        if any(line.get("kind") == "deviation" and line.get("node") == piece
+               and line.get("failure_class") == "reopened" for line in later):
+            return False
+        # the owner sent the look back (factory design fix, design.py): the piece is built again as a new round
+        return not _design().sent_back_after_approval(self.lines, piece)
 
     def merge_state(self, piece):
         """What an approved piece still lacks: "merge", "tests", or None when merged and tested."""
@@ -462,6 +477,8 @@ class _Driver(object):
         opener = getattr(self.hooks, "open_question", None)
         if not callable(opener):
             return
+        if USAGE_MARK in str(detail or ""):
+            return  # issue 13: the usage limit already opened its one question for the owner (spend.py)
         check = None
         try:
             check = importlib.import_module("factorylib").plain_check
@@ -555,6 +572,12 @@ class _Driver(object):
         code = result.get("exit_code", 1)
         self.add("tests_run", node=piece, commit=commit, exit_code=code,
                  groups=dict(result.get("groups") or {}), seconds=seconds)
+        done_hook = getattr(self.hooks, "piece_done", None)
+        if code == 0 and callable(done_hook):
+            try:  # the explorer (explore.py) starts in the background when the settings ask for it
+                done_hook(piece, commit)
+            except Exception:
+                pass
         if code != 0:
             number = self.top_round(piece)
             self.add("verdict", node=piece, round=number, verdict="rejected", judged_by="kit",
@@ -721,6 +744,17 @@ class _Driver(object):
 
 def run_driver(spec, hooks):
     return _Driver(spec, hooks).run()
+
+
+def strengthen_lines(records):
+    """One plain line for every time Factory sent weak tests back to the test writer (loop.STRENGTHEN_KIND
+    lines on the record), in order, so the owner sees each strengthening round."""
+    kind = getattr(_loop(), "STRENGTHEN_KIND", "tests_strengthened")
+    out = []
+    for item in records or []:
+        if isinstance(item, dict) and item.get("kind") == kind and isinstance(item.get("plain"), str):
+            out.append(" ".join(item["plain"].split())[:300])
+    return out
 
 
 def run_tests(spec, hooks, times=1):
@@ -977,6 +1011,8 @@ def _drive_cmd(args):
     finally:
         os.close(lock)
     print("factory: " + result["message"])
+    for line in strengthen_lines(result.get("records")):
+        print("factory: tests made stronger: " + line)
     return result["exit_code"]
 
 

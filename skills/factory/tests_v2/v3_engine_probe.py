@@ -19,7 +19,9 @@ Instructions: {"build": "project/id", "piece": "P1",
              "files" are written and before the gate),
   "piece_check": true (red team 4: the piece's own check, the way the loop runs it, after "prepare"),
   "drop_paths": [path, ...] (red team 4: left out of the files handed to the merge),
-  "links": {path: target} (red team 4: symbolic links made in the work copy with "files")}
+  "links": {path: target} (red team 4: symbolic links made in the work copy with "files"; an existing file there is
+             replaced by the link, issue 27),
+  "delete": [path, ...] (issue 27: files removed from the work copy before the gate)}
 Prints one JSON object: gate (ok, goals), content_hash, guard (the merge guard's answer), merged
 (the merge lines the driver wrote), verdicts (the verdict lines the driver wrote).
 """
@@ -50,9 +52,13 @@ def main(path):
         target = Path(worktree) / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text)
+    for relative in steps.get("delete") or []:
+        os.remove(str(Path(worktree) / relative))  # only inside the piece's own work copy, made just above
     for relative, where in (steps.get("links") or {}).items():
         target = Path(worktree) / relative
         target.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(str(target)):
+            os.remove(str(target))  # a file of the work copy replaced by a link (issue 27)
         os.symlink(where, str(target))
     names = sorted(set(plan.get("owns_files") or []) | set(plan.get("test_files") or []))
     try:

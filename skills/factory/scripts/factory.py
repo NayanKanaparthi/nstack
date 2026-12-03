@@ -39,6 +39,8 @@ COMMAND_HELP = (
     ("status", "show the live board in the terminal"),
     ("dashboard", "open the board in your browser (this computer only, read-only)"),
     ("finish", "mark the build finished (refuses while work is open)"),
+    ("hide", "hide a build from the dashboard's build list (nothing is deleted)"),
+    ("unhide", "show a hidden build in the build list again"),
     ("preflight", "check that the machine is ready"),
     ("trace-report", "write the run's trace report"),
     ("report-card", "write the run's report card"),
@@ -64,6 +66,10 @@ COMMAND_HELP = (
     ("breaks", "preview the small deliberate breaks Factory makes to test a check"),
     ("research", "look up how others solve a problem: options with sources and one recommendation"),
     ("report", "the facts for the owner, and a check of a draft message against them"),
+    ("explore", "let an AI explorer use the app like a person; its findings become proposed tests, never a pass"),
+    ("spend", "the owner's spending and usage rules, and the answer to a usage question"),
+    ("decide", "record an owner instruction in the owner's words, and what it covers"),
+    ("design", "the look of web pieces: status, approve (owner only), fix"),
 )
 # One fixed table from command to file. A part that is not built yet says so, and a file added
 # later is found without changing this file (G0.2).
@@ -77,6 +83,10 @@ SEAMS = {
 SEAMS["services"] = "gateway"
 SEAMS["research"] = "research"
 SEAMS["report"] = "report"
+SEAMS["explore"] = "explore"
+SEAMS["spend"] = "spend"
+SEAMS["decide"] = "decide"
+SEAMS["design"] = "design"
 # Help for the engine commands, printed by factory itself: asking for help never runs a command.
 SEAM_HELP = {
     "graph": ("factory graph check [plan folder or GRAPH.yaml] [--json]",
@@ -137,6 +147,37 @@ SEAM_HELP["report"] = (
     "this way go there. --check-message checks a draft and never saves it: each number must match the field it "
     "names, model names must be in the facts, and claim words such as independent, all tests pass, proven, "
     "verified, done, ready to ship or secure, and their synonyms, need their flag.")
+SEAM_HELP["explore"] = (
+    "factory explore <piece> [--commit C] [--timeout S] | list [--json] | accept <finding> --by owner --note \"...\" "
+    "--as amendment|test [--goal G1.1]  [--build project/id]",
+    "Start the piece's app from a fresh copy of the merged code on a private port and let the explorer role (Claude "
+    "with only a headless browser tool) use it like a person, from the owner's approved contracts. Each problem it "
+    "reports is sealed as a finding: what it did, what it expected, what happened, a proposed test and a screenshot. "
+    "A finding never changes a goal result. accept (owner only) turns one into a proposed contract change or a new "
+    "test for the test writer.")
+SEAM_HELP["spend"] = (
+    "factory spend set --mode keep|save [--lower ROLE=MODEL ...] --note \"...\" | show [--json] | "
+    "answer <question id> --choice wait|fallback|raise|stop [--model NAME] [--until TIME]",
+    "Your spending and usage rules, set at plan approval and run by you, never by an agent: keep (no role is moved to "
+    "a smaller model to save usage) or save (only the roles you list, in that order, never below the model you name). "
+    "When a model call stops for a usage limit, Factory launches nothing smaller and skips no step: it asks you once "
+    "(wait until the reset time, allow a named fallback once, raise the limit, or stop), and answer records your "
+    "choice.")
+SEAM_HELP["decide"] = (
+    "factory decide \"<the owner's words>\" [--roles maker,planner] [--pieces P1] | confirm <decision> --role R | "
+    "--piece P | show [--json]",
+    "Record an instruction in your own words and what it covers. A role is covered only when the words name it "
+    "(builder, planner, checker, ...) or you confirm it yourself with confirm; anything else asked for is refused and "
+    "a ready question is printed. A launch or a settings entry that relies on a decision is refused for a role it does "
+    "not cover. factory status and the owner report show what was recorded.")
+SEAM_HELP["design"] = (
+    "factory design status [--json] | approve <piece> --note \"...\" [--by owner] | fix <piece> [--note \"...\"] "
+    "[--build project/id]",
+    "The design step for web pieces. Before the builder starts, a designer writes a brief (DESIGN.md) from real "
+    "references it finds in one design reference library; after the piece's goals pass, a design reviewer from "
+    "another model looks at screenshots of the real app and answers a fixed checklist. Its answer is a finding, never "
+    "a pass. A web piece shows Needs a person to check: the look until the owner approves it with design approve "
+    "(owner only). design fix sends the findings back to the builder as a new round.")
 SEAM_HELP["services"] = (
     "factory services check [--connect] [--json]",
     "List each outside service in the settings: whether the gateway can carry it (anything it cannot carry "
@@ -410,10 +451,27 @@ def _seed_expected(build_dir, pieces):
                                            "added": stamp, "added_by": "graph"})
 
 
+def _save_request(build_dir, request):
+    """The owner's request, once per build, on the sealed record (kind owner_request). A build that already has one
+    keeps it: the first words stand."""
+    with lib.transaction(build_dir) as tx:
+        if any(line.get("kind") == "owner_request" for line in lib.raw_lines(build_dir)):
+            print("factory: this build already has the owner's request; it was kept as it is", file=sys.stderr)
+            return False
+        tx.add({"kind": "owner_request", "actor": "owner", "text": request})
+    return True
+
+
+def owner_request(build_dir):
+    """The owner's request from the sealed record, or None (a record with any finding shows none)."""
+    return importlib.import_module("steps").owner_request_of(lib.trusted_record(build_dir, readonly=True)[0])
+
+
 def cmd_new(argv):
     p = _parser("new", "Start a build, or adopt an existing log with --adopt.")
     p.add_argument("build_id")
     p.add_argument("--title")
+    p.add_argument("--request", help="the owner's request in his own words, saved once on the sealed record")
     p.add_argument("--project")
     p.add_argument("--repo")
     p.add_argument("--stop", action="append", default=[], metavar="LABEL=HH:MM")
@@ -439,6 +497,11 @@ def cmd_new(argv):
         _fail(lib.EXIT.USAGE, 'the build id "%s" can\'t be used (letters, digits, dot, dash, '
               'underscore only)' % args.build_id, "build id can't be used")
     stops = [_parse_stop(item) for item in args.stop]
+    request = None
+    if args.request is not None:
+        request = importlib.import_module("steps").request_text(args.request)
+        if request is None:
+            _fail(lib.EXIT.USAGE, "--request is empty. Give the owner's request in his own words.", "empty --request")
     allowed = lib.plain_words_of(lib.lenient_config(cwd))
     _apply_stop_plain(stops, args.stop_plain, allowed)
     if args.adopt and (not args.title or not stops):
@@ -481,6 +544,8 @@ def cmd_new(argv):
         except lib.FactoryError:
             pass
         lib.append_current(project, args.build_id, phase)
+        if request is not None:
+            _save_request(build_dir, request)
         if pieces:
             _seed_expected(build_dir, pieces)
         _store_plan(build_dir, plan)
@@ -500,6 +565,8 @@ def cmd_new(argv):
     write_meta()
     lib.append(build_dir, {"kind": "feature", "actor": "orchestrator", "status": "running",
                            "start": lib.now(), "phase": "intake"})
+    if request is not None:
+        _save_request(build_dir, request)
     lib.append_current(project, args.build_id, "intake")
     if pieces:
         _seed_expected(build_dir, pieces)
@@ -950,6 +1017,8 @@ def render_status(data):
     if upcoming:
         nearest = min(upcoming, key=lambda stop: stop["mins_left"])
         head.append("%s in %s" % (nearest["label"], lib.words_for_duration(nearest["mins_left"] * 60)))
+    if head_build.get("hidden"):
+        head.append("Hidden from the build list")
     lines = ["   ".join(head)]
     goals = data.get("goals") or {}
     if goals.get("summary"):
@@ -988,6 +1057,8 @@ def render_status(data):
         for item in goals["items"]:
             lines.extend(goal_status_lines(item))
         lines.append("  " + goals["pass_means"])
+    if data.get("explorer_findings"):
+        lines.extend(importlib.import_module("explore").status_lines(data["explorer_findings"]))
     evals = data.get("evals") or []
     if evals:
         rows = [(item["name"], "%d of %d right (%d%%)" % (
@@ -1022,6 +1093,21 @@ def goal_status_lines(item):
     return out
 
 
+def _owner_words(build_dir):
+    """The owner's recorded decisions (decide.py) and spending rules and answers (spend.py), as plain lines."""
+    out = []
+    for name, getter in (("decide", "echo_lines"), ("spend", "summary_lines")):
+        try:
+            module = importlib.import_module(name)
+            lines = getattr(module, getter)(build_dir)
+        except Exception:
+            continue
+        if name == "spend" and len(lines) == 1 and not module.rules(build_dir):
+            continue  # nothing recorded: the board stays as it was
+        out.extend(lines)
+    return out
+
+
 def cmd_status(argv):
     p = _parser("status", "Show the live board for the current build.")
     p.add_argument("--build")
@@ -1037,14 +1123,22 @@ def cmd_status(argv):
             return lib.EXIT.OK
         for item in builds:
             extra = "   %d waiting on you" % item["waiting"] if item["waiting"] else ""
+            if item.get("hidden"):
+                extra += "   hidden from the build list"
             print("%s/%s   %s   last activity %s%s" % (
                 item["project"], item["id"], item["state_label"], item["last_activity"] or "not recorded", extra))
         return lib.EXIT.OK
     build = lib.select_build(args)
     data = lib.board(build.dir, None, cfg)
+    asked = owner_request(build.dir)
+    owner_words = _owner_words(build.dir)
     if args.json:
+        if asked:  # only when there is one, so a build without it gives exactly the board
+            data.setdefault("owner_request", asked)
         if args.raw_lines:
             data["raw_lines"] = lib.raw_lines(build.dir)
+        if owner_words:
+            data["owner_decisions"] = owner_words
         print(json.dumps(data, indent=2))
         return lib.EXIT.OK
     if not lib.read_build(build.dir)["spans"]:
@@ -1052,7 +1146,16 @@ def cmd_status(argv):
         for warning in data["warnings"]:
             print("WARNING " + warning)
         return lib.EXIT.OK
-    print(render_status(data))
+    text = render_status(data)
+    if asked:
+        head, _sep, rest = text.partition("\n")
+        text = head + "\nYOU ASKED  " + " ".join(asked.split()) + (("\n" + rest) if rest else "")
+    print(text)
+    if owner_words:
+        # issues 13 and 35: what was recorded from the owner, in the owner's words, and what it covers
+        print("What you decided, as recorded:")
+        for text in owner_words:
+            print("  " + text)
     missing = len(lib.spans_needing_plain(lib.read_build(build.dir)["spans"]))
     if missing:
         print("%d step%s no plain summary yet. Run: factory plain" % (
@@ -1061,6 +1164,38 @@ def cmd_status(argv):
 
 
 _DASH_BUILD_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+def _hide_command(argv, hidden):
+    """factory hide / unhide: one list in <Factory home>/config.json; never a build folder or its record."""
+    name = "hide" if hidden else "unhide"
+    p = _parser(name, "Hide a build from the dashboard's build list. Nothing is deleted: Factory only writes "
+                      "its name in the hidden_builds list of your settings file (config.json in the Factory "
+                      "home). The build still opens by its link." if hidden else
+                "Show a hidden build in the dashboard's build list again (takes it off hidden_builds).")
+    p.add_argument("build", help="the build, written project/id")
+    args = p.parse_args(argv)
+    key = args.build
+    if not lib.valid_build_key(key):
+        _fail(lib.EXIT.USAGE, "write the build as project/id, for example demo/greeter", "build name is not project/id")
+    project, build = key.split("/", 1)
+    if hidden and not (lib.build_dir_of(project, build) / "trace.jsonl").is_file():
+        _fail(lib.EXIT.MISSING, "no build called %s under %s" % (key, lib.runs_root()), "no such build")
+    changed = lib.set_build_hidden(key, hidden)
+    if hidden:
+        print(("%s is hidden from the build list. Nothing was deleted. To show it again: factory unhide %s"
+               % (key, key)) if changed else "%s was already hidden." % key)
+    else:
+        print("%s shows in the build list again." % key if changed else "%s was not hidden." % key)
+    return lib.EXIT.OK
+
+
+def cmd_hide(argv):
+    return _hide_command(argv, True)
+
+
+def cmd_unhide(argv):
+    return _hide_command(argv, False)
 
 
 def cmd_dashboard(argv):
@@ -1228,6 +1363,8 @@ def cmd_finish(argv):
 LOCAL = {"init": cmd_init, "new": cmd_new, "phase": cmd_phase, "log": cmd_log, "status": cmd_status}
 LOCAL["dashboard"] = cmd_dashboard
 LOCAL["finish"] = cmd_finish
+LOCAL["hide"] = cmd_hide
+LOCAL["unhide"] = cmd_unhide
 
 
 def _installed(name):

@@ -113,11 +113,23 @@ CLAIMS = {
     "G3.2": "Removing an item answers with the lower count.",
 }
 
+# The short names the planner gives each goal for the owner's checklist (simple dashboard). G3.2 has none on
+# purpose: the board then falls back to the claim.
+PLAIN_NAMES = {
+    "G1.1": "Adding a new item shows its name and a count of one",
+    "G1.2": "The AI writes the reply for a new item",
+    "G2.1": "The AI writes a short summary of the list",
+    "G2.2": "Paying for a list takes the money only once",
+    "G3.1": "Adding the same item twice gives a count of two",
+}
+
 
 def contracts():
     items = []
     for goal, claim in CLAIMS.items():
         item = sup.contract(goal, claim=claim)
+        if goal in PLAIN_NAMES:
+            item["plain_name"] = PLAIN_NAMES[goal]
         if goal in ("G1.2", "G2.1"):
             item["subject"] = dict(item["subject"], kind="ai", services=["model"])
             item["faults"] = {"code_break": "fail", "wrong_reply": "fail", "unavailable": "fail",

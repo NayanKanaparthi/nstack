@@ -234,6 +234,14 @@ class _LoopHooks(object):
         """Factory runs every goal this piece owns against its approved contract (proof.run_gate)."""
         return self.owner.contract_gate(self.piece, round_number, content_hash)
 
+    def design_brief(self, node):
+        """The design step (design.py): a web piece's brief from the designer, before its first builder round."""
+        return self.owner.design_brief(self.piece)
+
+    def design_review(self, node, round_number):
+        """The design step (design.py): after the goals passed, screenshots and the design reviewer's findings."""
+        return self.owner.design_review(self.piece, round_number)
+
 
 def open_gate(build_name, piece, question, recommend, name=None):
     """Open one owner question on a stopped piece through `factory gate open` (the one gate path)."""
@@ -263,9 +271,16 @@ class RealHooks(object):
         self.counts = {}
         self.own_passing = {}
         self.installed, self.install_made = {}, {}  # per piece: install inputs, what the install added
+        self.design_files = {}  # per piece: the design brief file Factory wrote in its copy (design.py)
         self.stopping = False
         self.lock = threading.RLock()
         self.started_at = time.time()
+
+    def piece_done(self, piece, commit):
+        """A piece is merged and its tests passed: start the explorer on it in the background when the settings
+        ask for it (explore.after_goals). Its findings are never a goal result."""
+        return importlib.import_module("explore").launch_after_done(self.build_dir, self.build_name, self.repo,
+                                                                    self.cfg, piece, commit)
 
     def open_question(self, piece, question, recommend):
         """The driver's question for a piece that could not start (same gate path as other stops)."""
@@ -311,11 +326,76 @@ class RealHooks(object):
 
     def install_output(self, piece):
         """What the install step added in the piece's copy that still counts as install output: never
-        tested as the piece's files and never merged (red team 4, item 1)."""
+        tested as the piece's files and never merged (red team 4, item 1). The design brief Factory put in the
+        copy (design.py) is left out the same way: it is Factory's file, not the piece's work."""
         worktree = self.worktrees.get(piece)
         if not worktree:
             return []
-        return importlib.import_module("copies").install_output(self.install_made.get(piece), worktree)
+        made = importlib.import_module("copies").install_output(self.install_made.get(piece), worktree)
+        return list(made) + [n for n in self.design_names(piece) if n not in made]
+
+    # -- the design step (design.py): web pieces only ----------------------------------------------
+
+    def design_names(self, piece):
+        """The design brief file Factory wrote in the piece's copy (DESIGN.md, or DESIGN.factory.md), if any."""
+        names = getattr(self, "design_files", None)
+        if names is None:
+            names = self.design_files = {}
+        if piece not in names:
+            lib = importlib.import_module("factorylib")
+            found = [l.get("copy_file") for l in lib.raw_lines(self.build_dir)
+                     if l.get("kind") == "design_brief" and l.get("node") == piece and l.get("copy_file")]
+            names[piece] = sorted(set(found))
+        return list(names[piece])
+
+    def design_ctx(self, piece):
+        """What design.make_brief and design.run_review need for one piece; contracts: its web goals only."""
+        design = importlib.import_module("design")
+        contracts = importlib.import_module("contracts")
+        plan = (self.spec.get("loop_specs") or {}).get(piece) or {}
+        try:
+            items = contracts.contract_list(contracts.load_contracts(self.plan_folder()))
+        except Exception:
+            items = []
+        goals = self._goals(piece)
+        return {"build_dir": str(self.build_dir), "build_name": self.build_name, "settings_dir": self.repo,
+                "cfg": self.cfg, "piece": piece, "plain_name": plan.get("plain_name") or piece,
+                "purpose": plan.get("purpose"), "criteria": plan.get("criteria") or {},
+                "copy": self.worktrees.get(piece), "contracts": design.design_contracts(goals, items),
+                "goal_contracts": [c for c in items if c.get("goal") in goals],
+                "plan_words": design.plan_words(self.plan_folder()), "started_by": "drive"}
+
+    def design_brief(self, piece):
+        """The designer's brief for a web piece (None for any other piece, or when the design step is off)."""
+        design = importlib.import_module("design")
+        if not design.settings(self.cfg).get("on"):
+            return None
+        ctx = self.design_ctx(piece)
+        if not ctx["contracts"] or not ctx["copy"]:
+            return None
+        if self.stopping:
+            raise _Stopped()
+        result = design.make_brief(ctx)
+        if result.get("copy_file"):
+            self.design_files[piece] = sorted(set(self.design_names(piece)) | {result["copy_file"]})
+        return "\n".join(design.builder_lines(result.get("brief"))) or None
+
+    def design_review(self, piece, round_number):
+        """Screenshots of the piece's real app and the design reviewer's findings (a record, never a verdict)."""
+        design = importlib.import_module("design")
+        if self.stopping or not design.settings(self.cfg).get("on"):
+            return None
+        ctx = self.design_ctx(piece)
+        if not ctx["contracts"] or not ctx["copy"]:
+            return None
+        ctx["round"] = round_number
+        try:
+            return design.run_review(ctx)
+        except Exception as exc:  # noqa: BLE001  the review never changes the piece's result
+            self.record({"kind": "design_review", "node": piece, "round": round_number, "result": "failed",
+                         "verdict": None, "note": "the design review could not run (%s: %s)"
+                         % (type(exc).__name__, str(exc)[:200])})
+            return None
 
     def proof_problem(self, piece, content_hash):
         """The merge guard: None when every goal of the piece has a current result (passed for the contract
@@ -581,7 +661,8 @@ class RealHooks(object):
         if made:  # what the install step added (node_modules/, .venv/) is never the piece's work
             copies = importlib.import_module("copies")
             names = set(n for n in names if not copies.made_by_install(made, worktree, n))
-        return sorted(n for n in names if not JUNK_RE.search(n))
+        brief = set(self.design_names(piece))  # the design brief Factory wrote there (design.py)
+        return sorted(n for n in names if not JUNK_RE.search(n) and n not in brief)
 
     def _candidate_mark(self):
         return Path(self.build_dir) / "candidate.json"
@@ -667,6 +748,50 @@ class RealHooks(object):
                                % done.stderr.decode("utf-8", "replace").strip()[:200])
         return [x.decode("utf-8", "replace") for x in done.stdout.split(b"\0") if x]
 
+    def before_build_commit(self):
+        """The project's commit when this build started: the starting commit of the build's first piece copy on the
+        record (its first drive_start line), else the commit the driver found when it started (build_commit)."""
+        for line in self.spec.get("existing_records") or []:
+            if isinstance(line, dict) and line.get("kind") == "drive_start" and line.get("base"):
+                return str(line["base"])
+        return self.spec.get("build_commit") or None
+
+    def before_build_problem(self, piece, tree, names):
+        """Issue 27: the plain reason a merge must not happen because it deletes or replaces a file that existed
+        before this build and that the piece does not own (its owned files and its test files), else None. Files
+        the build made itself (not in the starting commit) may go. Fails closed when the starting commit cannot be
+        read."""
+        if not names:
+            return None
+        before = self.before_build_commit()
+        if not before:
+            return ("KEEP: nothing was merged, because Factory could not tell which files were there before this "
+                    "build, so it cannot show that the merge deletes or replaces none of them.")
+        plan = (self.spec.get("loop_specs") or {}).get(piece) or {}
+        # a test the owner accepted from an explorer finding is a NEW file (explore.accept): it never takes the
+        # place of a file that was there, so only the plan's own test files are allowed to replace one
+        accepted = {t.get("path") for t in plan.get("explorer_tests") or [] if isinstance(t, dict)}
+        allowed = list(plan.get("owns_files") or []) + [p for p in plan.get("test_files") or [] if p not in accepted]
+        covers = importlib.import_module("drive")._covers
+        wanted = set(names)
+        old = self._entries(self.repo, before, wanted)
+        new = self._entries(self.repo, tree, wanted)
+        hit = []
+        for name in sorted(wanted):
+            if name not in old or covers(allowed, name):
+                continue
+            if name not in new:
+                hit.append("%s (deleted)" % name)
+            elif new[name] != old[name]:
+                hit.append("%s (replaced)" % name)
+        if not hit:
+            return None
+        shown = ", ".join(hit[:3]) + (" and %d more" % (len(hit) - 3) if len(hit) > 3 else "")
+        return ("KEEP: nothing was merged, because the piece would delete or replace files that were in the project "
+                "before this build and that it does not own: %s. Factory never deletes or overwrites anything that "
+                "existed before the build; only scratch the build made itself, or files the plan gives this piece, "
+                "may change." % shown)
+
     def merge_files(self, piece, worktree, paths):
         """Build a candidate (main plus exactly the tested files of the piece) in a temporary work copy.
 
@@ -703,6 +828,11 @@ class RealHooks(object):
             shown = ", ".join(dropped[:3]) + (" and %d more" % (len(dropped) - 3) if len(dropped) > 3 else "")
             raise MergeRefused("PROOF: nothing was merged, because the contract runs tested changes that would "
                                "not be merged (%s), so the merge would not be the tested work." % shown)
+        # issue 27: never delete or overwrite anything that existed before this build. A merge that deletes or replaces
+        # a file that was in the project when the build started, and that this piece does not own, is refused.
+        kept = self.before_build_problem(piece, tree, sorted(set(paths) | set(tested)))
+        if kept:
+            raise MergeRefused(kept)
         literal = [":(literal)%s" % p for p in paths]
         diff = subprocess.run(["git", "-C", str(self.repo), "diff", "--binary", "--full-index", "--no-renames",
                                "--no-ext-diff", "--no-textconv", base, snapshot, "--"] + literal,
@@ -1009,6 +1139,18 @@ def _read_contract_words(repo, cfg):
     return out
 
 
+def _read_contract_kinds(repo, cfg):
+    """{goal: the contract's subject.kind} (web, api, ...): the test writer is told to drive a web page in a browser."""
+    sched = importlib.import_module("sched")
+    try:
+        data = json.loads((sched._plan_dir(Path(repo), cfg) / "CONTRACTS.json").read_text(encoding="utf-8"))
+        items = [c for c in data.get("contracts") or [] if isinstance(c, dict)]
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return {item["goal"]: item["subject"].get("kind") for item in items
+            if isinstance(item.get("goal"), str) and isinstance(item.get("subject"), dict)}
+
+
 def _read_check_files(repo, cfg):
     """{goal: [project files its check and confirmation run]}: locked with the tests (red team 3, item 6)."""
     sched = importlib.import_module("sched")
@@ -1060,9 +1202,15 @@ def build_driver_spec(build_arg, cwd):
     spec_pieces, loop_specs = [], {}
     proofs = _read_proofs(repo)
     contract_words = _read_contract_words(repo, cfg)
+    contract_kinds = _read_contract_kinds(repo, cfg)
     check_files = _read_check_files(repo, cfg)
+    explore = importlib.import_module("explore")
     for piece in pieces:
         lists, fields = piece["lists"], piece["fields"]
+        # a new test the owner accepted from an explorer finding (explore.accept --as test): one more test file
+        explorer_tests = explore.accepted_tests(build.dir, piece["id"])
+        lists = dict(lists, test_files=list(lists["test_files"]) + [
+            t["path"] for t in explorer_tests if t["path"] not in lists["test_files"]])
         spec_pieces.append({"id": piece["id"], "depends_on": lists["depends_on"], "owns_files": lists["owns_files"],
                             "test_files": lists["test_files"], "criteria": lists["criteria"],
                             "max_rounds": fields.get("max_rounds")})
@@ -1071,6 +1219,9 @@ def build_driver_spec(build_arg, cwd):
             "criteria": {c: goals.get(c, c) for c in lists["criteria"]},
             "criteria_proof": {c: proofs[c] for c in lists["criteria"] if c in proofs},
             "criteria_contract": {c: contract_words[c] for c in lists["criteria"] if c in contract_words},
+            "criteria_kind": {c: contract_kinds[c] for c in lists["criteria"] if c in contract_kinds},
+            # weak tests go back to the test writer at most this many times per piece (limits.strengthen_rounds)
+            "strengthen_rounds": limits.get("strengthen_rounds", 2),
             "max_rounds": fields.get("max_rounds", 5), "max_minutes": fields.get("max_minutes", 60),
             "no_progress_rounds": fields.get("no_progress_rounds", 2), "check_cmd": fields.get("check_cmd"),
             "owns_files": lists["owns_files"], "test_files": lists["test_files"],
@@ -1079,6 +1230,7 @@ def build_driver_spec(build_arg, cwd):
             "check_files": sorted({f for c in lists["criteria"] for f in check_files.get(c, [])}
                                   - set(lists["test_files"])),
             "tests_by": fields.get("tests_by"), "purpose": fields.get("purpose"),
+            "explorer_tests": explorer_tests,
             "builder_company": role_company(cfg, "maker"),
             "builder_runner": role_runner(cfg, "maker"),
             "checker_company": role_company(cfg, "stuck-diagnosis"),
