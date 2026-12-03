@@ -152,7 +152,9 @@ class FinishedHonestCase(unittest.TestCase):
         simple = self.board(Shop(self.home, "basket", b_redone=True))["simple"]
         self.assertEqual(simple["word_key"], "needs")
         self.assertEqual(simple["line"], "Finished, but a planned step was never recorded: Release decision.")
-        self.assertEqual(simple["answer"]["text"], "All 3 parts are done. The build is closed.")
+        # the headline never sounds finished next to Needs you (and is never green)
+        self.assertEqual(simple["answer"]["text"], "All 3 parts are done. A planned step was never recorded.")
+        self.assertNotIn("works", [p.get("tone") for p in simple["answer"]["parts"]])
         self.assertEqual([a["title"] for a in simple["next"]["actions"]],
                          ["This step was never recorded: Release decision."])
 

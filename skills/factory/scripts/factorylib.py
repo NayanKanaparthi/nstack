@@ -5785,6 +5785,41 @@ def _pending_line(waiting, found):
     return "Finished, but %s." % ", and ".join(bits)
 
 
+def _honest_answer(answer, word, closed, gaps, pending):
+    """The headline never disagrees with the build's word: a build that needs the owner (or is stuck) has no green
+    headline, and a closed build that still needs the owner never says it is closed and finished. Display only."""
+    if word not in ("needs", "stuck"):
+        return answer
+    parts = [dict(p, tone="" if p.get("tone") == "works" else p.get("tone", "")) for p in answer.get("parts") or []]
+    reasons = []
+    if closed:
+        waiting, found = pending
+        if waiting and found:
+            reasons.append("The look and what the explorer found still need you.")
+        elif waiting:
+            reasons.append("The look still needs you.")
+        elif found:
+            reasons.append("What the explorer found still needs you.")
+        if gaps[1]:
+            reasons.append("A planned step was never recorded.")
+    text = answer.get("text") or ""
+    closed_words = (" The build is closed.", " Everything you asked for works. The build is closed.")
+    if reasons:
+        head = None
+        for ending in closed_words:
+            if text.endswith(ending):
+                head = text[:-len(ending)].strip()
+        if head is None and len(parts) == 1:
+            head = text
+        if head is not None:
+            # the headline would sound finished: say what still needs the owner instead, in the Needs you colour
+            parts = [{"text": head, "tone": "needs"}]
+            for index, reason in enumerate(reasons):
+                parts.append({"text": " " + reason, "tone": "needs", "break": index == 0})
+            text = "".join(p["text"] for p in parts).strip()
+    return {"parts": parts, "text": text}
+
+
 def _look_action(waiting):
     first = waiting[0]
     title = ("Look at the pages of %s, then approve the look or send it back." % first["name"]) if len(waiting) == 1 \
@@ -6562,6 +6597,7 @@ def simple_board(board_out, build_dir, spans, states, now_e, era=ERA_CURRENT, ol
         word = "working"
         line = ("%d of %d parts done. Nothing is running right now." % (done, total)) if total else \
             "Nothing has been built yet."
+    answer = _honest_answer(answer, word, closed, gaps, pending)
     age = _old_age_s(board_out, now_e)
     old = bool(old_s) and age is not None and age > old_s
     if old:

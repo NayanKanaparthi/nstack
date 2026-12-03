@@ -175,6 +175,24 @@ async function settleData(page) {
 
 async function answerOf(page) { return page.locator('[data-fx=answer]').getAttribute('aria-label'); }
 
+/* A build whose word is "Needs you" (or "Stuck") never has a green headline, and never one that sounds finished. */
+async function headlineAgreesWithWord(page) {
+  const word = await page.locator('[data-fx=build-word]').first().innerText();
+  if (word !== 'Needs you' && word !== 'Stuck') return word;
+  const answer = page.locator('[data-fx=answer]');
+  if (!(await answer.count())) return word;
+  equal(await answer.locator('.fs-t-works').count(), 0, `a green headline next to ${word}`);
+  const green = await answer.evaluate((node) => {
+    const out = [];
+    node.querySelectorAll('span').forEach((s) => { if (getComputedStyle(s).color === 'rgb(48, 209, 88)') out.push(s.textContent); });
+    return out;
+  });
+  equal(green, [], `green words in the headline next to ${word}`);
+  const text = await answerOf(page);
+  check(!/The build is closed\.|Nothing is left to do/.test(text), `the headline sounds finished next to ${word}: ${text}`);
+  return word;
+}
+
 /* "Show how it was built" (Level 3) and the folded stages inside it. */
 async function openCardFolds(page) {
   await page.locator('details[data-fx=how-built]').evaluateAll((nodes) => { for (const node of nodes) node.open = true; });
@@ -826,6 +844,7 @@ async function goalCases(browser, home) {
     const state = await openGoals(browser, home);
     equal(await answerOf(state.page), '2 of 6 things you asked for work. 1 is broken. 3 are not tested.');
     equal(await state.page.locator('[data-fx=build-word]').innerText(), 'Needs you');
+    equal(await headlineAgreesWithWord(state.page), 'Needs you');
     equal(await state.page.locator('[data-fx=thing]').evaluateAll((nodes) => nodes.map((n) => [n.getAttribute('data-thing'), n.getAttribute('data-kind'),
       n.querySelector('[data-fx=thing-word]').textContent, n.querySelector('[data-fx=thing-name]').textContent])), THINGS);
     equal(await state.page.locator('[data-fx=thing][data-thing="G3.1"] [data-fx=thing-why]').innerText(), 'The test did not see what you agreed to. Ask Claude to fix it.');
@@ -1301,6 +1320,7 @@ async function honestCases(browser, temp) {
     const state = await open('/?build=shop/basket'); await settleData(state.page);
     equal(await state.page.locator('[data-fx=build-word]').innerText(), 'Needs you');
     equal(await answerOf(state.page), '2 of 3 parts are done. 1 stopped before the end.');
+    equal(await headlineAgreesWithWord(state.page), 'Needs you');
     equal(await state.page.locator('[data-fx=part]').evaluateAll((nodes) => nodes.map((n) => [n.getAttribute('data-part'), n.getAttribute('data-kind'),
       n.querySelector('[data-fx=part-word]').textContent])),
       [['A', 'done', 'Done'], ['B', 'stopped', 'Stopped'], ['C', 'replaced', 'Replaced by a later try'], ['D', 'done', 'Done']]);
@@ -1344,6 +1364,9 @@ async function lookCases(browser, temp) {
 
     const state = await open('/?build=shop/look'); await settleData(state.page);
     equal(await state.page.locator('[data-fx=build-word]').innerText(), 'Needs you');
+    equal(await answerOf(state.page), 'All 3 parts are done. The look and what the explorer found still need you.');
+    equal(await headlineAgreesWithWord(state.page), 'Needs you');
+    equal(await state.page.locator('[data-fx=answer] .fs-t-needs').count(), 2);
     const look = state.page.locator('[data-fx=look][data-look="D"]');
     equal(await look.count(), 1);
     equal(await look.getAttribute('data-kind'), 'needs_person');
@@ -1472,6 +1495,14 @@ async function projectCases(browser, temp) {
     equal(order, ['project:shop', 'shop/basket-2', 'shop/basket', 'project:toy', 'toy/shout', 'project:notes', 'notes/memory', 'show-hidden']);
     equal(await state.page.locator('[data-fx=show-hidden]').innerText(), 'Show 2 hidden builds');
     equal(await state.page.locator('[data-fx=build-row][data-build="shop/basket"] [data-fx=build-word]').innerText(), 'Needs you');
+    // every listed build: its headline agrees with its word
+    for (const key of ['shop/basket', 'shop/basket-2', 'toy/shout', 'notes/memory']) {
+      const one = await openState(browser, home, 'projects', {seen: true, now: '2026-06-02T18:00:00Z', path: `/?build=${key}`});
+      await settleData(one.page);
+      await headlineAgreesWithWord(one.page);
+      await finishGuards(one);
+      await cleanupState(one);
+    }
     equal(await unmarkedText(state.page), [], 'unmarked text');
     const dump = [];
     await collectMarked(state.page, 'projects', dump, 'projects');

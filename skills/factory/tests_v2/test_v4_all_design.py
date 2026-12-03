@@ -354,7 +354,10 @@ class TheLookOnTheBoard(unittest.TestCase):
         self.assertEqual([c["text"] for c in step["commands"]],
                          ['factory design approve D --note "What I looked at"', "factory design fix D"])
         self.assertIsNone(simple["next"]["text"])
-        for text in [simple["line"], look["line"], step["title"]] + look["facts"] + [c["label"] for c in step["commands"]]:
+        # the headline does not sound finished, and it is in the Needs you colour, never green
+        self.assertEqual(simple["answer"]["text"], "All 3 parts are done. The look still needs you.")
+        self.assertEqual({p["tone"] for p in simple["answer"]["parts"]}, {"needs"})
+        for text in [simple["line"], look["line"], step["title"], simple["answer"]["text"]] + look["facts"] + [c["label"] for c in step["commands"]]:
             self.assertEqual(lib.plain_check(text), [], text)
 
     def test_after_the_owner_approves_it_says_you_approved_the_look_with_the_note(self):
@@ -433,6 +436,37 @@ class BuildListByProject(unittest.TestCase):
         self.assertEqual(lib.project_plain_of("memory-core"), "Memory core")
         # a recorded name that is not a plain label is not shown
         self.assertEqual(lib.project_plain_of("x", {"project_name": "x" * 80}), "X")
+
+
+class NeedsYouIsNeverGreen(unittest.TestCase):
+    """Wherever the build's word and its headline could disagree: a build that needs the owner (or is stuck) never
+    has a green headline, and a closed one never says it is finished."""
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory(prefix="fx-alldesign-green-", dir="/tmp")
+        self.home = Path(self._tmp.name) / "factory-home"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_no_needs_you_build_has_a_green_or_finished_headline(self):
+        builds = [Shop(self.home, "basket"), Shop(self.home, "gate", b_redone=True),
+                  Shop(self.home, "part", gate_b_recorded=True), LookShop(self.home, "look", finding=True),
+                  LookShop(self.home, "found-only", approved=True, finding=True)]
+        seen = {}
+        for shop in builds:
+            simple = lib.board(shop.folder, NOW)["simple"]
+            seen[shop.folder.name] = simple["answer"]["text"]
+            self.assertEqual(simple["word_key"], "needs", shop.folder.name)
+            self.assertNotIn("works", [p.get("tone") for p in simple["answer"]["parts"]], shop.folder.name)
+            self.assertNotIn("The build is closed", simple["answer"]["text"], shop.folder.name)
+        self.assertEqual(seen["look"], "All 3 parts are done. The look and what the explorer found still need you.")
+        self.assertEqual(seen["found-only"], "All 3 parts are done. What the explorer found still needs you.")
+        # the control: a Done build keeps its green, finished headline
+        done = lib.board(Shop(self.home, "done", gate_b_recorded=True, b_redone=True).folder, NOW)["simple"]
+        self.assertEqual((done["word_key"], done["answer"]["text"], done["answer"]["parts"][0]["tone"]),
+                         ("done", "All 3 parts are done. The build is closed.", "works"))
 
 
 if __name__ == "__main__":

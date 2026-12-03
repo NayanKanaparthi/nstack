@@ -2149,6 +2149,18 @@
       "claims": [
         "The build list groups the builds under their project: one line per project with its plain name (the name recorded in the build's settings as `project_name`, else the project id with a capital letter) and a count of its builds, the projects with a build that needs you first, each project's builds in the usual order; hidden and older builds stay out of the groups behind their own lines, and a project with no build shown has no line."
       ]
+    },
+    {
+      "id": "needs-you-never-green",
+      "status": "enforced",
+      "text": "A build whose word is Needs you or Stuck never has a green headline or one that says it is closed and finished; the browser checks T-DB-90, T-DB-113, T-DB-120 and T-DB-123 check the page.",
+      "tests": [
+        "test_no_needs_you_build_has_a_green_or_finished_headline",
+        "test_only_the_gate_missing"
+      ],
+      "claims": [
+        "A build that needs you or is stuck never has a green headline, and a closed build that still needs you never says it is closed and finished: its headline says what is left instead (the look, what the explorer found, or a step never recorded), in the Needs you colour."
+      ]
     }
   ]
 }

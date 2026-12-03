@@ -318,6 +318,7 @@ button{background:#1b2029;color:var(--tx);border:1px solid var(--line);border-ra
 .fs-t-broken{color:var(--fs-red)}
 .fs-t-untested{color:var(--fs-amber)}
 .fs-t-person{color:var(--fs-purple)}
+.fs-t-needs{color:var(--fs-amber)}
 .fs-t-live{color:var(--fs-blue-t)}
 .fs-cols{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:28px;align-items:start}
 .fs-below{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:28px;align-items:start;margin-top:30px}
