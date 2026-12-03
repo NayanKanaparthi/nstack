@@ -367,7 +367,7 @@ On the engine path the model picker chooses. With `factory.py run --role <role>`
 
 ## How a run goes
 
-1. `factory preflight` checks settings, the log folder, every model your roles use, the vendors, that the machine stays awake and that notifications reach you. Only failures are numbered problems. Warnings, such as an optional tool you do not have, are listed under "Notes" and never make it `Not ready`.
+1. `factory preflight` checks settings, the log folder, every model your roles use, the vendors, that the machine stays awake and that notifications reach you (for desktop notifications it runs the notifier with a script that shows nothing, because a popup always means a decision waits). Only failures are numbered problems. Warnings, such as an optional tool you do not have, are listed under "Notes" and never make it `Not ready`.
 2. `factory new <build-id> --title "..."` starts a build and its log.
 3. The orchestrator writes the plan from `templates/`, a reviewer from another vendor checks it, and you answer a short list of plain questions at GATE A. [on trust]
 4. A test writer writes failing tests, and the orchestrator locks them with `factory lock add` before the maker starts. [on trust] From then on a locked test that changed stops the tests, the checker, the gates, `factory check` and `factory conform` until `factory lock change` records a planner ruling and a test writer edit. [enforced by code]

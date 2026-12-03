@@ -151,6 +151,18 @@ class PreflightTests(FactoryTestCase):
                                   env=dict(env, FACTORY_OSASCRIPT_BIN=str(failing)))
         self.assertEqual(notice.returncode, 1)
         self.assertRegex(notice.stdout, r"FAIL\s+notify:desktop")
+        # A working notifier passes, and preflight never shows a popup: it runs a
+        # script that displays nothing, because a popup always means a decision waits.
+        argv_file = self.tmp / "desktop-argv"
+        working = self.fake_program("desktop-ok", "import sys, json; open(%r,'w').write(json.dumps(sys.argv[1:]))"
+                                    % str(argv_file))
+        works = self.run_factory("preflight", "--only", "notify:desktop",
+                                 env=dict(env, FACTORY_OSASCRIPT_BIN=str(working)))
+        self.assertEqual(works.returncode, 0, works.stdout + works.stderr)
+        self.assertRegex(works.stdout, r"PASS\s+notify:desktop")
+        self.assertIn("no popup", works.stdout)
+        self.assertTrue(argv_file.exists(), "the notifier was never run")
+        self.assertNotIn("display notification", argv_file.read_text())
         self.config["notify"] = {"channels": []}
         self.write_config()
         none = self.run_factory("preflight", env=env)

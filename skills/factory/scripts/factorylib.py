@@ -7196,6 +7196,19 @@ def _notify_desktop(gate, question, limit):
     return "failed: exit %d%s" % (code, (": " + detail) if detail else "")
 
 
+def _probe_desktop(limit):
+    """Run the desktop notifier with a script that shows nothing. Returns "ready" or "failed: <why>"."""
+    program = os.environ.get("FACTORY_OSASCRIPT_BIN") or ("osascript" if sys.platform == "darwin" else None)
+    if not program:
+        return "failed: no desktop notifier on this system"
+    code, detail = _run_limited([program, "-e", 'return "factory"'], dict(os.environ), limit)
+    if code == 0:
+        return "ready"
+    if code is None:
+        return "failed: " + detail
+    return "failed: exit %d%s" % (code, (": " + detail) if detail else "")
+
+
 def _notify_command(command, gate, question, recommend, limit):
     env = dict(os.environ)
     env["FACTORY_GATE"] = gate
@@ -7223,14 +7236,17 @@ def notify(cfg, gate, question, recommend, test=False):
     question = str(question)
     recommend = str(recommend)
     if test:
-        channels = [c for c in channels if c != "desktop"]  # a popup always means a decision
         question = "This is a test of the notification path. No action is needed."
         recommend = "None."
     results = {}
     for channel in channels:
         if channel in results:
             continue
-        if channel == "desktop":
+        if channel == "desktop" and test:
+            # A popup always means a decision waits, so a test shows none: it only
+            # proves the notifier runs, with a script that displays nothing.
+            results["desktop"] = _probe_desktop(timers["notify_desktop_s"])
+        elif channel == "desktop":
             results["desktop"] = _notify_desktop(gate, question, timers["notify_desktop_s"])
         elif channel == "command":
             command = block.get("command")
