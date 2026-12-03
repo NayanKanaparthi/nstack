@@ -111,8 +111,10 @@ class UsageStopsAreQuestions(SpendCase):
         self.assertEqual(len(questions), 1, questions)
         question = list(questions.values())[0]
         self.assertEqual(question.get("status"), "running")
-        for words in ("usage limit", "resets at", "Wait", "once", "raise the limit", "stop"):
+        for words in ("usage limit", "Wait", "once", "raise the limit", "stop"):
             self.assertIn(words, question["question"])
+        # The reset time must be named; near midnight it is "resets tomorrow at".
+        self.assertRegex(question["question"], r"resets (tomorrow )?at \d{1,2}:\d{2} [AP]M")
         stop = self.lines("usage_stop")[-1]
         self.assertEqual((stop["role"], stop["model"], stop["question"]), ("checker", "spent-pro",
                                                                            question["span_id"]))
