@@ -29,6 +29,11 @@ the contract's setup command may write the data folder (the install and build pr
 the data folder is snapshotted (path, sha256, mode and link target of files and links; folders by path), must hold plain data only (no code, executable,
 special file or link pointing outside it), and is sealed in the same manifest and named by a pass (red team 10,
 H1). The app may change its own copy of that data while it runs.
+When the contract names a last step (action.after_cmd) and the check passed, Factory then stops the app and the run's
+gateway (gateway_seal), writes this run's gateway record lines byte for byte into a read-only folder that every sandbox
+profile is denied but that step's own (sandbox.RECORD_COPY_FILTER), runs the step with FACTORY_GATEWAY_RECORD, counts
+its JUnit report with the check's, and seals both the report and the record copy in the evidence (Karamel's
+SERVICES.md, sections 1 and 7).
 Known limits: the run is on this computer, as your own user unless run_as is set (the labels say so). A setup
 process that leaves its process group (setsid, a daemon) and also leaves the staging folder (no working folder,
 program or open file there) is not found or stopped; it can write nothing the check reads and cannot listen on
@@ -72,8 +77,11 @@ SANDBOX_NOTE = ("Local run on this computer, inside Factory's macOS sandbox: no 
 JUNIT_MAX_BYTES = 10 * 1024 * 1024
 LOG_KEEP_BYTES = 2 * 1024 * 1024
 # each part of a run and its own TMPDIR (red team 7, C2)
-TMP_OF = {"setup": "tmp", "app": "app-tmp", "check": "check-tmp", "confirm": "confirm-tmp"}
-DEFAULT_TIMEOUTS = {"install": 900, "build": 600, "setup": 300, "ready": 60, "check": 600, "confirm": 120}
+TMP_OF = {"setup": "tmp", "app": "app-tmp", "check": "check-tmp", "confirm": "confirm-tmp", "after": "after-tmp"}
+DEFAULT_TIMEOUTS = {"install": 900, "build": 600, "setup": 300, "ready": 60, "check": 600, "confirm": 120,
+                    "after": 300}
+# the sealed copy of this run's gateway record that the contract's last step reads (FACTORY_GATEWAY_RECORD)
+RECORD_COPY_NAME = "gateway.jsonl"
 STOP_GRACE_S = 2.0
 NEVER_PORTS = (4242, 7878)
 ENV_KEEP = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "USER", "LOGNAME", "SHELL", "TZ")
@@ -344,6 +352,12 @@ def _manifest_files(manifest):
     output = manifest.get("setup_output") or {}
     if output.get("file"):
         files.append((output["file"], output.get("sha256"), "setup output"))
+    after = manifest.get("after") or {}
+    if after.get("file"):
+        files.append((after["file"], (after.get("junit") or {}).get("sha256"), "last step's report"))
+    record = manifest.get("gateway_record") or {}
+    if record.get("file"):
+        files.append((record["file"], record.get("sha256"), "sealed gateway record"))
     return files
 
 
@@ -899,6 +913,12 @@ class _Run(object):
         self.run_root = None
         self.results = None
         self.worktrees = []
+        self.after_results = None
+        self.after = None
+        self.gateway_seal = None
+        self.gateway_record = None
+        self.gateway_record_bytes = None
+        self.gateway_record_path = None
 
     # -- folders and environment -------------------------------------------
 
@@ -928,6 +948,11 @@ class _Run(object):
         results = root / ("results-" + secrets.token_hex(6))
         results.mkdir()
         self.results = results / "junit.xml"
+        if self.after_cmd():
+            # the last step's own results folder, made now and empty: no other part of the run may write it
+            after = root / ("results-" + secrets.token_hex(6))
+            after.mkdir()
+            self.after_results = after / "junit.xml"
 
     def make_box(self, stage=False):
         """Factory's sandbox for every command of this run (sandbox.py): it may write only this run's own
@@ -961,7 +986,8 @@ class _Run(object):
             elif self.box is not None:
                 # red team 7, C2: the started app may write only its data folder and its own TMPDIR; a write to the
                 # copy, the run's HOME, the setup or check folders or the results stops it (and so the run)
-                trap = [self.copy, self.results.parent] + own("home", "tmp", "logs", "check-tmp", "confirm-tmp")
+                trap = [self.copy, self.results.parent] + own("home", "tmp", "logs", "check-tmp", "confirm-tmp",
+                                                              "after-tmp") + self.after_folders()
                 self.boxes = {
                     "setup": self.box,
                     "app": self.box.variant(own("data", "app-tmp"), trap, "the started app"),
@@ -969,10 +995,20 @@ class _Run(object):
                     # before and after it, and it may leave caches in the copy (never read back)
                     "check": self.box.variant(self.check_write(), [], "the contract's check"),
                     "confirm": self.box.variant(own("data", "confirm-tmp"), [self.copy, self.results.parent]
-                                                + own("home", "tmp", "logs", "check-tmp"), "the confirmation"),
+                                                + own("home", "tmp", "logs", "check-tmp", "after-tmp")
+                                                + self.after_folders(), "the confirmation"),
                 }
         except sandbox.SandboxError as exc:
             raise RunProblem(str(exc))
+
+    def after_cmd(self):
+        """The contract's last step (action.after_cmd), run after Factory has stopped the app, or None."""
+        action = (self.contract.get("action") or {}) if isinstance(self.contract, dict) else {}
+        value = action.get("after_cmd")
+        return value if value else None
+
+    def after_folders(self):
+        return [self.after_results.parent] if getattr(self, "after_results", None) is not None else []
 
     def check_write(self):
         """Where the check may write: the copy (its caches), its fresh results folder, HOME, data and its TMPDIR."""
@@ -1036,6 +1072,9 @@ class _Run(object):
         names = ("home", "data") + tuple(TMP_OF.values())
         if getattr(self, "results", None) is not None and self.results.parent.parent == self.root:
             names += (self.results.parent.name,)
+        for folder in self.after_folders():
+            if folder.parent == self.root:
+                names += (folder.name,)
         for name in names:
             if (self.root / name).is_dir():
                 os.chmod(str(self.root / name), 0o777)
@@ -1058,6 +1097,10 @@ class _Run(object):
                     "PYTHONPYCACHEPREFIX": str(tmp / "pycache")})
         if part == "check":
             env["FACTORY_RESULTS"] = str(self.results)
+        if part == "after":
+            env["FACTORY_RESULTS"] = str(self.after_results)
+            if getattr(self, "gateway_record_path", None) is not None:
+                env["FACTORY_GATEWAY_RECORD"] = str(self.gateway_record_path)
         box = self.box_of(part)
         if box is not None:
             env.update(box.env())
@@ -1320,7 +1363,8 @@ class _Run(object):
         subject = self.contract.get("subject") or {}
         out = [self.settings.get("install_cmd"), subject.get("build_cmd"), subject.get("start_cmd"),
                (subject.get("ready") or {}).get("cmd"), (self.contract.get("start_state") or {}).get("setup_cmd"),
-               (self.contract.get("action") or {}).get("check_cmd"), (self.contract.get("evidence") or {}).get("confirm_cmd")]
+               (self.contract.get("action") or {}).get("check_cmd"), (self.contract.get("action") or {}).get("after_cmd"),
+               (self.contract.get("evidence") or {}).get("confirm_cmd")]
         found = []
         for value in out:
             if isinstance(value, dict):
@@ -1913,6 +1957,88 @@ class _Run(object):
                        ", ".join(str(p) for p in info["found"][:10]), "it" if count == 1 else "them", rest))
         return ""
 
+    # Karamel's SERVICES.md, sections 1 and 7: the contract's last step (action.after_cmd). Factory stops the app by
+    # its own process group, then the run's gateway (gateway_seal, from proof.py), so no call can be added to the
+    # run's record any more. It writes this run's record lines, the gateway's own bytes, into a new folder in the run
+    # folder that no part of the run can write (the folder is not in any profile's writable list, and the files are
+    # read only) and that every sandbox profile is denied (sandbox.RECORD_COPY_FILTER), except the one rule that lets
+    # this last step read it. The same bytes go into the sealed evidence, and the manifest holds their sha256.
+
+    def seal_gateway_record(self):
+        import sandbox
+        try:
+            data = self.gateway_seal(self.run_id)
+        except Exception as exc:  # the gateway's own trouble: this run cannot tell
+            raise RunProblem("the gateway's record could not be sealed (%s)" % (str(exc).rstrip(".") or type(exc).__name__))
+        if not isinstance(data, bytes):
+            raise RunProblem("the gateway's record could not be sealed (the gateway did not stop)")
+        folder = self.root / (sandbox.RECORD_COPY_PREFIX + secrets.token_hex(16))
+        folder.mkdir(mode=0o700)
+        target = folder / RECORD_COPY_NAME
+        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.chmod(str(target), 0o444)
+        os.chmod(str(folder), 0o555)
+        self.gateway_record_bytes = data
+        self.gateway_record_path = target
+        self.gateway_record = {"folder": folder.name, "sha256": hashlib.sha256(data).hexdigest(),
+                               "lines": data.count(b"\n"), "bytes": len(data), "file": None}
+
+    def run_last_step(self):
+        """(outcome, reason) of the whole check with its last step: the app stopped, the gateway's record sealed,
+        action.after_cmd run in its own profile, and its report counted with the check's."""
+        action = self.contract.get("action") or {}
+        self.stop_background()
+        if callable(self.gateway_seal):
+            self.seal_gateway_record()
+        box = getattr(self, "box", None)
+        if box is not None:
+            import sandbox
+            read = [self.gateway_record_path] if self.gateway_record_path is not None else []
+            try:
+                self.boxes["after"] = box.variant(
+                    [self.copy, self.after_results.parent] + [self.root / n for n in ("home", "data", "after-tmp")],
+                    [], "the check's last step", deny_read=[self.copy / n for n in self.closed_reads],
+                    read_only=read)
+            except sandbox.SandboxError as exc:
+                raise RunProblem(str(exc))
+        try:
+            left = os.listdir(str(self.after_results.parent))
+        except OSError:
+            left = ["?"]
+        if left:
+            raise RunProblem("the last step's results folder was not empty before it ran (%s)" % ", ".join(sorted(left)[:3]))
+        timeout = action.get("after_timeout_s")
+        timeout = timeout if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0 \
+            else DEFAULT_TIMEOUTS["after"]
+        item = self.step("after", action.get("after_cmd"), timeout, "after")
+        self.recheck_all("while the check's last step ran")
+        data, problem = read_report_bytes(self.after_results)
+        report = parse_junit(data if data is not None else b"")
+        if data is None:
+            report.update(problem=problem, sha256=None)
+        self.after = {"cmd": action.get("after_cmd"), "exit_code": item["exit_code"], "timed_out": item["timed_out"],
+                      "junit": {k: report.get(k) for k in ("readable", "problem", "tests", "failures", "errors",
+                                                           "skipped", "passed", "sha256")},
+                      "report_bytes": data, "file": None}
+        merged = dict(self.report or {})
+        for key in ("tests", "failures", "errors", "skipped", "passed"):
+            merged[key] = (merged.get(key) or 0) + (report.get(key) or 0)
+        merged["cases"] = list(merged.get("cases") or []) + list(report.get("cases") or [])
+        if not report.get("readable"):
+            merged.update(readable=False, problem="the last step's report could not be used (%s)" % (
+                report.get("problem") or "no report"))
+        self.report = merged
+        for key in ("readable", "problem", "tests", "failures", "errors", "skipped", "passed"):
+            self.junit[key] = merged.get(key)
+        self.junit["cases"] = merged["cases"][:200]
+        exit_code = self.check_exit if self.check_exit else item["exit_code"]
+        outcome, reason = classify(exit_code, merged, timed_out=item["timed_out"])
+        if item["timed_out"]:
+            reason = "Couldn't tell: the check's last step (after the app stopped) ran past its time limit."
+        return outcome, reason
+
     def execute(self, candidate, mutation, infra_check):
         from contracts import check_one, lock_problems
         problems = check_one(self.contract) if isinstance(self.contract, dict) else ["the contract is not an object"]
@@ -1998,6 +2124,10 @@ class _Run(object):
                     outcome, reason = "fail", ("The check passed, but the independent confirmation printed %s "
                                                "and the contract expects %s." % (
                                                    json.dumps(confirm["output"][:200]), json.dumps(confirm["expected"])))
+        if outcome == "pass" and self.after_cmd():
+            # Karamel's SERVICES.md, section 7: the check's last step runs once the app (and the run's gateway) has
+            # stopped, and reads the sealed gateway record. It runs only after a pass: a failed check stays failed.
+            outcome, reason = self.run_last_step()
         if outcome != "pass" and self.closed_reads and self.box_of("check") is not None:
             # red team 8, H1: say why a check that loads a closed file could not reach its judgement
             reason = ("%s The check may not read %s: the piece owns these files but the goal's subject.files does "
@@ -2070,6 +2200,21 @@ class _Run(object):
                                       "dirs": listing["dirs"], "files": len(listing["files"]),
                                       "home_files": len(listing["home_files"]),
                                       "data_files": len(listing["data_files"])}
+        after = getattr(self, "after", None)
+        if after is not None:
+            raw = after.pop("report_bytes", None)
+            if raw is not None and len(raw) <= JUNIT_MAX_BYTES:
+                target = self.evidence / "after-junit.xml"
+                with open(str(target), "xb") as handle:
+                    handle.write(raw)
+                after["file"] = "%s/after-junit.xml" % self.evidence_rel
+                after["junit"]["sha256"] = hashlib.sha256(raw).hexdigest()
+        record = getattr(self, "gateway_record", None)
+        if record is not None and getattr(self, "gateway_record_bytes", None) is not None:
+            target = self.evidence / "gateway-record.jsonl"
+            with open(str(target), "xb") as handle:
+                handle.write(self.gateway_record_bytes)  # the very bytes the last step was given
+            record["file"] = "%s/gateway-record.jsonl" % self.evidence_rel
         data = getattr(self, "report_bytes", None)
         if data is not None and len(data) <= JUNIT_MAX_BYTES:
             target = self.evidence / "junit.xml"
@@ -2104,6 +2249,7 @@ class _Run(object):
             "services_env": {k: lib.redact(str(v)) for k, v in self.env_extra.items()},
             "ready": self.ready, "steps": self.steps, "processes": self.processes, "junit": self.junit,
             "confirm": self.confirm, "gateway_lines": json.loads(lib.redact(json.dumps(lines, default=str))),
+            "after": getattr(self, "after", None), "gateway_record": getattr(self, "gateway_record", None),
             "outcome": self.outcome, "reason": self.reason, "labels": self.labels(),
             "isolation": SANDBOX_NOTE if getattr(self, "box", None) is not None else ISOLATION_NOTE,
             "sandbox": ({"on": True, "profile_sha256": hashlib.sha256(self.box.profile.encode("utf-8")).hexdigest(),
@@ -2126,6 +2272,12 @@ class _Run(object):
         return out
 
     def cleanup(self, keep):
+        path = getattr(self, "gateway_record_path", None)
+        if path is not None and not keep:
+            try:
+                os.chmod(str(path.parent), 0o700)  # read only for the run; Factory itself removes it with the run
+            except OSError:
+                pass
         for box in (getattr(self, "boxes", None) or {}).values():
             if box is not getattr(self, "box", None):
                 box.close()
@@ -2143,7 +2295,7 @@ class _Run(object):
 
 def run_contract(contract, candidate_commit, mode, env_extra, mutation=None, *, repo, build_dir, settings=None,
                  work_root=None, record=True, keep=False, infra_check=None, gateway_lines=None, run_id=None,
-                 protected=None, owned=None, tests=None):
+                 protected=None, owned=None, tests=None, gateway_seal=None):
     """Run one goal's check for real, once, on one commit, and return the result.
 
     contract: one contract from CONTRACTS.json. candidate_commit: any name git can resolve in `repo`.
@@ -2153,6 +2305,9 @@ def run_contract(contract, candidate_commit, mode, env_extra, mutation=None, *, 
     "line", "files": {path: new text}} or a function(copy_folder) -> description dict.
     infra_check(run_id): None, or a plain reason the run could not tell (service down, rate limited).
     gateway_lines(run_id) or a list: the gateway's call lines, sealed into the manifest.
+    gateway_seal(run_id): stops the run's gateway and returns the exact bytes of this run's record lines
+    (gateway.run_record_bytes). When the contract has a last step (action.after_cmd), Factory calls it after it has
+    stopped the app, writes those bytes where only that step may read them, and gives it FACTORY_GATEWAY_RECORD.
     settings: the effective factory.json (install_cmd, run_as).
     protected: extra files no install, build or setup step may touch (the piece's owned and test files).
     owned, tests: the piece's owned files and its test files (red team 8, H1): with the sandbox on, the check may
@@ -2162,6 +2317,7 @@ def run_contract(contract, candidate_commit, mode, env_extra, mutation=None, *, 
     "timed_out", "duration_s", "junit", "confirm", "manifest" (path inside build_dir), "manifest_hmac",
     "commit", "tree", "tested_tree", "labels", "approval", "fresh", "port"}."""
     run = _Run(contract, mode, env_extra, repo, build_dir, settings, work_root, run_id)
+    run.gateway_seal = gateway_seal
     run.protected = [str(x) for x in protected or [] if isinstance(x, str)]
     run.owned = [str(x) for x in owned or [] if isinstance(x, str)]
     run.tests = [str(x) for x in tests or [] if isinstance(x, str)]

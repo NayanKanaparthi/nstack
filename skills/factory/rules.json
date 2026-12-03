@@ -2161,6 +2161,58 @@
       "claims": [
         "A build that needs you or is stuck never has a green headline, and a closed build that still needs you never says it is closed and finished: its headline says what is left instead (the look, what the explorer found, or a step never recorded), in the Needs you colour."
       ]
+    },
+    {
+      "id": "gateway-fingerprints",
+      "status": "enforced",
+      "text": "Every call through the gateway, failed or not, has a record line with the SHA-256 of the request body as the app sent it and of the reply body as the app received it, and its arrival time to the millisecond, and the record holds no words of either.",
+      "tests": [
+        "test_a_normal_call_has_the_fingerprints_of_the_bytes_sent_and_received",
+        "test_a_chunked_request_is_fingerprinted_as_the_body_the_app_sent",
+        "test_a_streamed_reply_is_fingerprinted_whole_as_the_app_received_it",
+        "test_a_gzip_reply_is_passed_on_packed_and_fingerprinted_as_the_packed_bytes",
+        "test_a_changed_reply_is_fingerprinted_as_changed",
+        "test_unavailable_limit_and_an_error_status_each_have_a_line",
+        "test_a_refused_and_a_timed_out_upstream_each_have_a_line",
+        "test_the_record_holds_no_word_of_the_request_or_the_reply"
+      ],
+      "claims": [
+        "Every call through the gateway, failed or not, has a record line with the SHA-256 of the request body as the app sent it, of the reply body as the app received it, and its arrival time to the millisecond, and no words of either.",
+        "For every call, the gateway writes down a fingerprint (SHA-256) of exactly what the app sent and of exactly what it got back, and when the call arrived, never the words themselves."
+      ]
+    },
+    {
+      "id": "gateway-allow-lists",
+      "status": "enforced",
+      "text": "A call to a path or a model the service's settings do not allow (allow_paths, allow_models) is refused by the gateway, never sent to the service, not counted, and recorded.",
+      "tests": [
+        "test_a_wrong_path_or_model_is_refused_by_the_gateway_with_a_line"
+      ],
+      "claims": [
+        "A call to a path that is not listed, or whose JSON body names a model that is not listed (or names none), is refused by the gateway with 403, never sent to the service, not counted against the limit, and recorded with its outcome `refused_path` or `refused_model`."
+      ]
+    },
+    {
+      "id": "sealed-gateway-record",
+      "status": "enforced",
+      "text": "The contract's last step (action.after_cmd) runs after Factory has stopped the app and the run's gateway, and only it reads this run's sealed gateway record (FACTORY_GATEWAY_RECORD); no project command or agent, the app's processes and other runs included, can read, change or replace that copy, and its bytes are sealed in the run's evidence.",
+      "tests": [
+        "test_an_honest_app_passes_on_the_sealed_record_after_it_was_stopped",
+        "test_a_cheating_app_that_keeps_a_clean_made_up_copy_is_caught",
+        "test_an_escaped_app_process_cannot_read_change_or_replace_the_record_copy",
+        "test_a_second_run_cannot_see_the_first_runs_lines",
+        "test_no_project_command_reads_a_record_copy_and_only_its_own_after_step_may",
+        "test_the_record_copy_holds_no_body_text",
+        "test_the_after_step_is_checked_and_locked_like_the_check"
+      ],
+      "claims": [
+        "When the check passed, Factory stops the app by its own process group and then the run's gateway, so no call can join the run's record any more, and runs the contract's last step, `action.after_cmd`, in its own sandbox profile.",
+        "That step alone gets `FACTORY_GATEWAY_RECORD`: a read-only file in a new folder of the run's own folder, holding this run's record lines exactly as the gateway wrote them, and only this run's.",
+        "No project command and no agent can read or write that folder, the app's processes and other runs included; only this run's last step may read its own copy.",
+        "The same bytes are kept in the run's sealed evidence as `gateway-record.jsonl`, and the sealed manifest holds their SHA-256 (`gateway_record.sha256`), their number of lines and the lines themselves (`gateway_lines`).",
+        "The last step's own JUnit report (written to its own `FACTORY_RESULTS`) counts with the check's: a failed test in it fails the run, and a report it could not write makes the run \"Couldn't tell\".",
+        "After Factory stops the app, the contract's last step reads that run's record from a sealed copy that the app, other runs and agents cannot read or change, so an app that kept a made-up copy for the check is caught."
+      ]
     }
   ]
 }

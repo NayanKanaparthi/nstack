@@ -590,6 +590,13 @@ class _Gate(object):
         def infra(rid):
             return _infra_from_lines(lines_of(rid))[1]
 
+        def seal(rid):
+            # the app has stopped: stop this run's gateway too, so no call can join its record, then hand the runner
+            # the record's own bytes for this run (runner.seal_gateway_record)
+            if proc is not None and not gateway.stop(proc):
+                raise RuntimeError("the gateway did not stop")
+            return gateway.run_record_bytes(self.record_path, rid)
+
         try:
             if start_problem is None:
                 mutation = None
@@ -602,7 +609,7 @@ class _Gate(object):
                                              record=False, infra_check=infra if services else None,
                                              gateway_lines=lines_of if services else None, run_id=run_id,
                                              protected=self.owned + self.tests, owned=self.owned,
-                                             tests=self.tests)
+                                             tests=self.tests, gateway_seal=seal if services else None)
         finally:
             if proc is not None:
                 gateway.stop(proc)
