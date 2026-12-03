@@ -93,7 +93,7 @@ class PassMode(GatewayCase):
 
     def test_record_line_has_request_id_usage_and_duration(self):
         """One JSON line per call: run id, service, method, path, status, upstream request id marked as
-        coming from the upstream, usage numbers, duration and a short excerpt."""
+        coming from the upstream, usage numbers and duration; never the reply's words (the excerpt stays empty)."""
         _proc, urls, record = self.start(run_id="run-77")
         call(urls["model"], "POST", "/v1/chat/completions?secret=abc", [], {"messages": []})
         lines = read_lines(record)
@@ -112,8 +112,8 @@ class PassMode(GatewayCase):
         self.assertEqual(line["usage"]["output_tokens"], 7)
         self.assertEqual(line["usage"]["total_tokens"], 19)
         self.assertIsInstance(line["duration_ms"], int)
-        self.assertLessEqual(len(line["excerpt"]), 200)
-        self.assertIn("Paris", line["excerpt"])
+        self.assertEqual(line["excerpt"], "")
+        self.assertNotIn("Paris", json.dumps(line))
         self.assertNotIn("secret=abc", json.dumps(line))
 
     def test_missing_request_id_is_null_and_a_client_made_id_is_never_used(self):

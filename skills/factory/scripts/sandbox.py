@@ -571,8 +571,23 @@ def _deputies(allowed_services=()):
     return text
 
 
+# Every run's sealed copy of its gateway record (runner.py, seal_gateway_record) lives in a folder named
+# RECORD_COPY_PREFIX + hex. No project command and no agent may read or write one; only the contract's last step
+# (action.after_cmd) of that same run gets one rule that lets it read its own copy (project_profile, read_only).
+RECORD_COPY_PREFIX = "factory-gateway-record-"
+RECORD_COPY_FILTER = '(regex #"/%s%s(/|$)")' % (RECORD_COPY_PREFIX, "[0-9a-f]" * 32)  # Seatbelt matches the name as stored, so another case is refused too
+
+
+def _record_copy_rules(read_only=()):
+    text = "; every run's sealed gateway record: never read or written, but by the last step of its own run\n"
+    text += _rule("deny", "file-read* file-write*", [RECORD_COPY_FILTER])
+    if read_only:
+        text += _rule("allow", "file-read*", ["(literal %s)" % _q(real(p)) for p in read_only])
+    return text
+
+
 def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), work=(), trap=(), deny_read=(),
-                    explored_ports=(), personal=None):
+                    explored_ports=(), personal=None, read_only=()):
     """The Seatbelt profile for one project command. ports: the loopback ports it may reach (this run's own
     app, spare ports, gateway and proxy); listen: the ones it may listen on (its app and spare ports);
     work: the copies whose git metadata it may never write. trap (red team 7, C2): folders the command may
@@ -583,7 +598,8 @@ def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), 
     never reached or listened on by a project command, whatever it is given, except explored_ports: the app an
     explorer call uses (explore.py) listens on that call's own private port, and only that app's profile is given it.
     personal (issue 21): (areas, read_ok), the owner's personal areas it may not read and the exact folders in them
-    it may (_personal_rules)."""
+    it may (_personal_rules). read_only: the exact files and folders of this run's sealed gateway record that the
+    contract's last step may read (every other profile reads no record copy at all, _record_copy_rules)."""
     write = list(write) + list(extra_write)
     explored = [p for p in _ports(explored_ports) if in_builder_range(p)]
     ports = [p for p in _ports(ports) if not in_builder_range(p)] + explored
@@ -615,6 +631,7 @@ def project_profile(write, guard, private, extra_write=(), ports=(), listen=(), 
     if deny_read:
         text += "; files the piece owns that are not the code under test: never read by the check\n"
         text += _rule("deny", "file-read*", ["(literal %s)" % _q(real(p)) for p in deny_read])
+    text += _record_copy_rules(read_only)
     text += "; the Factory home, the build folders and the gateway's key files: never read or written\n"
     text += _rule("deny", "file-read* file-write*", _filters(guard))
     return text
@@ -664,6 +681,7 @@ def agent_profile(write, guard, private, program_paths, extra_write=(), work=(),
     text += _deputies(program_paths.get("services") or ())
     text += _rule("deny", "network-outbound", _socket_filters(list(private) + list(guard)))
     text += "; other processes: no signals\n(deny signal)\n(allow signal (target same-sandbox))\n"
+    text += _record_copy_rules()
     text += "; the Factory home, the build folders and the gateway's key files: never read or written\n"
     text += _rule("deny", "file-read* file-write*", _filters(guard))
     # red team 7, H2: no port on this computer either (every run's gateway, proxy and app listen there, and a
@@ -787,10 +805,11 @@ class Box(object):
         self.made = None  # (guard, private, extra write, listen, work, what) for variant()
         self.chained_to = None  # the owner's proxy (sandbox.agent_proxy) an agent's Factory proxy chains to
 
-    def variant(self, write, trap=(), what=None, deny_read=()):
+    def variant(self, write, trap=(), what=None, deny_read=(), read_only=()):
         """Red team 7, C2: another profile for one part of the same run (the started app, the check, the
-        confirmation), with the same ports, proxy and guards but its own writable folders and trap folders.
-        It shares this box's proxy and never stops it."""
+        confirmation, the check's last step), with the same ports, proxy and guards but its own writable folders and
+        trap folders. It shares this box's proxy and never stops it. read_only: the run's sealed gateway record
+        (only the contract's last step gets it)."""
         if self.made is None:
             raise SandboxError(refusal(what or "the command", "its sandbox cannot be split"))
         guard, private, extra, listen, work, label = self.made[:6]
@@ -798,7 +817,7 @@ class Box(object):
         _refuse_inside(what or label, write, guard)
         personal = (areas, list(read_ok) + list(write)) if areas else None
         profile = project_profile(write, guard, private, extra, self.ports, listen, work, trap, deny_read,
-                                  personal=personal)
+                                  personal=personal, read_only=read_only)
         why = applies(profile)
         if why:
             raise SandboxError(refusal(what or label, why))

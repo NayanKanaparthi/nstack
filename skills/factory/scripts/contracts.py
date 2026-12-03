@@ -398,11 +398,12 @@ def lock_problems(contract):
                    'the tests, so a helper the check imports cannot be changed to make it pass. A list in '
                    '"action.check_files" is not enough, because a helper left off it is not locked.'
                    % (goal, json.dumps(shown[:120])))
-    script = direct_script(check) if check else None
-    if script and folder and not script.startswith(folder + "/"):
-        out.append('%s: the check runs %s, which is outside its check folder %s. Move the file the check runs into '
-                   'the check folder, so it and everything next to it are locked with the tests.'
-                   % (goal, script, folder))
+    for cmd in (check, action.get("after_cmd")):
+        script = direct_script(cmd) if cmd else None
+        if script and folder and not script.startswith(folder + "/"):
+            out.append('%s: the check runs %s, which is outside its check folder %s. Move the file the check runs '
+                       'into the check folder, so it and everything next to it are locked with the tests.'
+                       % (goal, script, folder))
     # the check is covered by its folder (above); a confirmation that runs other code names its files
     cmd, files = evidence.get("confirm_cmd"), evidence.get("confirm_files")
     if cmd and not direct_script(cmd) and not _file_list(files):
@@ -563,6 +564,11 @@ def check_one(contract):
             bad('"action.fresh_input_note" must say why no fresh input is used each run')
         if action.get("timeout_s") is not None and not _is_pos(action["timeout_s"]):
             bad('"action.timeout_s" must be a positive number')
+        if "after_cmd" in action and not _cmd(action.get("after_cmd")):
+            bad('"action.after_cmd" must be the command of the check\'s last step, which Factory runs after it has '
+                'stopped the app (it reads FACTORY_GATEWAY_RECORD and FACTORY_DATA)')
+        if action.get("after_timeout_s") is not None and not _is_pos(action["after_timeout_s"]):
+            bad('"action.after_timeout_s" must be a positive number')
         if action.get("check_dir") is not None and not _folder(action["check_dir"]):
             bad('"action.check_dir" must name one project folder (a path inside the project, no "..", no '
                 'wildcards) that holds the whole check, for example "checks"')
@@ -718,7 +724,7 @@ def contract_files(contract, repo):
     action = contract.get("action") if isinstance(contract.get("action"), dict) else {}
     evidence = contract.get("evidence") if isinstance(contract.get("evidence"), dict) else {}
     out = []
-    for cmd in (action.get("check_cmd"), evidence.get("confirm_cmd")):
+    for cmd in (action.get("check_cmd"), action.get("after_cmd"), evidence.get("confirm_cmd")):
         for name in command_files(cmd, repo):
             if name not in out:
                 out.append(name)
@@ -1154,6 +1160,9 @@ def show_text(contracts, states=None):
         lines.append("  What Factory does: runs the check %s%s" % (
             _cmd_text(action.get("check_cmd")),
             " with a fresh input each run" if action.get("fresh_input") else " (same input every run)"))
+        if action.get("after_cmd"):
+            lines.append("  Then, once Factory has stopped the app, its last step %s (it may read the run's sealed "
+                         "gateway record)" % _cmd_text(action["after_cmd"]))
         if subject.get("kind") == "web" and _text(action.get("browser_waiver")):
             lines.append("  No browser test for this web page; approving this contract allows that. Reason: %s"
                          % action["browser_waiver"])

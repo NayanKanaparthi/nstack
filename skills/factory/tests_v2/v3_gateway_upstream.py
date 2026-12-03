@@ -8,6 +8,7 @@ thing around the unit under test, named here with the reason: no real paid servi
 from a test, and the gateway has to be shown forwarding to a server that really listens.
 """
 
+import gzip
 import http.client
 import importlib.util
 import json
@@ -124,6 +125,34 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("x-request-id", self.server.upstream.new_id())
             self.end_headers()
             self.wfile.write(data)
+            return None
+        if path.endswith("/v1/gzip"):
+            # a reply packed with gzip although the gateway asked for none: it must reach the client as sent
+            data = gzip.compress(json.dumps({"id": "gz-1", "text": "Packed words."}).encode("utf-8"))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("x-request-id", self.server.upstream.new_id())
+            self.end_headers()
+            self.wfile.write(data)
+            return None
+        if path.endswith("/v1/echo"):
+            # says back what it was sent, as a model reply quoting the prompt would
+            return self._json(200, {"id": "echo-1", "object": "chat.completion",
+                                    "choices": [{"index": 0, "message": {"role": "assistant",
+                                                                         "content": "You said: " + body.decode(
+                                                                             "utf-8", "replace")}}]},
+                              "x-request-id")
+        if path.endswith("/v1/slow"):
+            time.sleep(2.5)
+            return self._json(200, {"id": "slow-1", "text": "late"}, "x-request-id")
+        if path.endswith("/v1/stall"):
+            # one piece, then silence for longer than the gateway's stop grace (a stream kept open)
+            try:
+                self._stream([b"data: {\"text\": \"first\"}\n\n", b"data: [DONE]\n\n"], 8)
+            except OSError:
+                pass
             return None
         if path.endswith("/v1/stream"):
             return self._stream(self.server.upstream.stream_pieces(), 0.8)

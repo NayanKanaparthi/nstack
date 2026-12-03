@@ -267,8 +267,11 @@ class QuietDecisionTests(Q1Case):
         cfg = {"notify": {"channels": ["desktop"]},
                "timers": {"notify_desktop_s": 0.2}}
         with mock.patch.object(lib, "_notify_desktop", return_value="sent") as desktop:
-            result = lib.notify(cfg, "Notification test", "No action is needed.", "None.", test=True)
-            self.assertNotIn("desktop", result)
+            with mock.patch.object(lib, "_probe_desktop", return_value="ready") as probe:
+                result = lib.notify(cfg, "Notification test", "No action is needed.", "None.", test=True)
+            # A test only proves the notifier runs, with a script that shows nothing.
+            self.assertEqual(result.get("desktop"), "ready")
+            probe.assert_called_once()
             desktop.assert_not_called()
             result = lib.notify(cfg, "Release decision", "Do you approve this release?",
                                 "Yes, release it now.")

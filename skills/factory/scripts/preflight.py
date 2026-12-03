@@ -703,6 +703,9 @@ def _notify_compute(cfg, channel, results):
         return ("FAIL", "the connector is not set up or its account is not confirmed",
                 "set notify.connector with a name and account_confirmed true")
     outcome = results.get(channel)
+    if channel == "desktop" and outcome == "ready":
+        return ("PASS", "the desktop notifier runs. Preflight shows no popup, because a popup always means "
+                "a decision waits; you will see one when a build needs you", "")
     if outcome == "sent":
         return ("PASS", "sent at %s, check that you saw it" % time.strftime("%H:%M"), "")
     reason = lib.redact(str(outcome or "failed: nothing was sent"))

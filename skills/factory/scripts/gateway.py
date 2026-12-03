@@ -25,9 +25,17 @@ Interface for the engine:
   stop(process_or_pid)                 stop the gateway by its own process id
   project_env(settings, urls, base_env) the environment for project code: base URLs set, keys removed
   read_calls(record_path, run_id=None) the record lines
+  run_record_bytes(record_path, run_id) one run's record lines, byte for byte
   check_services(cfg, base_dir, connect=False, env=None) rows for `factory services check`
 
 Command: factory services check [--connect] [--json]
+
+Every call it sees (refused, failed or forwarded) gets one record line with request_sha256 (the request body exactly as
+the app sent it), response_sha256 (the reply body exactly as the app got it) and the arrival time to the millisecond
+(arrived_at, arrived_ms), and never a word of either body (Karamel's SERVICES.md, sections 1 and 7; the line format is
+in REFERENCE.md). allow_paths and allow_models in a service's settings refuse other paths and models before any call
+goes out. run_record_bytes(record_path, run_id) gives one run's lines byte for byte, for the sealed copy the contract's
+last step reads (runner.py, FACTORY_GATEWAY_RECORD).
 
 The keys reach the gateway on its standard input, never in its environment (other programs of the same
 user can read a process's environment on macOS).
@@ -96,7 +104,6 @@ SENTENCES = (
     "The garden needs more shade before the summer heat arrives.",
 )
 MAX_BODY = 64 * 1024 * 1024
-EXCERPT_CHARS = 160
 MIN_KEY_CHARS = 8
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
@@ -485,9 +492,28 @@ def _now():
         return time.strftime(lib.TS_FORMAT, time.gmtime())
 
 
+def arrival_fields(when):
+    """{"arrived_at": "2026-12-03T10:11:12.345Z", "arrived_ms": 1764756672345} for a request that arrived at
+    `when` (seconds since the epoch, this computer's clock; never FACTORY_NOW), or nulls when unknown."""
+    if not isinstance(when, (int, float)):
+        return {"arrived_at": None, "arrived_ms": None}
+    ms = int(when * 1000)
+    return {"arrived_at": "%s.%03dZ" % (time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ms // 1000)), ms % 1000),
+            "arrived_ms": ms}
+
+
 # ---------------------------------------------------------------------------
 # the gateway process
 # ---------------------------------------------------------------------------
+
+def _no_repeated_keys(pairs):
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError("a key is given twice")
+        seen[key] = value
+    return seen
+
 
 class _Service(object):
     def __init__(self, name, entry, mode, key, calls, tokens, cfg):
@@ -514,10 +540,62 @@ class _Service(object):
         self.timeout = float(entry.get("timeout_s") or 120)
         self.ca_file = entry.get("ca_file")
         self.keep = KEEP_KEYS | frozenset(entry.get("wrong_keep") or ())
+        # the paths and models the owner allows (Karamel's SERVICES.md, section 1); None allows any
+        paths, models = entry.get("allow_paths"), entry.get("allow_models")
+        self.allow_paths = [p for p in paths if isinstance(p, str)] if isinstance(paths, list) else None
+        self.allow_models = [m for m in models if isinstance(m, str)] if isinstance(models, list) else None
         self.sentence = sentence_for(self.run_id)
         self.seen_ids = set()
         self.lock = threading.Lock()
+        self.active = set()  # the connections to the service of the calls in flight
+        self.stopping = threading.Event()
         self.keys = [key] if key else []
+
+    def refusal(self, path, body):
+        """(outcome, plain note) when the owner's allow lists refuse this call, else None. A call that names no
+        model, or whose body is not JSON, is refused when allow_models is set: the gateway cannot tell the model."""
+        if self.allow_paths is not None and path not in self.allow_paths:
+            return "refused_path", "The path is not one the settings allow for this service (allow_paths)."
+        if self.allow_models is not None:
+            model = None
+            try:
+                # a key given twice is refused: the service might read the other one (outside review)
+                parsed = json.loads(body.decode("utf-8"), object_pairs_hook=_no_repeated_keys) if body else None
+                model = parsed.get("model") if isinstance(parsed, dict) else None
+            except ValueError:
+                model = None
+            if not isinstance(model, str) or model not in self.allow_models:
+                return "refused_model", "The model is not one the settings allow for this service (allow_models)."
+        return None
+
+    def track(self, sock):
+        if sock is None:
+            return
+        with self.lock:
+            self.active.add(sock)
+        if self.stopping.is_set():
+            self.cut(sock)
+
+    def untrack(self, sock):
+        with self.lock:
+            self.active.discard(sock)
+
+    @staticmethod
+    def cut(sock):
+        try:
+            if sock is not None:
+                sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def finish_calls(self):
+        """Factory is stopping the gateway: every call still waiting on the service is cut off now, so its handler
+        writes its line (with the fingerprint of what the app got) and ends, and the gateway stops by itself."""
+        self.stopping.set()
+        with self.lock:
+            active = list(self.active)
+        for sock in active:
+            self.cut(sock)
 
     def reserve(self):
         """(allowed, limit info) under the build's lock; an allowed call is counted at once."""
@@ -553,9 +631,11 @@ class _Service(object):
                 "mode": self.mode, "method": None, "path": None, "status": None, "upstream_called": False,
                 "request_id": None, "request_id_from": None, "request_id_repeated": False, "usage": None,
                 "duration_ms": 0, "excerpt": "", "streamed": False, "changed": False, "couldnt_tell": False,
-                "note": None, "outcome": None, "limit_reached": False, "limit": None, "tls_refused": False}
+                "note": None, "outcome": None, "limit_reached": False, "limit": None, "tls_refused": False,
+                "arrived_at": None, "arrived_ms": None, "request_sha256": None, "response_sha256": None}
         base.update(line)
-        for field in ("excerpt", "note", "path", "request_id"):
+        base["excerpt"] = ""  # kept for older readers; no word of a request or reply is ever written
+        for field in ("note", "path", "request_id"):
             base[field] = _clean(base[field], self.keys)
         lib.append_jsonl_locked(self.record_path, base, mkdir=True)
 
@@ -568,8 +648,12 @@ class _Handler(BaseHTTPRequestHandler):
 
     # -- small helpers --------------------------------------------------
 
+    @staticmethod
+    def _plain_body(text):
+        return (text + "\n").encode("utf-8")
+
     def _plain(self, status, text):
-        data = (text + "\n").encode("utf-8")
+        data = self._plain_body(text)
         self.send_response_only(status)
         self.send_header("Date", self.date_time_string())
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -662,26 +746,40 @@ class _Handler(BaseHTTPRequestHandler):
         self.path = path
         started = time.monotonic()
         line = {"method": self.command, "path": self.path.split("?", 1)[0][:300]}
+        line.update(arrival_fields(self.arrived))
 
         def done(**fields):
             line.update(fields)
             line["duration_ms"] = int((time.monotonic() - started) * 1000)
+            self.recorded = True  # one line per call: a later write error adds none (_safe)
             service.record(line)
 
         def refuse(status, text, **fields):
-            # Recorded first, then answered: the record is complete when the client has the reply.
+            # Recorded first, then answered: the record is complete when the client has the reply. The reply
+            # body is the gateway's own plain text, fingerprinted like any other (HEAD gets no body).
+            if self.command != "HEAD":
+                fields["response_sha256"] = hashlib.sha256(self._plain_body(text)).hexdigest()
             done(status=status, **fields)
             self._plain(status, text)
 
-        if not self.path.startswith("/"):
-            return refuse(400, "Bad Request", outcome="bad_request", note="The request did not name a path.")
         try:
             body = self._read_body()
         except OverflowError:
+            self.close_connection = True
             return refuse(413, "Payload Too Large", outcome="bad_request",
                           note="The request body was too large to carry.")
         except ValueError:
+            self.close_connection = True
             return refuse(400, "Bad Request", outcome="bad_request", note="The request body could not be read.")
+        # the body exactly as the app sent it (after the chunks of a chunked request are joined), before the key
+        # is added or anything changes; its words are never kept, only this fingerprint
+        line["request_sha256"] = hashlib.sha256(body).hexdigest()
+        if not self.path.startswith("/"):
+            return refuse(400, "Bad Request", outcome="bad_request", note="The request did not name a path.")
+        refused = service.refusal(self.path.split("?", 1)[0], body)  # the whole path, never the shortened one
+        if refused:
+            outcome, note = refused
+            return refuse(403, "Forbidden: %s" % note, outcome=outcome, note=note)
 
         if service.mode == "unavailable":
             return refuse(503, "Service Unavailable", outcome="unavailable")
@@ -715,6 +813,9 @@ class _Handler(BaseHTTPRequestHandler):
             if body or self.command in ("POST", "PUT", "PATCH"):
                 conn.putheader("Content-Length", str(len(body)))
             conn.endheaders(body or None)
+            # the socket itself: http.client lets go of conn.sock once a reply says it will close
+            self.upstream_sock = conn.sock
+            service.track(self.upstream_sock)
             resp = conn.getresponse()
         except ssl.SSLCertVerificationError:
             self._close(conn)
@@ -735,8 +836,8 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             self._close(conn)
 
-    @staticmethod
-    def _close(conn):
+    def _close(self, conn):
+        self.server.service.untrack(getattr(self, "upstream_sock", None))
         try:
             if conn is not None:
                 conn.close()
@@ -773,6 +874,7 @@ class _Handler(BaseHTTPRequestHandler):
         except (OSError, http.client.HTTPException) as exc:
             done(status=502, upstream_called=True, outcome="upstream_error", couldnt_tell=True,
                  request_id=request_id, request_id_from="upstream" if request_id else None,
+                 response_sha256=hashlib.sha256(self._plain_body("Bad Gateway")).hexdigest(),
                  note="The outside service's reply broke off (%s)." % type(exc).__name__)
             return self._plain(502, "Bad Gateway")
         data = scrub.whole(data)
@@ -803,15 +905,12 @@ class _Handler(BaseHTTPRequestHandler):
             common["note"] = common.get("note") or note
         service.add_tokens(usage)
         outcome = "changed" if changed else ("unchanged" if service.mode == "wrong" else "forwarded")
-        excerpt = out[:EXCERPT_CHARS * 4].decode("utf-8", "replace")
-        if parsed is not None:
-            shown = change_meaning(parsed, service.sentence, service.keep) if changed else parsed
-            words = " | ".join(meaning_text(shown, service.keep))
-            excerpt = words or excerpt
         # The line is written before the reply goes out, so whoever reads the record after the
-        # call finished always finds it.
+        # call finished always finds it. It holds the fingerprint of the exact bytes the app gets (after the
+        # key is scrubbed and, in a wrong reply run, the meaning changed; a packed reply stays packed), never
+        # its words: the excerpt stays empty (Karamel's SERVICES.md: the record may keep no text).
         done(usage=usage, changed=changed, outcome=outcome,
-             excerpt=_clean(excerpt, service.keys, EXCERPT_CHARS), **common)
+             response_sha256=None if self.command == "HEAD" else hashlib.sha256(out).hexdigest(), **common)
         self.send_response_only(status, reason)
         for name, value in self._reply_headers(headers, scrub, keep_length=self.command == "HEAD"):
             self.send_header(name, value)
@@ -826,7 +925,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _relay_stream(self, service, resp, status, reason, headers, scrub, common, done):
         reader = _StreamUsage()
-        head = b""
+        digest = hashlib.sha256()  # of every byte written to the app, in order
         note = None
         self.send_response_only(status, reason)
         for name, value in self._reply_headers(headers, scrub):
@@ -840,19 +939,21 @@ class _Handler(BaseHTTPRequestHandler):
                     break
                 reader.feed(chunk)
                 piece = scrub.feed(chunk)
-                if len(head) < EXCERPT_CHARS * 4:
-                    head += piece[:EXCERPT_CHARS * 4]
                 if piece:
                     self.wfile.write(piece)
+                    digest.update(piece)
                     self.wfile.flush()
             rest = scrub.flush()
             if rest:
                 self.wfile.write(rest)
+                digest.update(rest)
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             note = "The client closed the connection before the reply finished."
-        except (OSError, http.client.HTTPException) as exc:
+        except Exception as exc:  # any trouble mid-stream: the line still says what the app got (outside review)
             note = "The outside service's streamed reply broke off (%s)." % type(exc).__name__
+        if service.stopping.is_set():
+            note = "Factory stopped the gateway before the reply finished, so the app got only part of it."
         reader.feed(b"\n")
         service.add_tokens(reader.usage)
         fields = dict(common)
@@ -862,20 +963,29 @@ class _Handler(BaseHTTPRequestHandler):
         elif note:
             fields["note"] = note
         done(usage=reader.usage, streamed=True, outcome="unchanged" if service.mode == "wrong" else "forwarded",
-             excerpt=_clean(head.decode("utf-8", "replace"), service.keys, EXCERPT_CHARS), **fields)
+             response_sha256=digest.hexdigest(), **fields)
 
     def _safe(self):
+        self.arrived = time.time()  # the request's arrival: its first line and headers were just read
+        self.recorded = False
+        self.upstream_sock = None
         try:
             self._handle()
         except Exception as exc:  # the gateway keeps serving; the call is recorded as couldn't tell
+            if self.recorded:
+                return  # its line is written; an error while answering (the app went away) adds no second line
             try:
                 self._plain(502, "Bad Gateway")
             except Exception:
                 pass
             try:
-                self.server.service.record({"method": self.command, "path": (self.path or "").split("?", 1)[0],
-                                            "status": 502, "outcome": "gateway_error", "couldnt_tell": True,
-                                            "note": "The gateway hit a problem (%s)." % type(exc).__name__})
+                fields = {"method": self.command, "path": (self.path or "").split("?", 1)[0][:300],
+                          "status": 502, "outcome": "gateway_error", "couldnt_tell": True,
+                          "response_sha256": None if self.command == "HEAD" else
+                          hashlib.sha256(self._plain_body("Bad Gateway")).hexdigest(),
+                          "note": "The gateway hit a problem (%s)." % type(exc).__name__}
+                fields.update(arrival_fields(getattr(self, "arrived", None)))
+                self.server.service.record(fields)
             except Exception:
                 pass
 
@@ -943,8 +1053,11 @@ def _serve():
         if time.monotonic() > deadline:
             break
     for server in servers:
-        server.shutdown()
-        server.server_close()
+        server.shutdown()  # no new call is taken
+    for server in servers:
+        server.service.finish_calls()
+    for server in servers:
+        server.server_close()  # waits for every call in flight to write its line
     return lib.EXIT.OK
 
 
@@ -1068,6 +1181,12 @@ def stop(proc, grace_s=5):
     return False
 
 
+def stopped_cleanly(proc):
+    """True when a gateway started by start() has ended by itself after stop(): every call in flight wrote its line.
+    A gateway that had to be killed may have lost a line, so its record is never sealed for a last step."""
+    return proc is not None and getattr(proc, "returncode", None) == 0
+
+
 def _gone(proc, pid):
     if hasattr(proc, "poll"):
         return proc.poll() is not None
@@ -1082,6 +1201,29 @@ def _gone(proc, pid):
     except ProcessLookupError:
         return True
     return False
+
+
+def run_record_bytes(record_path, run_id):
+    """The exact bytes of one run's record lines (kind gateway_call with that run_id), in the order the gateway
+    wrote them, each ending in a newline. Factory seals these into the run's evidence and hands them to the
+    contract's last step (FACTORY_GATEWAY_RECORD) once the app and the gateway have stopped (runner.py)."""
+    try:
+        data = Path(record_path).read_bytes()
+    except FileNotFoundError:
+        return b""
+    out = []
+    for raw in data.split(b"\n"):
+        if not raw.strip():
+            continue
+        try:
+            line = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            if run_id.encode("utf-8") in raw:
+                raise ValueError("a record line of this run is broken")
+            continue
+        if isinstance(line, dict) and line.get("kind") == "gateway_call" and line.get("run_id") == run_id:
+            out.append(raw + b"\n")
+    return b"".join(out)
 
 
 def read_calls(record_path, run_id=None):

@@ -2272,7 +2272,8 @@ def _check_layer(raw, label, is_project, base_dir, effective_notify):
 
 
 SERVICE_FIELDS = ("upstream", "base_url_env", "key", "key_header", "key_prefix", "request_id_header", "usage",
-                  "limit", "pinned_certificate", "ca_file", "timeout_s", "wrong_keep", "note")
+                  "limit", "pinned_certificate", "ca_file", "timeout_s", "wrong_keep", "note", "allow_paths",
+                  "allow_models")
 SERVICE_USAGE_STYLES = ("openai", "anthropic")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
@@ -2381,6 +2382,15 @@ def _check_services(services, bad, base_dir):
             bad('"%s.wrong_keep" must be a list of field names' % where)
         if "note" in entry and not isinstance(entry["note"], str):
             bad('"%s.note" must be a text' % where)
+        paths = entry.get("allow_paths")
+        if paths is not None and (not isinstance(paths, list) or not paths or not all(
+                isinstance(p, str) and p.startswith("/") and "?" not in p and len(p) <= 300 for p in paths)):
+            bad('"%s.allow_paths" must be a list of paths the project may call, each starting with "/" (for example '
+                '["/responses"])' % where)
+        models = entry.get("allow_models")
+        if models is not None and (not isinstance(models, list) or not models or not all(
+                isinstance(m, str) and m.strip() and len(m) <= 200 for m in models)):
+            bad('"%s.allow_models" must be a list of model names the project may ask for' % where)
     for env_name, name in env_names.items():
         if env_name in key_envs:
             bad('"services.%s.base_url_env" is %s, the same variable a key is read from' % (name, env_name))
@@ -7196,6 +7206,19 @@ def _notify_desktop(gate, question, limit):
     return "failed: exit %d%s" % (code, (": " + detail) if detail else "")
 
 
+def _probe_desktop(limit):
+    """Run the desktop notifier with a script that shows nothing. Returns "ready" or "failed: <why>"."""
+    program = os.environ.get("FACTORY_OSASCRIPT_BIN") or ("osascript" if sys.platform == "darwin" else None)
+    if not program:
+        return "failed: no desktop notifier on this system"
+    code, detail = _run_limited([program, "-e", 'return "factory"'], dict(os.environ), limit)
+    if code == 0:
+        return "ready"
+    if code is None:
+        return "failed: " + detail
+    return "failed: exit %d%s" % (code, (": " + detail) if detail else "")
+
+
 def _notify_command(command, gate, question, recommend, limit):
     env = dict(os.environ)
     env["FACTORY_GATE"] = gate
@@ -7223,14 +7246,17 @@ def notify(cfg, gate, question, recommend, test=False):
     question = str(question)
     recommend = str(recommend)
     if test:
-        channels = [c for c in channels if c != "desktop"]  # a popup always means a decision
         question = "This is a test of the notification path. No action is needed."
         recommend = "None."
     results = {}
     for channel in channels:
         if channel in results:
             continue
-        if channel == "desktop":
+        if channel == "desktop" and test:
+            # A popup always means a decision waits, so a test shows none: it only
+            # proves the notifier runs, with a script that displays nothing.
+            results["desktop"] = _probe_desktop(timers["notify_desktop_s"])
+        elif channel == "desktop":
             results["desktop"] = _notify_desktop(gate, question, timers["notify_desktop_s"])
         elif channel == "command":
             command = block.get("command")
