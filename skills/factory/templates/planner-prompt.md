@@ -34,7 +34,8 @@ a fake or a stand-in.
 Write exactly these three files, in exactly these shapes (Factory reads them with a strict reader).
 
 1. `GOALS.md`, one row per goal. Ids look like `G1.1`. The plain words are the owner's journey in short, plain
-   sentences (no file names or code). Proof says how it is checked.
+   sentences (no file names or code). Proof says how it is checked, and everything the builder must know to build it
+   (routes, file names, page text, data shapes), since the builder reads the Proof column, not the whole plan.
 
    ```
    # GOALS
@@ -48,8 +49,9 @@ Write exactly these three files, in exactly these shapes (Factory reads them wit
 
 2. `GRAPH.yaml`: the pieces in the order to build them, one feature at a time, the first piece the smallest thing the
    owner can use. The top key is `nodes:`. Every goal id from `GOALS.md` is in the `criteria` of exactly one piece. No
-   two pieces own the same file. `check_cmd` runs the project's tests and passes on a finished piece. End with
-   `stages:`.
+   two pieces own the same file. `check_cmd` runs the project's tests and passes on a finished piece. `plain_name` is
+   40 characters at most and `purpose` one plain sentence of 160 characters at most, each on one line. End with
+   `stages:`. Factory refuses the plan when any of this is not so, and there is no second planning round.
 
    ```
    nodes:
