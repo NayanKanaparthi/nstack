@@ -5351,7 +5351,8 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
         "owner_check": ({"note": redact_plain(str(owner_check.get("note") or ""))[:300] or None,
                          "when": owner_check.get("ts"), "session": owner_check.get("session")}
                         if owner_check is not None and result == "checked" else None),
-        "explorer_runs": len(explored),
+        # only a goal the explorer checks counts the explorer's runs (a finding never changes any other goal)
+        "explorer_runs": len(explored) if check_kind == "explorer" else 0,
     }
 
 
@@ -6850,6 +6851,13 @@ def simple_board(board_out, build_dir, spans, states, now_e, era=ERA_CURRENT, ol
         word = "needs" if goal_line or not closed else "done"
         line = goal_line or ("Everything you asked for works. The build is closed." if closed else
                              "Everything you asked for works. Ask Claude to close the build.")
+        others = [i for i in items if i["kind"] in ("you", "ai")]
+        if not goal_line and others:
+            # Factory 5: never "works" on Factory's word for what the owner or the AI checked
+            line = "Every goal is checked: %d by Factory, %d by you, %d by the AI and you.%s" % (
+                sum(1 for i in items if i["kind"] in ("works", "person")), sum(1 for i in items if i["kind"] == "you"),
+                sum(1 for i in items if i["kind"] == "ai"),
+                " The build is closed." if closed else " Ask Claude to close the build.")
     elif closed:
         word = "done"
         line = "Everything is finished. Nothing is left to do."
@@ -7377,7 +7385,7 @@ def build_meter(spans, build_dir, elapsed_s):
             role = span.get("actor") if isinstance(span.get("actor"), str) and span.get("actor") else "unknown"
             if role not in roles:
                 roles[role] = {"role": role, "role_label": role_label(role), "calls": 0, "tokens_in": 0,
-                               "tokens_out": 0, "readable": 0, "not_readable": 0, "running": 0}
+                               "tokens_out": 0, "cache_read": 0, "readable": 0, "not_readable": 0, "running": 0}
                 order.append(role)
             entry = roles[role]
             entry["calls"] += 1
@@ -7385,6 +7393,9 @@ def build_meter(spans, build_dir, elapsed_s):
             if pair is not None:
                 entry["tokens_in"] += pair[0]
                 entry["tokens_out"] += pair[1]
+                cached = span["tokens"].get("cache_read")
+                if isinstance(cached, int) and not isinstance(cached, bool) and 0 <= cached <= pair[0]:
+                    entry["cache_read"] += cached
                 entry["readable"] += 1
             elif span.get("status") == "running":
                 entry["running"] += 1
@@ -7403,6 +7414,8 @@ def build_meter(spans, build_dir, elapsed_s):
                 text = "still running"
             else:
                 text = METER_NOT_READABLE
+            if entry["running"] and entry["readable"]:
+                text += " (%d still running)" % entry["running"]
             entry["tokens_text"] = text
             rows.append(entry)
         services = _service_calls(build_dir)
@@ -7410,21 +7423,24 @@ def build_meter(spans, build_dir, elapsed_s):
         readable = [r for r in rows if r["readable"]]
         total_in = sum(r["tokens_in"] for r in readable)
         total_out = sum(r["tokens_out"] for r in readable)
+        total_cached = sum(r["cache_read"] for r in readable)
         lines = ["Time so far: %s." % (words_for_duration(elapsed_s) if elapsed_s is not None else "not recorded"),
                  "Agent calls: %d." % calls]
         if readable:
-            lines.append("Tokens read from the agents: %s in, %s out%s." % (
-                format(total_in, ","), format(total_out, ","),
+            lines.append("Tokens read from the agents: %s in%s, %s out%s." % (
+                format(total_in, ","), " (%s of them read from the cache)" % format(total_cached, ",")
+                if total_cached else "", format(total_out, ","),
                 "" if all(not r["not_readable"] for r in rows) else "; some calls were not readable"))
         elif calls:
             lines.append("Tokens: %s." % METER_NOT_READABLE)
         lines.append("Calls to outside services: %s." % (
             ", ".join("%s %d" % (name, count) for name, count in sorted(services.items())) if services else "none"))
-        # the same in the owner's words for the dashboard (tokens are "pieces of text")
+        # the same in the owner's words for the dashboard (tokens are "units of text")
         plain_lines = [lines[0], lines[1]]
         if readable:
-            plain_lines.append("AI usage so far: %s pieces of text in, %s out%s." % (
-                format(total_in, ","), format(total_out, ","),
+            plain_lines.append("AI usage so far: %s units of text in%s, %s out%s." % (
+                format(total_in, ","), " (%s of them reused from earlier steps)" % format(total_cached, ",")
+                if total_cached else "", format(total_out, ","),
                 "" if all(not r["not_readable"] for r in rows) else "; some calls were not readable"))
         elif calls:
             plain_lines.append("AI usage: %s." % METER_NOT_READABLE)
@@ -7432,10 +7448,10 @@ def build_meter(spans, build_dir, elapsed_s):
         for row in rows:
             row["plain"] = "The %s: %d call%s, %s." % (
                 row["role_label"].lower(), row["calls"], "" if row["calls"] == 1 else "s",
-                row["tokens_text"].replace(" in,", " pieces of text in,", 1) if row["readable"] else row["tokens_text"])
+                row["tokens_text"].replace(" in,", " units of text in,", 1) if row["readable"] else row["tokens_text"])
         return {"elapsed_s": elapsed_s, "agent_calls": calls, "roles": rows, "tokens_in": total_in if readable else None,
-                "tokens_out": total_out if readable else None, "service_calls": services, "lines": lines,
-                "plain_lines": plain_lines}
+                "tokens_out": total_out if readable else None, "tokens_cache_read": total_cached if readable else None,
+                "service_calls": services, "lines": lines, "plain_lines": plain_lines}
     except Exception:
         return {"elapsed_s": elapsed_s, "agent_calls": None, "roles": [], "tokens_in": None, "tokens_out": None,
                 "service_calls": {}, "lines": ["Time and cost: %s." % METER_NOT_READABLE]}

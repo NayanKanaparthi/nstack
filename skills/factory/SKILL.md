@@ -204,6 +204,8 @@ Roles and models come from `factory.json` (project) over the machine file over b
 
 ```
 factory preflight        start of day
+factory approve plan --note "..."     build mode: the owner approves the whole plan once (owner only)
+factory checked <goal> --note "..."   build mode: the owner records an owner check or accepts the AI's run (owner only)
 factory new <id>         start a build
 factory phase <name>     change phase
 factory check            find gaps in the log

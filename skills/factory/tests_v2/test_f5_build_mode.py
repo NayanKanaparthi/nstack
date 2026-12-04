@@ -410,6 +410,26 @@ class LoopKinds(unittest.TestCase):
         raw = {"passed": ["G1.1"], "failed": [], "output": ""}
         passed, failed, output = loop.read_check(raw, ["G1.1", "G1.2", "G1.3"])
         self.assertEqual(item._settle_other_kinds(raw, passed, failed, output), (["G1.1", "G1.2", "G1.3"], []))
+        # what the real hooks give: a JUnit report lists the goals no test names as failed too, with its result lines
+        # in the output; only a test that names the goal can fail it
+        report = {"readable": True, "tests": 2, "passed": 1, "failures": 1, "cases": [
+            {"name": "test_G1_1_new_note_shows_first", "classname": "Notes", "outcome": "passed"},
+            {"name": "test_G1_3_add_two_in_a_row", "classname": "Notes", "outcome": "failed", "message": "no"}]}
+        junit = loop.goals_from_junit(report, ["G1.1", "G1.2", "G1.3"])
+        self.assertEqual(junit["failed"], ["G1.2", "G1.3"])
+        raw = {"passed": junit["passed"], "failed": junit["failed"], "unnamed": junit["unnamed"],
+               "output": "ran 2 checks\n" + "\n".join(junit["lines"]) + "\n"}
+        passed, failed, output = loop.read_check(raw, ["G1.1", "G1.2", "G1.3"])
+        self.assertEqual(item._settle_other_kinds(raw, passed, failed, output), (["G1.1", "G1.2"], ["G1.3"]))
+        only = self.loop({"G2.1": "explorer"})
+        report = {"readable": True, "tests": 1, "passed": 1, "cases": [
+            {"name": "test_G1_1_new_note_shows_first", "classname": "Notes", "outcome": "passed"}]}
+        junit = loop.goals_from_junit(report, ["G2.1"])
+        self.assertTrue(junit["unnamed"])
+        raw = {"passed": junit["passed"], "failed": junit["failed"], "unnamed": True,
+               "output": "\n".join(junit["lines"]) + "\n"}
+        passed, failed, output = loop.read_check(raw, ["G2.1"])
+        self.assertEqual(only._settle_other_kinds(raw, passed, failed, output), (["G2.1"], []))
         raw = {"passed": [], "failed": ["G1.1", "G1.2"], "output": ""}
         passed, failed, output = loop.read_check(raw, ["G1.1", "G1.2", "G1.3"])
         self.assertEqual(item._settle_other_kinds(raw, passed, failed, output), (["G1.3"], ["G1.1", "G1.2"]))

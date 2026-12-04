@@ -340,6 +340,8 @@ def facts(build_dir):
     for item in goal_items:
         if item["result"] in ("undecided", "not_yet"):
             not_checked.append("Goal %s has not been checked yet." % item["id"])
+        elif item["result"] == "waiting":  # Factory 5: built, and its check is the owner's (or the AI's, then the owner's)
+            not_checked.append("Goal %s waits for you to try it." % item["id"])
         elif item["result"] == "not_checked":
             reason = (item.get("waiver") or {}).get("reason")
             not_checked.append("Goal %s was not checked for real, by your choice%s." % (
@@ -412,7 +414,7 @@ def facts(build_dir):
         "planned_test_steps": planned_steps,
         "planned_pieces": planned_pieces,
         "goals": {"summary": summary.get("text"), "total": summary.get("total", 0),
-                  "items": [{"id": i["id"], "result": i["result"], "label": i["result_label"],
+                  "items": [{"id": i["id"], "result": i["result"], "label": i.get("check_label") if i["result"] == "checked" else i["result_label"],
                              "text": i["result_text"], "reasons": list(i.get("reasons") or []),
                              "claim": i.get("claim"), "badges": [b["label"] for b in i.get("badges") or []]}
                             for i in goal_items]},

@@ -1510,11 +1510,11 @@ async function buildModeCases(browser, temp) {
     // the time and cost box: real counts, and "not readable" where the agent's numbers could not be read
     equal(await state.page.locator('[data-fx=meter] h2').innerText(), 'Time and cost');
     const meter = await state.page.locator('[data-fx=meter-line]').allInnerTexts();
-    equal(meter.slice(1), ['Agent calls: 2.', 'AI usage so far: 12,400 pieces of text in, 1,800 out; some calls were not readable.',
+    equal(meter.slice(1), ['Agent calls: 2.', 'AI usage so far: 12,400 units of text in, 1,800 out; some calls were not readable.',
       'Calls to outside services: none.']);
     check(/^Time so far: /.test(meter[0]), `time line: ${meter[0]}`);
     equal(await state.page.locator('[data-fx=meter-role]').allInnerTexts(),
-      ['The builder: 1 call, 12,400 pieces of text in, 1,800 out.', 'The checker: 1 call, not readable.']);
+      ['The builder: 1 call, 12,400 units of text in, 1,800 out.', 'The checker: 1 call, not readable.']);
     // Level 2 of the owner goal says who checks it
     await state.page.locator('[data-fx=thing][data-thing="G1.2"] [data-fx=thing-row]').click();
     equal(await state.page.locator('[data-fx=thing][data-thing="G1.2"] [data-fx=fact]').allInnerTexts(),

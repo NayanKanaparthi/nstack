@@ -824,7 +824,12 @@ class _Loop(object):
         for cid in failed:
             if cid not in others:
                 continue
-            named = (cid in set(raw_check.get("failed") or [])) if listed else names_any_criterion(output, [cid])
+            # a JUnit report lists every goal it does not pass as failed, also one no test names; the result lines
+            # (the report's lines are in the output) say whether a test really named it
+            if str(output or "").strip():
+                named = names_any_criterion(output, [cid])
+            else:
+                named = listed and cid in set(raw_check.get("failed") or [])
             if not named:
                 moved.append(cid)
         return passed + moved, [c for c in failed if c not in moved]
