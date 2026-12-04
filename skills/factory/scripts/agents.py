@@ -943,6 +943,10 @@ def _execute_reserved(build, spec, finalize, cfg, timers, kind, argv, start_fiel
             if recorder is not None and (spec.get("stream") or recorder.steps or recorder.steps_left_out
                                          or recorder.refusals or recorder.refusals_left_out):
                 fields.update(recorder.closing_fields())
+            # Factory 5 meter: the tokens the agent's own events reported (Claude stream-json, Codex usage), or a
+            # plain "not readable" when its output carried none (a text-only call, another program)
+            usage = getattr(reader, "usage", None) if reader is not None else None
+            fields["tokens"] = dict(usage) if isinstance(usage, dict) else {"readable": False}
         lib.append(build.dir, fields)
     except (OSError, lib.FactoryError) as exc:
         _stderr("factory: the program finished but its closing line could not be written (%s)" % exc)

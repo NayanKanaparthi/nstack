@@ -163,7 +163,8 @@ def resolve_role(config, role, probe, builder_failures=0, allow_lower=None):
     if not isinstance(entry, dict):
         raise ValueError("unknown role %s" % role)
     cands = _role_candidates(config, entry)
-    if role in OUTSIDE_ROLES:
+    # Factory 5: in build mode the one plan review round is part of planning, so it may come from any company
+    if role in OUTSIDE_ROLES and not (role == "plan-reviewer" and lib.is_build_mode(config)):
         active = None
         if isinstance(roles.get(BUILDER_ROLE), dict):
             try:

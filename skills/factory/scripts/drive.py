@@ -650,7 +650,10 @@ class _Driver(object):
 
     def start_ready(self):
         ready = [p["id"] for p in self.pieces if self.startable(p["id"])]
-        ready.sort(key=lambda pid: (-self.unblocks[pid], self.order[pid]))
+        if self.spec.get("mode") == "build":
+            ready.sort(key=lambda pid: self.order[pid])  # Factory 5: one feature at a time, in plan order
+        else:
+            ready.sort(key=lambda pid: (-self.unblocks[pid], self.order[pid]))
         started = []
         for piece in ready:
             if len(self.running) >= self.limit:

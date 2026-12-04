@@ -2,6 +2,8 @@
 
 This is the process behind the `/factory` command. `SKILL.md` is the short version the orchestrator follows. This file holds the reasons and the detail.
 
+This file describes strict mode, the full process. Build mode, the default for new projects since Factory 5, runs the same shape with less ceremony: one planner pass and one review round, one approval of the whole plan, contracts with only the essentials, one piece at a time, no planted bugs and no automatic outside reviews unless the owner asks, and three check kinds (Factory runs it, the AI tries it like a person, the owner checks it). `SKILL.md` section 0 and REFERENCE.md, "Build mode and strict mode", have the detail. Why build mode: the strict process asked that every goal be checkable by Factory alone, and on a real product whose core runs in the owner's own logged-in browser that bent the plan toward stand-ins and kept it planning instead of building. Build mode keeps the goal as the owner said it and lets the owner or the AI explorer check what Factory cannot.
+
 Words used here:
 - **Owner**: the person the work is for.
 - **Orchestrator**: the agent that plans, dispatches and judges. It writes no product code.

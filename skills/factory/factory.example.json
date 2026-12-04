@@ -1,5 +1,8 @@
 {
   "project": "my-project",
+  "mode": "build",
+  "outside_reviews": false,
+  "limits": {"breaks": 0, "parallel": 1, "plan_rounds": 2},
   "plan_dir": "build",
   "tier_default": "B",
   "tests": {

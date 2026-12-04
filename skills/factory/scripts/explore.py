@@ -992,10 +992,11 @@ def accept(build, repo, finding_id, route, goal, by, note):
 # after a piece's goals pass (the driver)
 # ---------------------------------------------------------------------------
 
-def launch_after_done(build_dir, build_name, repo, cfg, piece, commit):
+def launch_after_done(build_dir, build_name, repo, cfg, piece, commit, force=False):
     """Start `factory explore <piece>` in the background once the piece is merged and its tests passed, when the
-    settings ask for it. Returns the process id, or None."""
-    if not after_goals(cfg):
+    settings ask for it, or when `force` (Factory 5: a goal of the piece is checked by the explorer) and the
+    explorer role is set. Returns the process id, or None."""
+    if not after_goals(cfg) and not (force and isinstance((cfg.get("roles") or {}).get(ROLE), dict)):
         return None
     log_dir = Path(build_dir) / FOLDER
     log_dir.mkdir(parents=True, exist_ok=True)

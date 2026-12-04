@@ -470,8 +470,91 @@ def _host_ok(host):
     return sandbox.host_ok(host)
 
 
-def check_one(contract):
-    """Plain problems with one contract (an empty list when it is whole)."""
+BUILD_NOTE = ("Build mode: Factory plants no breaks and changes no service on purpose unless the owner asks for it "
+              "in the settings.")
+
+
+def build_filled(contract):
+    """A build-mode contract with every field strict mode needs filled in (Factory 5). Used to check the fields the
+    contract does give; it is never what is approved, hashed or run: those are the contract as written."""
+    out = json.loads(json.dumps(contract)) if isinstance(contract, dict) else {}
+    out.setdefault("version", 1)
+    out.setdefault("not_claimed", "Nothing beyond the claim.")
+    subject = out.get("subject") if isinstance(out.get("subject"), dict) else {}
+    subject.setdefault("kind", "other")
+    out["subject"] = subject
+    out.setdefault("start_state", {"note": "The project as it is built so far."})
+    action = out.get("action") if isinstance(out.get("action"), dict) else {}
+    if lib.check_kind_of(out) != "factory" and not action.get("check_cmd"):
+        action["check_cmd"] = "true"  # validation only: Factory never runs a check for these kinds
+    action.setdefault("fresh_input", False)
+    if action["fresh_input"] is False:
+        action.setdefault("fresh_input_note", "Build mode asks for no fresh input unless the contract says so.")
+    out["action"] = action
+    expect = out.get("expect") if isinstance(out.get("expect"), dict) else {}
+    expect.setdefault("must_not", [])
+    out["expect"] = expect
+    out.setdefault("judge", {"how": "Every test of this goal in the check's own test report must see what the "
+                                    "contract says the owner will see.", "repeats": 1})
+    faults = out.get("faults") if isinstance(out.get("faults"), dict) else {}
+    for key in FAULT_KEYS:
+        faults.setdefault(key, "pass" if key == "unrelated" else "n/a")
+    if any(faults.get(key) == "n/a" for key in FAULT_KEYS):
+        faults.setdefault("faults_note", BUILD_NOTE)
+    out["faults"] = faults
+    out.setdefault("evidence", {})
+    out.setdefault("kind_of_review", None)
+    return out
+
+
+def _check_build(contract):
+    """Build mode (Factory 5): the essentials only. The goal, the claim in the owner's words, what the owner will see
+    (expect.must), the check kind, and the check: a command Factory runs (factory), what the owner does to check it
+    (owner, action.how), or the app the AI explorer uses (explorer, subject.start_cmd and subject.ready). Anything
+    else the contract gives is checked as in strict mode."""
+    if not isinstance(contract, dict):
+        return ["a contract must be an object"]
+    goal = contract.get("goal")
+    name = goal if isinstance(goal, str) and goal else "a contract with no goal"
+    out = []
+
+    def bad(text):
+        out.append("%s: %s" % (name, text))
+
+    for field in ("goal", "claim", "check_kind", "expect"):
+        if field not in contract:
+            bad('"%s" is missing%s' % (field, {
+                "claim": " (the goal in the owner's words)",
+                "check_kind": ' ("factory": Factory runs the check; "explorer": the AI tries the running app like '
+                              'a person; "owner": you check it yourself, for example in your own browser)',
+                "expect": ' (expect.must: what the owner will see when it works)'}.get(field, "")))
+    if out:
+        return out
+    kind = contract.get("check_kind")
+    if kind not in lib.CHECK_KINDS:
+        bad('"check_kind" must be one of %s' % ", ".join(lib.CHECK_KINDS))
+        return out
+    action = contract.get("action") if isinstance(contract.get("action"), dict) else {}
+    subject = contract.get("subject") if isinstance(contract.get("subject"), dict) else {}
+    if kind == "factory" and not _cmd(action.get("check_cmd")):
+        bad('"action.check_cmd" must be the command Factory runs to check the goal (check_kind factory)')
+    if kind == "owner" and not _text(action.get("how")):
+        bad('"action.how" must say, in the owner\'s words, what to do to check it (check_kind owner), for example '
+            '"Open the app in your own browser, sign in and press Sync"')
+    if kind == "explorer" and not (_cmd(subject.get("start_cmd")) and isinstance(subject.get("ready"), dict)):
+        bad('"subject.start_cmd" and "subject.ready" must start the app the AI explorer uses (check_kind explorer)')
+    if action.get("how") is not None and not _text(action.get("how")):
+        bad('"action.how" must be a sentence')
+    if out:
+        return out
+    return check_one(build_filled(contract), "filled")
+
+
+def check_one(contract, mode="strict"):
+    """Plain problems with one contract (an empty list when it is whole). mode "build" (Factory 5) asks only for
+    the essentials (_check_build); "strict" is every field, as before Factory 5."""
+    if mode == "build":
+        return _check_build(contract)
     goal = contract.get("goal") if isinstance(contract, dict) else None
     name = goal if isinstance(goal, str) and goal else "a contract with no goal"
     out = []
@@ -486,6 +569,9 @@ def check_one(contract):
             bad('"%s" is missing' % field)
     if "kind_of_review" not in contract:
         bad('"kind_of_review" is missing (null, or one of %s)' % ", ".join(REVIEW_KINDS))
+    if mode != "filled" and contract.get("check_kind", "factory") != "factory":
+        bad('"check_kind" %s is for build mode only: in strict mode Factory checks every goal itself, or the owner '
+            'waives it' % json.dumps(contract.get("check_kind")))
     if out:
         return out
     if not isinstance(goal, str) or not GOAL_RE.match(goal):
@@ -640,10 +726,18 @@ def check_one(contract):
     return out
 
 
-def check_contracts(data, criteria=None, pieces=None, repo=None):
+def lock_needed(contract, mode):
+    """True when Factory locks the check's files before it runs it: always in strict mode; in build mode only for a
+    check Factory runs that names its check folder (Factory 5: check_dir is optional there)."""
+    if mode != "build":
+        return True
+    return lib.check_kind_of(contract) == "factory" and check_dir_of(contract) is not None
+
+
+def check_contracts(data, criteria=None, pieces=None, repo=None, mode="strict"):
     """Plain problems with a whole contract file. `criteria`: the plan's goal ids (None: not compared).
     `pieces`: the plan's pieces ({"id", "owns_files", "criteria"}) and `repo` the project folder, to check
-    subject.files and the files the checks run (None: not checked)."""
+    subject.files and the files the checks run (None: not checked). `mode`: "build" or "strict" (Factory 5)."""
     if not isinstance(data, dict):
         return ["%s must hold an object with \"version\" and \"contracts\"" % FILE_NAME]
     out = []
@@ -654,11 +748,13 @@ def check_contracts(data, criteria=None, pieces=None, repo=None):
         return out + ['%s: "contracts" must be a list with one contract per goal' % FILE_NAME]
     seen = []
     for item in items:
-        problems = check_one(item)
+        problems = check_one(item, mode)
         out.extend(problems)
         if not problems:
-            out.extend(lock_problems(item))
-            out.extend(browser_problems(item, repo))
+            if lock_needed(item, mode):
+                out.extend(lock_problems(item))
+            if mode != "build" or lib.check_kind_of(item) == "factory":
+                out.extend(browser_problems(item, repo))
         goal = item.get("goal") if isinstance(item, dict) else None
         if isinstance(goal, str):
             if goal in seen:
@@ -1192,6 +1288,175 @@ def show_text(contracts, states=None):
     return "\n\n".join(blocks)
 
 
+def show_text_build(contracts, states=None):
+    """The plan in plain words for build mode (Factory 5): each goal, what the owner will see and how it is checked."""
+    blocks = []
+    how = {"factory": "Factory runs the check %s itself.", "explorer": "The AI explorer uses the running app like a "
+           "person; the owner accepts its run.", "owner": "The owner checks it in real life: %s"}
+    for item in contracts:
+        kind = lib.check_kind_of(item)
+        lines = ["%s" % item.get("goal")]
+        if states and item.get("goal") in states:
+            lines.append("  Approval: %s" % state_plain(states[item["goal"]]))
+        lines.append("  The goal, in the owner's words: %s" % item.get("claim"))
+        for text in (item.get("expect") or {}).get("must") or []:
+            lines.append("  The owner will see: %s" % text)
+        for text in (item.get("expect") or {}).get("must_not") or []:
+            lines.append("  Must not see: %s" % text)
+        action = item.get("action") or {}
+        if kind == "factory":
+            lines.append("  How it is checked: " + how[kind] % _cmd_text(action.get("check_cmd")))
+        elif kind == "owner":
+            lines.append("  How it is checked: " + how[kind] % action.get("how"))
+        else:
+            lines.append("  How it is checked: " + how[kind])
+        services = (item.get("subject") or {}).get("services") or []
+        if services:
+            lines.append("  Outside services it uses (through Factory's gateway): %s" % ", ".join(services))
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+# ---------------------------------------------------------------------------
+# Factory 5: the owner approves the whole plan once, and records what an owner or explorer check saw
+# ---------------------------------------------------------------------------
+
+APPROVE_USAGE = 'factory approve plan --note "what you read and agree to" [--call-limit N] [--plan folder] [--build project/id]'
+CHECKED_USAGE = 'factory checked <goal> --note "what you saw" [--plan folder] [--build project/id]'
+
+
+def _owner_parser(prog):
+    p = _Parser(prog=prog, add_help=False, allow_abbrev=False)
+    return p
+
+
+def approve_main(argv):
+    """factory approve plan: one owner approval of the whole plan in build mode, with the same refusals as
+    factory contracts approve (never from an agent, its environment, while the driver or an agent call runs)."""
+    argv = list(argv)
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print("usage: %s\n\nBuild mode: approve the whole plan once (owner only). Every goal's contract is approved "
+              "as it is now; if one changes later, Factory asks you again." % APPROVE_USAGE)
+        return lib.EXIT.OK if argv else lib.EXIT.USAGE
+    try:
+        p = _owner_parser("factory approve")
+        p.add_argument("what", choices=["plan"])
+        p.add_argument("--note")
+        p.add_argument("--by", default=OWNER)
+        p.add_argument("--call-limit", dest="call_limit", action="append", default=[])
+        p.add_argument("--plan")
+        p.add_argument("--build")
+        args = p.parse_args(argv)
+        _refuse_agents()
+        if args.by != OWNER:
+            raise Problem("only the owner can approve the plan (got --by %s). Nothing was written." % json.dumps(args.by))
+        if not _text(args.note):
+            raise Problem("an approval needs --note saying what you read and agree to. Nothing was written.")
+        folder = plan_folder(os.getcwd(), args.plan)
+        if mode_of(folder) != "build":
+            raise Problem("factory approve plan is for build mode, and this project is in strict mode: approve the "
+                          "contracts with factory contracts approve --by owner --note \"...\". Nothing was written.")
+        data, problems = _load_checked(folder)
+        if problems:
+            sys.stderr.write("factory: the plan has problems, so nothing was approved:\n")
+            for text in problems:
+                sys.stderr.write("  - %s\n" % text)
+            return lib.EXIT.NO
+        args.goals = []
+        return _approve(args, folder, data, {"scope": "plan", "mode": "build"}, plan_words=True)
+    except Problem as exc:
+        sys.stderr.write("factory: %s\n" % exc)
+        return exc.code
+
+
+def _latest_goal_result(build_dir, goal):
+    found = None
+    for line in lib._trusted_lines(build_dir):
+        if line.get("kind") == "goal_result" and line.get("goal") == goal:
+            found = line
+    return found
+
+
+def _explorer_runs_after(build_dir, goal, since):
+    since_e = lib.to_epoch(since) if since else None
+    out = []
+    for line in lib._trusted_lines(build_dir):
+        if line.get("kind") == "explorer_run" and line.get("result") in ("done", "no_findings") \
+                and goal in (line.get("goal_ids") or []):
+            when = lib.to_epoch(line.get("ts"))
+            if since_e is None or (when is not None and when >= since_e):
+                out.append(line)
+    return out
+
+
+def checked_main(argv):
+    """factory checked <goal> --note "what I saw": the owner records an owner check (check kind owner) or accepts the
+    AI explorer's recorded run (check kind explorer) on the sealed record. Owner only, with the same refusals as
+    approve. A goal Factory checks itself is refused: its result comes only from Factory's own runs."""
+    argv = list(argv)
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print("usage: %s\n\nRecord what you saw when you checked a goal yourself (check kind owner), or accept the AI's "
+              "run of a goal it tried like a person (check kind explorer). Owner only. The board then shows the goal "
+              "as You checked it, or AI tried it like a person; never as Factory ran it." % CHECKED_USAGE)
+        return lib.EXIT.OK if argv else lib.EXIT.USAGE
+    try:
+        p = _owner_parser("factory checked")
+        p.add_argument("goal")
+        p.add_argument("--note")
+        p.add_argument("--by", default=OWNER)
+        p.add_argument("--plan")
+        p.add_argument("--build")
+        args = p.parse_args(argv)
+        _refuse_agents()
+        if args.by != OWNER:
+            raise Problem("only the owner can record a check (got --by %s). Nothing was written." % json.dumps(args.by))
+        if not _text(args.note):
+            raise Problem("a check needs --note saying what you saw. Nothing was written.")
+        folder = plan_folder(os.getcwd(), args.plan)
+        data, problems = _load_checked(folder)
+        if problems:
+            raise Problem("the plan has problems, so nothing was recorded: %s" % " | ".join(problems[:3]), lib.EXIT.NO)
+        item = find_contract(contract_list(data), args.goal)
+        if item is None:
+            raise Problem("there is no contract for %s. Nothing was written." % args.goal, lib.EXIT.NO)
+        kind = lib.check_kind_of(item)
+        if kind == "factory":
+            raise Problem("%s is checked by Factory itself, so its result comes only from Factory's own runs. "
+                          "Nothing was written." % args.goal, lib.EXIT.NO)
+        build = lib.select_build(args.build)
+        _refuse_agents(build)
+        state = approval_state(build.dir, [item]).get(args.goal) or {}
+        if state.get("state") != "approved":
+            raise Problem("%s is not approved as it is now (%s). Approve the plan first. Nothing was written."
+                          % (args.goal, state_plain(state) if state.get("state") else "not approved"), lib.EXIT.NO)
+        result = _latest_goal_result(build.dir, args.goal)
+        if result is None or result.get("result") != "waiting":
+            raise Problem("%s is not built yet: Factory has not finished the part that holds it. Nothing was written."
+                          % args.goal, lib.EXIT.NO)
+        if result.get("contract_sha256") != state.get("current_hash"):
+            raise Problem("%s was built for another version of its contract. Nothing was written." % args.goal,
+                          lib.EXIT.NO)
+        fields = {"kind": lib.OWNER_CHECK_KIND, "goal": args.goal, "check_kind": kind, "by": OWNER,
+                  "note": lib.redact_plain(" ".join(args.note.split()))[:600],
+                  "contract_sha256": state.get("current_hash"), "piece": result.get("piece") or result.get("node"),
+                  "commit": result.get("commit"), "start": lib.now()}
+        if kind == "explorer":
+            runs = _explorer_runs_after(build.dir, args.goal, result.get("ts"))
+            if not runs:
+                raise Problem("the AI explorer has not tried %s since it was built, so there is no run to accept. "
+                              "It runs by itself after the part is built, or start it with factory explore %s. "
+                              "Nothing was written." % (args.goal, fields["piece"] or "<piece>"), lib.EXIT.NO)
+            fields["session"] = runs[-1].get("session")
+            fields["explorer_result"] = runs[-1].get("result")
+        lib.append(build.dir, fields)
+        print("factory: recorded for %s: %s The board shows it as: %s." % (
+            args.goal, fields["note"].rstrip(".") + ".", lib.CHECK_LABELS[kind]))
+        return lib.EXIT.OK
+    except Problem as exc:
+        sys.stderr.write("factory: %s\n" % exc)
+        return exc.code
+
+
 # ---------------------------------------------------------------------------
 # commands
 # ---------------------------------------------------------------------------
@@ -1220,9 +1485,18 @@ class _Parser(argparse.ArgumentParser):
         raise Problem("%s (try: factory contracts --help)" % message)
 
 
+def mode_of(folder):
+    """"build" or "strict": the mode in the settings of the project that holds this plan folder (Factory 5)."""
+    try:
+        return lib.factory_mode(lib.lenient_config(project_root(folder)))
+    except Exception:
+        return "strict"
+
+
 def _load_checked(folder):
     data = load_contracts(folder)
-    problems = check_contracts(data, plan_criteria(folder), plan_pieces(folder), project_root(folder))
+    problems = check_contracts(data, plan_criteria(folder), plan_pieces(folder), project_root(folder),
+                               mode_of(folder))
     return data, problems
 
 
@@ -1299,8 +1573,12 @@ def _cmd_approve(args):
         for text in problems:
             sys.stderr.write("  - %s\n" % text)
         return lib.EXIT.NO
+    return _approve(args, folder, data)
+
+
+def _approve(args, folder, data, extra_fields=None, plan_words=False):
     items = contract_list(data)
-    goals = args.goals or [c.get("goal") for c in items]
+    goals = getattr(args, "goals", None) or [c.get("goal") for c in items]
     hashes = {}
     for goal in goals:
         item = find_contract(items, goal)
@@ -1328,10 +1606,15 @@ def _cmd_approve(args):
         extra["call_limits"] = per
     if resolved:
         extra["service_limits"] = resolved
+    extra.update(extra_fields or {})
     _decide(build, "approved", OWNER, hashes, note=args.note, folder=folder, extra=extra)
     closed = _close_contract_questions(build)
-    print("factory: the owner approved %d contract%s: %s" % (len(hashes), "" if len(hashes) == 1 else "s",
-                                                           ", ".join(sorted(hashes))))
+    if plan_words:
+        print("factory: you approved the whole plan: %d goal%s (%s). Factory builds it now, one part at a time." % (
+            len(hashes), "" if len(hashes) == 1 else "s", ", ".join(sorted(hashes))))
+    else:
+        print("factory: the owner approved %d contract%s: %s" % (len(hashes), "" if len(hashes) == 1 else "s",
+                                                               ", ".join(sorted(hashes))))
     if base is not None or per:
         print("factory: limit on real calls for this build: %s" % ", ".join(
             ["%s %d" % (name, per.get(name, base)) for name in services] or ["%d per service" % base]))
@@ -1436,11 +1719,49 @@ wrong, and the change you suggest. End with one line: "Verdict: ready" or "Verdi
 """
 
 
+REVIEW_ASK_BUILD = """You review the plan of a software build, once. Each goal below says, in the owner's words, a
+real product journey and how it will be checked: Factory runs the check itself (factory), an AI uses the running app
+like a person and the owner accepts its run (explorer), or the owner checks it in real life (owner). You only have the
+text below; do not look for files.
+
+This is build mode: the build starts right after your review. You may block it for only three reasons:
+1. A goal cannot be checked at all, by any of the three kinds.
+2. A goal is not what the owner asked for: it was replaced by an easier thing to check, a stand-in, a made-up
+   example or a narrower journey than the owner's words.
+3. Something is unsafe: it could harm the owner's data, accounts, money or other people.
+"A dishonest build could fake this" is not a blocking reason in build mode. Put anything else (weak judging, missing
+edge cases, ideas) as a minor note.
+
+Answer with a numbered list. For each finding give the goal, blocker or minor, what is wrong, and the change you
+suggest. End with one line: "Verdict: ready" or "Verdict: needs changes" (only for a blocker).
+"""
+
+
+def review_rounds(build_dir):
+    """How many plan review rounds this build has used (the contract reviews in the build folder)."""
+    where = Path(build_dir) / REVIEW_DIR
+    return len(list(where.glob("review-*.md"))) if where.is_dir() else 0
+
+
 def _cmd_review(args):
     """Send the contracts in plain words to the plan reviewer, text only, and keep its notes."""
     import subprocess
     import workspace
     folder = plan_folder(os.getcwd(), args.where)
+    mode = mode_of(folder)
+    if mode == "build":
+        # Factory 5: planning stops. One planner pass and one review round (limits.plan_rounds, default 2); the
+        # planner pass itself is the orchestrator's (on trust), the review rounds are counted here
+        cfg_mode = lib.lenient_config(project_root(folder))
+        allowed = max(0, lib.mode_limit(cfg_mode, "plan_rounds") - 1)
+        build_now = lib.select_build(args.build)
+        used = review_rounds(build_now.dir)
+        if used >= allowed:
+            raise Problem("planning has used its rounds: %d planning round%s (one planner pass and %d review%s), and "
+                          "this build already had %d review%s. Build mode moves to building now: the owner approves "
+                          "the plan with factory approve plan --note \"...\". Nothing was sent." % (
+                              allowed + 1, "" if allowed == 0 else "s", allowed, "" if allowed == 1 else "s",
+                              used, "" if used == 1 else "s"), lib.EXIT.NO)
     data, problems = _load_checked(folder)
     if problems:
         sys.stderr.write("factory: the contracts have problems, so they were not sent for review. Fix them first:\n")
@@ -1455,13 +1776,15 @@ def _cmd_review(args):
                       "factory.json (a model from another company than the maker)." % REVIEW_ROLE)
     maker = workspace.role_company(cfg, "maker")
     reviewer = workspace.role_company(cfg, REVIEW_ROLE)
-    if not reviewer or not maker or reviewer == maker:
+    # build mode: one review round is part of planning, not an outside attack review, so any company may do it
+    if mode != "build" and (not reviewer or not maker or reviewer == maker):
         raise Problem("the contract review must come from another company than the maker (maker: %s, plan "
                       "reviewer: %s). Change the plan-reviewer role in factory.json." % (maker or "unknown",
                                                                                          reviewer or "unknown"))
     items = contract_list(data)
     states = approval_state(build.dir, items)
-    text = REVIEW_ASK + "\nThe contracts:\n\n" + show_text(items, states) + "\n"
+    text = ((REVIEW_ASK_BUILD + "\nThe goals:\n\n" + show_text_build(items, states)) if mode == "build" else
+            (REVIEW_ASK + "\nThe contracts:\n\n" + show_text(items, states))) + "\n"
     where = build.dir / REVIEW_DIR
     where.mkdir(parents=True, exist_ok=True)
     number = 1 + len([p for p in where.glob("review-*.md")])
@@ -1477,8 +1800,9 @@ def _cmd_review(args):
     done = subprocess.run(argv, cwd=os.getcwd(), capture_output=True, text=True, stdin=subprocess.DEVNULL)
     notes = where / ("review-%d.md" % number)
     with open(str(notes), "x", encoding="utf-8") as handle:
-        handle.write("# Contract review %d\n\nBy the %s role (another company than the maker), text only.\n\n"
-                     % (number, REVIEW_ROLE))
+        handle.write("# Contract review %d\n\nBy the %s role (%s), text only.\n\n"
+                     % (number, REVIEW_ROLE, "build mode: the one plan review round" if mode == "build"
+                        else "another company than the maker"))
         handle.write(lib.redact(done.stdout or "").rstrip() + "\n")
     if done.returncode != 0:
         said = (done.stderr or "").strip() or (done.stdout or "").strip()
@@ -1487,6 +1811,11 @@ def _cmd_review(args):
         sys.stderr.write("factory: what it said so far is in %s\n" % notes)
         return lib.EXIT.NO
     print(lib.redact(done.stdout or "").rstrip())
+    if mode == "build":
+        print("\nfactory: the plan reviewer's notes are in %s. Fix only the blockers, then the owner approves the "
+              "whole plan with factory approve plan --note \"...\". Planning stops here: no more review rounds."
+              % notes)
+        return lib.EXIT.OK
     print("\nfactory: the plan reviewer's notes are in %s. Read them, change CONTRACTS.json where they are right, "
           "then the owner approves with factory contracts approve --by owner --note \"...\"." % notes)
     return lib.EXIT.OK
@@ -1499,7 +1828,7 @@ def _cmd_run(args):
     item = find_contract(contract_list(data), args.goal)
     if item is None:
         raise Problem("there is no contract for %s" % args.goal, lib.EXIT.NO)
-    own = check_one(item)
+    own = check_one(item, mode_of(folder))
     if own:
         raise Problem("the contract for %s has problems: %s" % (args.goal, " | ".join(own)), lib.EXIT.NO)
     build = lib.select_build(args.build)

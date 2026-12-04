@@ -51,7 +51,9 @@ import contracts as contracts_mod  # noqa: E402
 
 RESULTS = ("passed", "failed", "couldnt_tell", "not_checked")
 RESULT_PLAIN = {"passed": "Its check passed", "failed": "Failed", "couldnt_tell": "Couldn't tell",
-                "not_checked": "Not checked for real", "not_run": "Not run yet"}
+                "not_checked": "Not checked for real", "not_run": "Not run yet",
+                # Factory 5: a goal checked by the owner or the AI explorer, built and waiting for the owner
+                "waiting": "Waiting for you"}
 BADGE_SERVICE = "Used the real service"
 BADGE_BREAKS = "Caught Factory's code changes"
 # Records written before this name say "Tests catch breaks"; the board still reads that old name.
@@ -227,7 +229,8 @@ def block_reason(build_dir, folder, goals, settings, plain_name=None):
         for goal in goals:
             if states[goal]["state"] != "approved":
                 continue
-            unlocked = contracts_mod.lock_problems(states[goal]["contract"])
+            unlocked = (contracts_mod.lock_problems(states[goal]["contract"])
+                        if contracts_mod.lock_needed(states[goal]["contract"], lib.factory_mode(settings)) else [])
             if unlocked:  # red team 4, item 3: never run a check whose files Factory cannot lock
                 problems.extend(unlocked)
                 kinds.add("unlocked")
@@ -477,6 +480,10 @@ class _Gate(object):
         self.gate_id = ctx.get("gate_id") or "%s-r%s-%s" % (self.node, self.round, secrets.token_hex(4))
         limits = self.settings.get("limits") if isinstance(self.settings.get("limits"), dict) else {}
         self.break_limit = limits.get("breaks", 8) if isinstance(limits.get("breaks", 8), int) else 8
+        # Factory 5: build mode plants no breaks unless the owner sets limits.breaks above 0
+        self.mode = lib.factory_mode(self.settings)
+        if self.mode == "build":
+            self.break_limit = lib.mode_limit(self.settings, "breaks")
         # fixed in code, never read from the settings (red team 3, item 9): a setting such as
         # limits.breaks_caught_min is ignored, so nobody can lower the rule for a build
         self.min_ratio = lib.BREAKS_MIN_RATIO
@@ -627,11 +634,23 @@ class _Gate(object):
 
     # -- one goal ----------------------------------------------------------
 
+    def faults_of(self, contract):
+        """The faults the runs follow. Strict: the contract's. Build mode (Factory 5): the contract's where it names
+        them; a deliberate break only while the owner allows breaks (limits.breaks above 0)."""
+        faults = dict(contract.get("faults") or {})
+        if self.mode == "build":
+            if self.break_limit and self.break_limit > 0:
+                faults.setdefault("code_break", "fail")
+            else:
+                faults["code_break"] = "n/a"
+        return faults
+
     def plan_runs(self, goal, contract, services, mutants, control):
         mutants = mutants or []
         judge = contract.get("judge") or {}
-        repeats = judge.get("repeats", 2) if isinstance(judge.get("repeats", 2), int) else 2
-        faults = contract.get("faults") or {}
+        first = 1 if self.mode == "build" else 2  # build mode: one normal run unless the contract asks for more
+        repeats = judge.get("repeats", first) if isinstance(judge.get("repeats", first), int) else first
+        faults = self.faults_of(contract)
         digest = contracts_mod.contract_hash(contract)
         runs = [{"what": "normal", "expect": "pass"} for _ in range(max(1, repeats))]
         if faults.get("code_break") == "fail":
@@ -690,7 +709,7 @@ class _Gate(object):
                 self._record_run(goal, plan, result, verdict, outcome=_seen_outcome(verdict, plan["expect"]))
         sorted_breaks = mutate.classify(breaks)
         badge = None
-        if contract.get("faults", {}).get("code_break") == "fail":
+        if self.faults_of(contract).get("code_break") == "fail":
             if mutants is None:
                 badge = {"status": "unattributed", "caught": 0, "valid": 0, "discarded": 0,
                          "min_valid": self.min_valid, "message": None}
@@ -700,9 +719,10 @@ class _Gate(object):
                 # every possible break was tried (fewer than the limit were planned) and still too few judged
                 badge["all_tried"] = not self.break_limit or self.break_limit < 1 or len(mutants) < self.break_limit
         return self.decide(goal, contract, services, normal, sorted_breaks, badge, faults, control_out,
-                           skipped, labels)
+                           skipped, labels, control_planned=control is not None)
 
-    def decide(self, goal, contract, services, normal, sorted_breaks, badge, faults, control_out, skipped, labels):
+    def decide(self, goal, contract, services, normal, sorted_breaks, badge, faults, control_out, skipped, labels,
+               control_planned=True):
         reasons, survivors, plain = [], [], []
         failed = couldnt = False
         # True once anything but the missed breaks fails or cannot be told: then stronger tests alone cannot help
@@ -755,7 +775,7 @@ class _Gate(object):
                 reasons.append("%s: Factory could not tell whether the check passes after a harmless change. %s"
                                % (goal, _reason_text(control_out["why"])))
                 plain.append("Factory could not tell whether the check still passes after a harmless change.")
-        elif not failed:
+        elif not failed and (self.mode != "build" or control_planned):
             couldnt = other = True
             reasons.append("%s: Factory could not make a harmless control change in the piece's files." % goal)
             plain.append("Factory could not make a harmless change in the piece's files to try the check.")
@@ -868,7 +888,14 @@ class _Gate(object):
         out["commit"] = self.commit
         exclude = list(self.tests) + [self._relative(self.folder / contracts_mod.FILE_NAME)]
         breaks_for = {}
-        if self.commit and needs_runs:
+        # Factory 5: a goal the owner or the AI explorer checks gets no run here; it waits for the owner
+        others = [g for g in needs_runs if lib.check_kind_of(states[g]["contract"]) != "factory"]
+        needs_runs = [g for g in needs_runs if g not in others]
+        no_breaks = self.mode == "build" and not (self.break_limit and self.break_limit > 0)
+        if self.commit and needs_runs and no_breaks:
+            for goal in needs_runs:
+                breaks_for[goal] = ([], None)
+        elif self.commit and needs_runs:
             shared = None
             for goal in needs_runs:
                 files = _subject_files(states[goal]["contract"])
@@ -889,7 +916,15 @@ class _Gate(object):
                 breaks_for[goal] = (None if len(self.goals) > 1 else shared[0], shared[1])
         for goal in self.goals:
             state = states[goal]
-            if state["state"] == "waived":
+            if goal in others and self.commit:
+                kind = lib.check_kind_of(state["contract"])
+                item = {"goal": goal, "result": "waiting", "label": RESULT_PLAIN["waiting"], "badges": [],
+                        "counts": {}, "reasons": [], "survivors": [], "faults": [], "check_kind": kind,
+                        "reason_plain": ("Factory built it. You check it yourself, then record what you saw."
+                                         if kind == "owner" else
+                                         "Factory built it. The AI tries it like a person, then you accept its run."),
+                        "contract_sha256": contracts_mod.contract_hash(state["contract"])}
+            elif state["state"] == "waived":
                 item = {"goal": goal, "result": "not_checked", "label": RESULT_PLAIN["not_checked"],
                         "badges": [], "counts": {}, "reasons": [], "survivors": [], "faults": [],
                         "waiver": state.get("reason") or "no reason given",
@@ -911,7 +946,7 @@ class _Gate(object):
             self._record_result(item)
         for goal in self.goals:
             item = out["goals"][goal]
-            (out["passed"] if item["result"] in ("passed", "not_checked") else out["failed"]).append(goal)
+            (out["passed"] if item["result"] in ("passed", "not_checked", "waiting") else out["failed"]).append(goal)
             out["sent_back"].extend(item.get("reasons") or [])
         out["ok"] = not out["failed"] and not self.stop
         # goals that failed only because the tests missed too many breaks, with each surviving break
@@ -947,6 +982,11 @@ class _Gate(object):
                   "commit": self.commit, "tested_tree": self.tree, "content_hash": self.content_hash,
                   "contract_sha256": item.get("contract_sha256"),
                   "breaks_rule": {"min_ratio": self.min_ratio, "min_valid": self.min_valid}, "start": _now()}
+        if self.mode == "build":
+            # Factory 5: the sealed line says which mode decided it and how the goal is checked
+            fields["mode"] = "build"
+            fields["check_kind"] = item.get("check_kind") or "factory"
+            fields["breaks_limit"] = self.break_limit
         if item.get("reason_plain"):
             fields["reason_plain"] = item["reason_plain"]
         if item.get("waiver"):
@@ -1014,6 +1054,10 @@ def checker_summary(gate):
         parts = ["Goal %s, %s." % (_safe(goal, 12), RESULT_PLAIN.get(item["result"], "Unknown"))]
         if item["result"] == "not_checked":
             parts.append("The owner waived it, so it was not checked for real.")
+        elif item["result"] == "waiting":
+            parts.append("Factory does not check this goal itself: %s checks it after the merge, so judge it from "
+                         "the work only." % ("the owner" if item.get("check_kind") == "owner" else
+                                             "the AI explorer, then the owner,"))
         elif counts:
             parts.append("Normal runs: %d of %d passed." % (counts.get("normal_passed", 0), counts.get("normal_runs", 0)))
             valid = counts.get("breaks_caught", 0) + counts.get("breaks_survived", 0)
@@ -1075,8 +1119,19 @@ def proof_problem(build_dir, node, goals, content_hash=None, folder=None, tree=N
     for goal in goals:
         line = found.get(goal)
         state = (states.get(goal) or {}).get("state")
+        waiting_ok = (line is not None and line.get("result") == "waiting"
+                      and line.get("check_kind") in ("owner", "explorer") and line.get("mode") == "build")
         if line is None:
             missing.append(goal)
+        elif waiting_ok and (state != "approved" or not line.get("contract_sha256")
+                             or line["contract_sha256"] != (states.get(goal) or {}).get("hash")):
+            old_contract.append(goal)
+        elif waiting_ok and (not content_hash or line.get("content_hash") != content_hash):
+            stale.append(goal)
+        elif waiting_ok and (not tree or line.get("tested_tree") != tree):
+            other_tree.append(goal)
+        elif waiting_ok:
+            continue  # Factory 5: built, and it waits for the owner's own check after the merge
         elif line.get("result") not in ("passed", "not_checked"):
             bad.append("%s (%s)" % (goal, RESULT_PLAIN.get(line.get("result"), line.get("result"))))
         elif not content_hash or not line.get("content_hash") or line["content_hash"] != content_hash:
@@ -1219,7 +1274,9 @@ def record_counts(lines, plan=None):
             node = line["node"]
             results = at_merge.get(node) or {}
             expected = [g for g in plan.get(node) or [] if isinstance(g, str)]
-            wrong = sorted(g for g, r in results.items() if r.get("result") not in ("passed", "not_checked"))
+            wrong = sorted(g for g, r in results.items() if r.get("result") not in ("passed", "not_checked")
+                           and not (r.get("result") == "waiting" and r.get("mode") == "build"
+                                    and r.get("check_kind") in ("owner", "explorer")))
             absent = [g for g in expected if g not in results]
             other = sorted(g for g, r in results.items() if r.get("result") in ("passed", "not_checked")
                            and line.get("content_hash") and r.get("content_hash") != line.get("content_hash"))

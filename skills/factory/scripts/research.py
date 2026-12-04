@@ -692,6 +692,8 @@ def in_build_settings(spec):
         return None
     if research_settings(cfg).get("in_build") is not True:
         return None
+    if not lib.outside_reviews_on(cfg):
+        return None  # Factory 5, build mode: no researcher call during the build unless the owner turns it on
     return cfg, folder
 
 

@@ -520,6 +520,18 @@ button{background:#1b2029;color:var(--tx);border:1px solid var(--line);border-ra
 .fs-proj{margin:0;padding:14px 20px 6px;font-size:13.5px;font-weight:600;color:var(--fs-soft);letter-spacing:0}
 .fs-brow+.fs-proj{border-top:1px solid var(--fs-line)}
 
+/* Factory 5: who checked a goal, the goals waiting for you, and the time and cost box */
+.fs-k-try .fs-icon{background:rgba(255,179,64,.14);color:var(--fs-amber)}
+.fs-k-try .fs-word{color:var(--fs-amber)}
+.fs-k-you .fs-icon,.fs-k-ai .fs-icon{background:rgba(100,170,255,.16);color:var(--fs-blue,#64aaff)}
+.fs-k-you .fs-word,.fs-k-ai .fs-word{color:var(--fs-blue,#64aaff)}
+.fs-checkkind{display:block;opacity:.8}
+.fs-how{margin:6px 0;font-style:italic}
+.fs-meter{margin-top:16px;padding:12px 14px;border-radius:10px;background:rgba(154,161,173,.08)}
+.fs-meter h2{font-size:14px;margin:0 0 6px}
+.fs-meterline,.fs-meterrole{font-size:13px;line-height:1.5}
+.fs-meterrole{opacity:.8}
+
 /* ---------- dashboard frame, intro and watermark (.fd-) ---------- */
 html{background:#0a0c11;color-scheme:dark}
 body{margin:0;min-height:100vh;background:radial-gradient(900px 600px at 90% -8%,rgba(10,132,255,.24),transparent 62%) fixed,radial-gradient(800px 600px at 4% 35%,rgba(140,90,255,.15),transparent 62%) fixed,radial-gradient(900px 600px at 98% 88%,rgba(48,209,160,.10),transparent 60%) fixed,#0a0c11}
@@ -568,3 +580,4 @@ body::after{content:"";position:fixed;left:0;right:0;bottom:0;height:40px;z-inde
 
 /* The word guide never runs behind the bottom credit strip: it scrolls inside itself. */
 #view-factory .fx2-legend-box{position:fixed;top:72px;bottom:60px;right:max(24px,calc(50vw - 526px));max-height:calc(100vh - 132px);overflow-y:auto;box-sizing:border-box;height:fit-content}
+

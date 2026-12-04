@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "contracts": [
+    {
+      "goal": "G1.1",
+      "check_kind": "factory",
+      "claim": "When I add a note, it is saved and shows in my list of notes, newest first.",
+      "expect": {"must": ["The new note's text is first in the list, and it is still there after the app restarts"]},
+      "action": {"check_cmd": "python3 checks/run_checks.py", "check_dir": "checks"}
+    },
+    {
+      "goal": "G2.1",
+      "check_kind": "explorer",
+      "claim": "A person can add a note on the page and delete it again with its Delete button.",
+      "expect": {"must": ["After Delete, the note is gone from the page and does not come back after a reload"]},
+      "subject": {"kind": "web", "start_cmd": "python3 app.py",
+                  "ready": {"url": "http://127.0.0.1:$FACTORY_PORT/health"}}
+    },
+    {
+      "goal": "G3.1",
+      "check_kind": "owner",
+      "claim": "The notes page is easy to read and use on my phone.",
+      "expect": {"must": ["The text is readable without zooming, and the Add button is easy to tap"]},
+      "action": {"how": "Open the notes page on your phone, add a note and delete it"}
+    }
+  ]
+}
