@@ -70,6 +70,8 @@ COMMAND_HELP = (
     ("spend", "the owner's spending and usage rules, and the answer to a usage question"),
     ("decide", "record an owner instruction in the owner's words, and what it covers"),
     ("design", "the look of web pieces: status, approve (owner only), fix"),
+    ("approve", "build mode: approve the whole plan once (owner only): factory approve plan --note \"...\""),
+    ("checked", "record what you saw when you checked a goal yourself, or accept the AI's run (owner only)"),
 )
 # One fixed table from command to file. A part that is not built yet says so, and a file added
 # later is found without changing this file (G0.2).
@@ -1023,6 +1025,13 @@ def render_status(data):
     goals = data.get("goals") or {}
     if goals.get("summary"):
         lines.append("GOALS  " + goals["summary"]["text"])
+    meter = data.get("meter") or {}
+    if meter.get("lines") and meter.get("agent_calls") is not None and (meter.get("agent_calls") or meter.get("service_calls")):
+        # Factory 5: time and cost so far; a number Factory could not read says so
+        lines.append("METER  " + " ".join(meter["lines"]))
+        for row in meter.get("roles") or []:
+            lines.append("       %s: %d call%s, tokens %s" % (row["role_label"], row["calls"],
+                                                          "" if row["calls"] == 1 else "s", row["tokens_text"]))
     for warning in data["warnings"]:
         lines.append("WARNING " + warning)
     waiting = data["waiting_on_you"]
@@ -1053,7 +1062,9 @@ def render_status(data):
             cells = [row[i].ljust(widths[i]) for i in range(6)] + [row[6]]
             lines.append("  " + "   ".join(cells).rstrip())
     if goals.get("items"):
-        lines += ["", "GOAL RESULTS (checked by Factory itself)"]
+        lines += ["", "GOAL RESULTS (checked by Factory itself)" if all(
+            (i.get("check_kind") or "factory") == "factory" for i in goals["items"]) else
+            "GOAL RESULTS (each says who checked it)"]
         for item in goals["items"]:
             lines.extend(goal_status_lines(item))
         lines.append("  " + goals["pass_means"])
@@ -1074,6 +1085,10 @@ def render_status(data):
 def goal_status_lines(item):
     """One goal for the terminal: id, result in plain words, badges, then the claim."""
     result = item["result_label"]
+    if item.get("check_label"):
+        result = "%s (%s)" % (item["check_label"], result) if item.get("result") != "checked" else item["check_label"]
+    elif item.get("check_kind") not in (None, "factory"):
+        result += ": " + item.get("result_text", "")
     if item["result"] == "couldnt_tell" and item["reasons"]:
         result += ": " + "; ".join(item["reasons"][:2])
     elif item["result"] == "not_checked" and (item.get("waiver") or {}).get("reason"):
@@ -1086,6 +1101,14 @@ def goal_status_lines(item):
     out = ["  %s  %s%s" % (item["id"], result, "   " + badges if badges else "")]
     if item.get("claim"):
         out.append("        Claim: %s" % item["claim"])
+    if item.get("check_kind") not in (None, "factory"):
+        out.append("        How it is checked: %s" % item.get("check_how"))
+        if item.get("result") == "waiting":
+            if item.get("try_text"):
+                out.append("        Try: %s" % item["try_text"])
+            out.append('        Then record it yourself: factory checked %s --note "what you saw"' % item["id"])
+        if (item.get("owner_check") or {}).get("note"):
+            out.append("        What you saw: %s" % item["owner_check"]["note"])
     for line in item["count_lines"]:
         out.append("        " + line)
     for note in item.get("notes") or []:
@@ -1365,6 +1388,20 @@ LOCAL["dashboard"] = cmd_dashboard
 LOCAL["finish"] = cmd_finish
 LOCAL["hide"] = cmd_hide
 LOCAL["unhide"] = cmd_unhide
+
+
+def cmd_approve(argv):
+    """factory approve plan (Factory 5, build mode): one owner approval of the whole plan."""
+    return importlib.import_module("contracts").approve_main(argv)
+
+
+def cmd_checked(argv):
+    """factory checked <goal> --note "...": the owner's own check, or the owner's yes to the AI explorer's run."""
+    return importlib.import_module("contracts").checked_main(argv)
+
+
+LOCAL["approve"] = cmd_approve
+LOCAL["checked"] = cmd_checked
 
 
 def _installed(name):

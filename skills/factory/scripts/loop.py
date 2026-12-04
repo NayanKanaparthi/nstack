@@ -102,6 +102,16 @@ TEST_GUIDANCE_STRENGTHEN = [
     "negative and edge cases the contract names. Keep the tests that are right.",
     "Never mock or fake the thing the goal is about; exercise the real thing the contract names.",
 ]
+# Factory 5, build mode: Factory plants no breaks unless the owner asks, so the test writer is not told it does.
+TEST_GUIDANCE_BUILD = (
+    "How Factory judges these tests: Factory runs them itself, in a fresh copy, and only its own run counts. Test the "
+    "real journey the goal names, the way a person would use it.")
+OTHER_KIND_NOTE = {
+    "owner": "This goal is checked by the owner in real life after the build, not by these tests. Write a test for "
+             "it only for a part a test can really check, and never a stand-in for the journey itself.",
+    "explorer": "This goal is checked by an AI that uses the running app like a person after the build, and the owner "
+                "accepts its run. Write a test for it only for a part a test can really check.",
+}
 WEB_GUIDANCE = ("- This goal has a web page: its test must drive the real page in a headless browser (Playwright, or "
                 "the project's own browser test tool), never a copy or a mock of the page.")
 
@@ -798,10 +808,32 @@ class _Loop(object):
             if outcome != "again":
                 return outcome
 
+    def _not_factory(self):
+        """Criteria checked by the owner or the AI explorer (Factory 5, build mode), not by the piece's tests."""
+        kinds = self.spec.get("criteria_check") or {}
+        return [c for c in self.criteria if kinds.get(c, "factory") != "factory"]
+
+    def _settle_other_kinds(self, raw_check, passed, failed, output):
+        """A goal the owner or the explorer checks is not failed by the kit check only because no test names it;
+        a test that names it and fails still fails it."""
+        others = self._not_factory()
+        if not others:
+            return passed, failed
+        listed = isinstance(raw_check, dict) and ("passed" in raw_check or "failed" in raw_check)
+        moved = []
+        for cid in failed:
+            if cid not in others:
+                continue
+            named = (cid in set(raw_check.get("failed") or [])) if listed else names_any_criterion(output, [cid])
+            if not named:
+                moved.append(cid)
+        return passed + moved, [c for c in failed if c not in moved]
+
     def _judge(self):
         ids = list(self.criteria)
         raw_check = self.hooks.run_check(self.node, self.round)
         passed, failed, output = read_check(raw_check, ids)
+        passed, failed = self._settle_other_kinds(raw_check, passed, failed, output)
         content_hash = self._hash()
         extra = {"after_strengthening": self.strengthened} if self.strengthen_note else {}
         self.add("check", round=self.round, passed=list(passed), failed=list(failed),
@@ -1139,6 +1171,8 @@ class _Loop(object):
         self.note = None
         if not stuck:
             return True
+        if self.spec.get("outside_help") is False:
+            return True  # Factory 5, build mode: no outside diagnosis unless the owner turns outside reviews on
         company = self.spec.get("checker_company")
         if not company or company == self.spec.get("builder_company"):
             self.stop = "no_outside_help"
@@ -1356,7 +1390,12 @@ class _Loop(object):
             if proofs.get(c):
                 lines.append("  Proof: %s" % proofs[c])
             contract = (self.spec.get("criteria_contract") or {}).get(c)
-            if contract:
+            kind = (self.spec.get("criteria_check") or {}).get(c, "factory")
+            if kind != "factory":
+                lines.append("  " + OTHER_KIND_NOTE[kind])
+            elif contract and self.spec.get("mode") == "build":
+                lines.append("  Contract (Factory runs this check itself): %s" % contract)
+            elif contract:
                 lines.append("  Contract (Factory runs this check itself and breaks the code on purpose to see "
                              "that the tests notice): %s" % contract)
         locked = [path for path in self.test_files if path in self.locks]
@@ -1383,7 +1422,10 @@ class _Loop(object):
                          "every one of them: %s" % self.spec["check_cmd"])
         lines.append("Each test's name or first docstring line must contain its criterion id "
                      "(%s), so results can be matched to criteria." % ", ".join(self.criteria))
-        lines.append(TEST_GUIDANCE[0] % self._breaks_min_percent())
+        if self.spec.get("mode") == "build" and not self.spec.get("breaks_on"):
+            lines.append(TEST_GUIDANCE_BUILD)
+        else:
+            lines.append(TEST_GUIDANCE[0] % self._breaks_min_percent())
         lines += TEST_GUIDANCE[1:]
         if self._web_goals():
             lines.append(WEB_GUIDANCE)
@@ -1397,9 +1439,10 @@ class _Loop(object):
         self.add("check", round=0, baseline=True, passed=list(passed), failed=list(failed),
                  rubric_pass=list(passed), rubric_fail=list(failed),
                  exit_code=self._exit_code(raw_check), output_tail=_tail(_out))
-        if _report_unnamed(raw_check) or (
+        named_ids = [c for c in self.criteria if c not in self._not_factory()]
+        if named_ids and (_report_unnamed(raw_check) or (
                 isinstance(raw_check, dict) and "passed" not in raw_check and "failed" not in raw_check
-                and _unnamed(_out, list(self.criteria))):
+                and _unnamed(_out, named_ids))):
             self.verdict("rejected", "kit", [], list(self.criteria), [
                 "The tests ran but the tests do not name their criteria, so no result can be "
                 "matched to a rule. Each test's name or first docstring line must contain its criterion id."])

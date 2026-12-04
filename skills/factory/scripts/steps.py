@@ -289,6 +289,7 @@ class StepReader(object):
         self.last_text = None
         self.answered = False
         self.format = None         # what the stream turned out to be: "claude" or "codex"
+        self.usage = None          # Factory 5 meter: {"in", "out", ...} tokens the agent's own events reported
 
     # -- lines -------------------------------------------------------------
 
@@ -385,7 +386,9 @@ class StepReader(object):
                         and isinstance(item.get("tool_use_id"), str):
                     failed = item.get("is_error") is True
                     self._end(item["tool_use_id"], "failed" if failed else "ok", _content_text(item.get("content")))
-        elif kind == "result" and self.translate == "claude":
+        if kind == "result":
+            self._usage_claude(event.get("usage"))
+        if kind == "result" and self.translate == "claude":
             self.answered = True
             text = event.get("result")
             if not isinstance(text, str) or not text:
@@ -420,6 +423,8 @@ class StepReader(object):
                 isinstance(code, int) and not isinstance(code, bool) and code != 0)
             self._end(key, "failed" if failed else "ok", item.get("aggregated_output") or "")
             return None
+        if kind == "turn.completed":
+            self._usage_codex(event.get("usage"))
         if self.translate != "codex":
             return None
         if kind == "turn.completed" and not self.answered and self.last_text:
@@ -432,6 +437,41 @@ class StepReader(object):
         if kind == "error" and event.get("message"):
             return "ERROR: %s\n" % event["message"]
         return None
+
+    # -- usage (Factory 5 meter) ----------------------------------------------
+
+    @staticmethod
+    def _count(value):
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+    def _add_usage(self, got_in, got_out, extra):
+        if got_in is None or got_out is None:
+            return
+        usage = self.usage or {"in": 0, "out": 0, "source": self.format}
+        usage["in"] += got_in
+        usage["out"] += got_out
+        for key, value in extra.items():
+            if value is not None:
+                usage[key] = usage.get(key, 0) + value
+        self.usage = usage
+
+    def _usage_claude(self, usage):
+        """Claude's result event: input (with the cached parts) and output tokens for the whole call."""
+        if not isinstance(usage, dict):
+            return
+        base = self._count(usage.get("input_tokens"))
+        made = self._count(usage.get("cache_creation_input_tokens")) or 0
+        read = self._count(usage.get("cache_read_input_tokens")) or 0
+        out = self._count(usage.get("output_tokens"))
+        self._add_usage(None if base is None else base + made + read, out,
+                        {"cache_read": read or None, "cache_write": made or None})
+
+    def _usage_codex(self, usage):
+        """Codex's turn.completed event: input (cached included) and output tokens of the turn."""
+        if not isinstance(usage, dict):
+            return
+        self._add_usage(self._count(usage.get("input_tokens")), self._count(usage.get("output_tokens")),
+                        {"cache_read": self._count(usage.get("cached_input_tokens")) or None})
 
     def _oversize(self, head, tail):
         """A line too long to parse whole: close the tool uses it names, failed when it says so."""

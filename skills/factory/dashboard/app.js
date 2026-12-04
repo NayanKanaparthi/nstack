@@ -41,7 +41,7 @@
     sent_back: 'Sent back for fixes', stopped: 'Stopped', done: 'Done', needs_you: 'Waiting for you',
     replaced: 'Replaced by a later try'
   };
-  var ICON = {works: '✓', broken: '✕', untested: '?', choice: '−', person: '!',
+  var ICON = {works: '✓', broken: '✕', untested: '?', choice: '−', person: '!', try: '!', you: '✓', ai: '✓',
     done: '✓', working: '•', stopped: '•', waiting: '…', needs: '!', fixing: '•', review: '…', replaced: '−',
     needs_person: '!', approved: '✓', sent_back: '•', not_yet: '…'};
   var RESULT_WORD = {ok: 'Ok', failed: 'Failed', refused: 'Refused', noresult: 'No result', running: 'Running'};
@@ -367,8 +367,13 @@
     } else if (str(it.why, '')) {
       mid.appendChild(plain(fx(h('span', 'fs-why', it.why), 'thing-why')));
     }
+    /* Factory 5: who checked it, said plainly (Factory ran it, AI tried it like a person, You checked it) */
+    if (str(it.check_label, '') && str(it.check_label, '') !== str(it.word, '')) {
+      mid.appendChild(label(fx(h('span', 'fs-why fs-checkkind', it.check_label), 'thing-check')));
+    }
     add(row, h('span', 'fs-icon', ICON[it.kind] || '?'), mid,
         label(fx(h('span', 'fs-word', str(it.word, '')), 'thing-word')), h('span', 'fs-chev', '›'));
+    attr(box, 'data-check', str(it.check_kind, 'factory'));
     row.addEventListener('click', function () {
       st.item = st.item === it.id ? '' : it.id;
       st.itemTech = false;
@@ -696,6 +701,10 @@
       var step = fx(h('div', 'fs-step'), 'next-step');
       var body = h('div', '');
       add(body, plain(fx(h('div', 'fs-step-t', str(a.title, '')), 'next-title')));
+      if (str(a.how, '')) {
+        /* the contract's own words for what to try (Factory 5): the owner's words, shown as given */
+        body.appendChild(exempt(fx(h('div', 'fs-how', a.how), 'next-how'), 'owner-reason'));
+      }
       if (str(a.say, '')) {
         var q = fx(h('div', 'fs-quote'), 'say');
         add(q, exempt(fx(h('span', '', '“' + a.say + '”'), 'say-words'), 'say-to-claude'), copyButton(a.say));
@@ -711,6 +720,17 @@
       box.appendChild(step);
     });
     if (str(n.later, '')) box.appendChild(plain(fx(h('div', 'fs-later', n.later), 'next-later')));
+    return box;
+  }
+
+  /* ---------- Time and cost (Factory 5) ---------- */
+  function meterBox(s) {
+    var m = s.meter;
+    if (!m || typeof m !== 'object') return document.createTextNode('');
+    var box = fx(h('section', 'fs-meter'), 'meter');
+    box.appendChild(label(h('h2', '', str(m.title, 'Time and cost'))));
+    arr(m.lines).forEach(function (t) { box.appendChild(plain(fx(h('div', 'fs-meterline', t), 'meter-line'))); });
+    arr(m.roles).forEach(function (t) { box.appendChild(plain(fx(h('div', 'fs-meterrole', t), 'meter-role'))); });
     return box;
   }
 
@@ -847,7 +867,7 @@
       frag.appendChild(answerBlock(s));
       var cols = h('div', 'fs-cols');
       var side = h('div', 'fs-side');
-      add(side, nextBox(s), nowPanel(s));
+      add(side, nextBox(s), nowPanel(s), meterBox(s));
       add(cols, listBlock(s), side);
       frag.appendChild(cols);
     }

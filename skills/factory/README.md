@@ -1,8 +1,40 @@
 # Factory
 
-**Ship working software with AI, without babysitting it.**
+**Build real products quickly with AI coding agents, and prove the parts that matter.**
 
-You describe what you want. Factory writes the plan, decides up front what "done" means for every part in a way that can be checked, builds the parts with your AI models (side by side where it can), and accepts only the work that passes those checks. When something gets stuck, it asks you one clear question. Otherwise it keeps going on its own.
+You say what you want, in your own words. Factory plans it once, you approve the whole plan once, and it builds one feature at a time, so you see the first working feature early. Each goal is checked in the way that really fits it, and the board says plainly who checked it:
+
+- **Factory ran it.** Factory runs the goal's check itself, in a fresh copy of the work. An agent saying "it passes" counts for nothing. [enforced by code]
+- **AI tried it like a person.** An AI uses the running app in a hidden browser and reports what it found. The goal counts only once its run is recorded and you accept it. [enforced by code]
+- **You checked it.** Some things only you can try, for example in your own Chrome with your own login, or on your phone. You try it, then record what you saw with `factory checked <goal> --note "..."`, which only you can run, never an agent. [enforced by code]
+
+A goal is always a real journey in your words. It is never swapped for an easier thing to check, such as an export file instead of the real screen or made-up people instead of real ones; a goal Factory cannot check gets the AI or you as its checker instead. [on trust]
+
+### Build mode and strict mode
+
+| | Build mode (the default for new projects) | Strict mode |
+|---|---|---|
+| Use it for | Getting a real product working fast | Risky work: payments, other people's data, anything you sell as verified |
+| Planning | One planner pass and one review round, then building starts | Review rounds until the checklist is clear |
+| Your approval | Once, for the whole plan: `factory approve plan --note "..."` | Every contract: `factory contracts approve` |
+| What a goal needs | The goal, what you will see, the check and who runs it | Every contract field; Factory checks every goal itself |
+| Small bugs planted on purpose | None, unless you ask (`limits.breaks`) | On every goal, for the badge Caught Factory's code changes |
+| Pieces at once | One, in plan order (`limits.parallel`) | Up to three |
+| Outside reviews and research during the build | Only when you turn them on (`"outside_reviews": true`) | Automatic |
+
+You choose with `"mode": "build"` or `"mode": "strict"` in `factory.json`. `factory init` writes build mode. A project whose settings name no mode stays in strict mode, exactly as it was. [enforced by code]
+
+Both modes keep what makes the result honest: Factory runs every check itself, a goal about an AI model or an outside service uses the real one and never a fake, the sandbox and the machine safety rules stay on, and the board says exactly what happened, with a time and cost meter (time so far, agent calls, and the AI usage each role reported, or "not readable" when it could not be read).
+
+### What a build looks like (build mode)
+
+1. You say what you want, for example "Use the factory to build my notes app." Factory writes the plan once: the goals in your words, who checks each one, and the order to build them. One reviewer reads it once, and may stop it only when a goal cannot be checked at all, is not what you asked for, or is unsafe.
+2. You read the plan in plain words and approve it once: `factory approve plan --note "what you read"`.
+3. Factory builds the first feature, checks it, fixes it, and merges it. The board shows it right away.
+4. When a goal needs you, the board's "What should I do next?" says so, with the exact command, for example: "Try it: open the notes page on your phone. Then tell Factory what you saw." and `factory checked G3.1 --note "What I saw"`.
+5. Factory goes on to the next feature, one at a time. At the end you decide what to release.
+
+Everything below describes all that Factory can do. Strict mode turns all of it on; build mode keeps the parts in the table above off until you ask for them.
 
 ## Why Factory
 
@@ -178,7 +210,7 @@ Good to know:
 | Locked test | A test whose fingerprint Factory recorded. Changing it stops the piece. [enforced by code] |
 | Builder | The AI that writes the code for a piece. |
 | Checker | A separate AI that reviews the work against the goals and tries to break it. |
-| Second opinion | When a piece fails twice, an AI from another company looks at why before the next try. [enforced by code] |
+| Second opinion | In strict mode, when a piece fails twice, an AI from another company looks at why before the next try. [enforced by code] |
 | Researcher | An AI that looks up on the web how others solve a problem, before the plan is written and when a piece is stuck. It lists 2 to 4 options with their sources and recommends one. It gets only a question you approved in the plan and the goal's approved claim, never your code. |
 | Explorer | An AI that uses your app the way a person would, in a real browser, and tells you about problems nobody wrote a test for. What it finds is never a pass or a fail: each problem becomes a proposed test that you accept or leave. |
 | Record | The log of everything that happened: which AI ran, what was checked, who decided. |

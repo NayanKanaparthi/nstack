@@ -278,9 +278,12 @@ class RealHooks(object):
 
     def piece_done(self, piece, commit):
         """A piece is merged and its tests passed: start the explorer on it in the background when the settings
-        ask for it (explore.after_goals). Its findings are never a goal result."""
+        ask for it (explore.after_goals), or (Factory 5, build mode) when one of its goals is checked by the
+        explorer. Its findings are never a goal result."""
+        plan = (self.spec.get("loop_specs") or {}).get(piece) or {}
+        wanted = "explorer" in (plan.get("criteria_check") or {}).values()
         return importlib.import_module("explore").launch_after_done(self.build_dir, self.build_name, self.repo,
-                                                                    self.cfg, piece, commit)
+                                                                    self.cfg, piece, commit, force=wanted)
 
     def open_question(self, piece, question, recommend):
         """The driver's question for a piece that could not start (same gate path as other stops)."""
@@ -1151,6 +1154,18 @@ def _read_contract_kinds(repo, cfg):
             if isinstance(item.get("goal"), str) and isinstance(item.get("subject"), dict)}
 
 
+def _read_check_kinds(repo, cfg):
+    """{goal: check kind} (factory, explorer or owner; Factory 5) from the plan's CONTRACTS.json."""
+    sched = importlib.import_module("sched")
+    lib = importlib.import_module("factorylib")
+    try:
+        data = json.loads((sched._plan_dir(Path(repo), cfg) / "CONTRACTS.json").read_text(encoding="utf-8"))
+        items = [c for c in data.get("contracts") or [] if isinstance(c, dict)]
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return {item["goal"]: lib.check_kind_of(item) for item in items if isinstance(item.get("goal"), str)}
+
+
 def _read_check_files(repo, cfg):
     """{goal: [project files its check and confirmation run]}: locked with the tests (red team 3, item 6)."""
     sched = importlib.import_module("sched")
@@ -1203,6 +1218,7 @@ def build_driver_spec(build_arg, cwd):
     proofs = _read_proofs(repo)
     contract_words = _read_contract_words(repo, cfg)
     contract_kinds = _read_contract_kinds(repo, cfg)
+    check_kinds = _read_check_kinds(repo, cfg)
     check_files = _read_check_files(repo, cfg)
     explore = importlib.import_module("explore")
     for piece in pieces:
@@ -1215,6 +1231,10 @@ def build_driver_spec(build_arg, cwd):
                             "test_files": lists["test_files"], "criteria": lists["criteria"],
                             "max_rounds": fields.get("max_rounds")})
         loop_specs[piece["id"]] = {
+            # Factory 5: how each goal is checked (factory, explorer or owner) and whether outside help runs
+            "criteria_check": {c: check_kinds.get(c, "factory") for c in lists["criteria"]},
+            "outside_help": lib.outside_reviews_on(cfg), "mode": lib.factory_mode(cfg),
+            "breaks_on": lib.mode_limit(cfg, "breaks") > 0,
             "plain_name": fields.get("plain_name") or piece["id"],
             "criteria": {c: goals.get(c, c) for c in lists["criteria"]},
             "criteria_proof": {c: proofs[c] for c in lists["criteria"] if c in proofs},
@@ -1238,7 +1258,8 @@ def build_driver_spec(build_arg, cwd):
     head = _git(repo, "rev-parse", "HEAD").stdout.strip()
     spec = {"project": build.project, "build": build.id, "repo": repo, "build_dir": str(build.dir),
             "kit_dir": str(kit), "kit_commit": _kit_commit(kit), "build_commit": head,
-            "max_agents": limits.get("max_agents", 3) if isinstance(limits.get("max_agents", 3), int) else 3,
+            # Factory 5: limits.parallel (build mode 1, strict 3; strict keeps limits.max_agents)
+            "max_agents": lib.mode_limit(cfg, "parallel"), "mode": lib.factory_mode(cfg),
             "poll_s": lib.timers_of(cfg).get("poll_s", 1), "pieces": spec_pieces, "loop_specs": loop_specs,
             "existing_records": lib.raw_lines(build.dir)}
     return spec, RealHooks(spec, build, cfg), build

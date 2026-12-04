@@ -357,7 +357,7 @@
       ],
       "claims": [
         "When work keeps failing, a model from another company is brought in for a fresh diagnosis.",
-        "When a piece fails twice, an AI from another company looks at why before the next try.",
+        "In strict mode, when a piece fails twice, an AI from another company looks at why before the next try.",
         "After a check fails twice, a model from another company diagnoses the problem before the next try."
       ]
     },
@@ -368,12 +368,14 @@
       "tests": [
         "test_d_an_honest_strong_check_passes_with_both_badges_and_merges",
         "test_a_fake_test_trap_the_wrong_answer_run_exposes_a_check_that_ignores_the_reply",
-        "test_python_unittest_junit_report_decides_each_goal"
+        "test_python_unittest_junit_report_decides_each_goal",
+        "test_f5_build_mode_gate_runs_only_what_matters"
       ],
       "claims": [
         "The checks are written by a test writer from a different AI company than the builder, and Factory runs them itself.",
         "A builder saying \"everything passes\" counts for nothing.",
-        "After a round passes the piece's own check, Factory runs each goal's contract itself (normal runs, its own breaks, wrong and missing service replies, a harmless change) and approves and merges the piece only when the locked check of every goal passed or the goal was waived."
+        "After a round passes the piece's own check, Factory runs each goal's contract itself (normal runs, its own breaks, wrong and missing service replies, a harmless change) and approves and merges the piece only when the locked check of every goal passed or the goal was waived.",
+        "An agent saying \"it passes\" counts for nothing."
       ]
     },
     {
@@ -585,7 +587,7 @@
         "test_S5_18_a_stuck_goal_without_an_approved_contract_sends_nothing"
       ],
       "claims": [
-        "When a goal fails twice, the engine first runs the researcher with a fixed question built from that goal's approved claim (never the failure, test output, code or paths), then hands the quoted notes, not the web pages, to the outside diagnosis and to the next builder round.",
+        "In strict mode (in build mode only with `\"outside_reviews\": true`), when a goal fails twice, the engine first runs the researcher with a fixed question built from that goal's approved claim (never the failure, test output, code or paths), then hands the quoted notes, not the web pages, to the outside diagnosis and to the next builder round.",
         "When a goal fails twice in the build, the engine sends only a fixed question built from that goal's approved claim, never the failure, test output, code or paths, and nothing when the goal has no approved contract."
       ]
     },
@@ -1725,7 +1727,7 @@
         "test_a_weak_test_is_strengthened_by_the_test_writer_relocked_on_the_record_and_the_goal_passes"
       ],
       "claims": [
-        "The test writer is told up front that Factory plants small bugs in the goal's files and rejects tests that miss them, and is asked for exact values and behaviour, the negative and edge cases the contract names, no mock or fake of the thing the goal is about, and, for a goal about a web page, the real page driven in a headless browser."
+        "In strict mode (and in build mode when the owner allows breaks), the test writer is told up front that Factory plants small bugs in the goal's files and rejects tests that miss them, and is asked for exact values and behaviour, the negative and edge cases the contract names, no mock or fake of the thing the goal is about, and, for a goal about a web page, the real page driven in a headless browser."
       ]
     },
     {
@@ -2215,6 +2217,149 @@
         "The same bytes are kept in the run's sealed evidence as `gateway-record.jsonl`, and the sealed manifest holds their SHA-256 (`gateway_record.sha256`), their number of lines and the lines themselves (`gateway_lines`).",
         "The last step's own JUnit report (written to its own `FACTORY_RESULTS`) counts with the check's: a failed test in it fails the run, and a report it could not write makes the run \"Couldn't tell\".",
         "After Factory stops the app, the contract's last step reads that run's record from a sealed copy that the app, other runs and agents cannot read or change, so an app that kept a made-up copy for the check is caught."
+      ]
+    },
+    {
+      "id": "f5-mode-default",
+      "status": "enforced",
+      "text": "Factory 5: a project whose factory.json names no mode, or names strict, runs exactly as before (strict mode); factory init and factory.example.json write build mode.",
+      "tests": [
+        "test_f5_no_mode_is_strict_and_init_and_example_are_build",
+        "test_f5_mode_limits",
+        "test_f5_strict_gate_plans_breaks_and_a_control_as_before",
+        "test_f5_strict_merge_guard_and_counts_refuse_a_waiting_result",
+        "test_f5_strict_refuses_the_same_plan"
+      ],
+      "claims": [
+        "A project whose settings name no mode stays in strict mode, exactly as it was.",
+        "A project with `\"mode\": \"strict\"`, or with no mode at all, runs the full process of sections 1 to 9 exactly as before."
+      ]
+    },
+    {
+      "id": "f5-explorer-accept",
+      "status": "enforced",
+      "text": "Factory 5: a goal checked by the AI explorer counts only once the explorer's run is recorded on the sealed record and the owner accepts it with factory checked; the board then says AI tried it like a person, never Factory ran it.",
+      "tests": [
+        "test_f5_three_check_kinds_and_their_labels"
+      ],
+      "claims": [
+        "The goal counts only once its run is recorded and you accept it."
+      ]
+    },
+    {
+      "id": "f5-owner-checked",
+      "status": "enforced",
+      "text": "Factory 5: factory checked is owner only, with the same refusals as approve (an agent's environment or program, the driver, an open agent call), refuses a goal Factory checks itself and a goal not built yet, and the board shows the owner's check as You checked it, never as Factory ran it.",
+      "tests": [
+        "test_f5_checked_is_owner_only_and_never_for_a_factory_goal",
+        "test_f5_three_check_kinds_and_their_labels",
+        "test_f5_a_check_for_an_older_contract_does_not_count"
+      ],
+      "claims": [
+        "You try it, then record what you saw with `factory checked <goal> --note \"...\"`, which only you can run, never an agent.",
+        "`factory checked` refuses an agent, the driver and an open agent call like approve does, and refuses a goal Factory checks itself, so it is never shown as Factory ran it."
+      ]
+    },
+    {
+      "id": "f5-real-journeys",
+      "status": "on trust",
+      "text": "In build mode every goal is a real product journey in the owner's words and is never replaced by an easier thing to check; a goal Factory cannot check gets the check kind owner or explorer. The planner's prompt and this skill say so; no code can tell a stand-in from the real journey.",
+      "tests": [],
+      "claims": [
+        "It is never swapped for an easier thing to check, such as an export file instead of the real screen or made-up people instead of real ones; a goal Factory cannot check gets the AI or you as its checker instead.",
+        "A goal Factory cannot check keeps the owner's words and gets `check_kind` `\"owner\"` or `\"explorer\"`."
+      ]
+    },
+    {
+      "id": "f5-build-essentials",
+      "status": "enforced",
+      "text": "Factory 5: in build mode a contract needs only the goal, the claim, the check kind, what the owner will see (expect.must) and the check for its kind; check_dir and the rest are optional, and a contract without the essentials is refused.",
+      "tests": [
+        "test_f5_build_plan_with_an_owner_goal_and_no_check_dir_is_accepted",
+        "test_f5_build_plan_still_needs_the_essentials"
+      ],
+      "claims": [
+        "`goal`, `claim`, `check_kind`, `expect.must` (what the owner will see) and the check: `action.check_cmd` (factory), `subject.start_cmd` with `subject.ready` (explorer), or `action.how` (owner); `check_dir` and every other field stay optional, and `factory contracts check` refuses a contract without the essentials."
+      ]
+    },
+    {
+      "id": "f5-one-planner-pass",
+      "status": "on trust",
+      "text": "In build mode the orchestrator runs the planner once, with the planner's prompt from templates/planner-prompt.md and the owner's request word for word. The kit counts the review rounds, not the planner passes.",
+      "tests": [],
+      "claims": [
+        "Send the planner `templates/planner-prompt.md` with the owner's request word for word, once."
+      ]
+    },
+    {
+      "id": "f5-plan-rounds",
+      "status": "enforced",
+      "text": "Factory 5: in build mode factory contracts review refuses a review round beyond limits.plan_rounds (default 2: one planner pass and one review), sends nothing and points the owner to factory approve plan.",
+      "tests": [
+        "test_f5_plan_review_stops_after_the_round_limit",
+        "test_f5_the_build_review_prompt_names_only_three_blocking_reasons"
+      ],
+      "claims": [
+        "`factory contracts review` refuses a review round beyond `limits.plan_rounds`."
+      ]
+    },
+    {
+      "id": "f5-review-blockers",
+      "status": "on trust",
+      "text": "In build mode the plan reviewer blocks only when a goal cannot be checked at all, is not what the owner asked for, or is unsafe. Its prompt says so; the kit cannot make a model follow it.",
+      "tests": [],
+      "claims": [
+        "The reviewer may block only when a goal cannot be checked at all, is not what the owner asked for, or is unsafe; \"a dishonest build could...\" is not a blocking reason in build mode."
+      ]
+    },
+    {
+      "id": "f5-approve-plan",
+      "status": "enforced",
+      "text": "Factory 5: factory approve plan approves every contract of the plan as it is now, owner only, with the same refusals as factory contracts approve, and is refused in strict mode.",
+      "tests": [
+        "test_f5_approve_plan_is_owner_only",
+        "test_f5_approve_plan_is_refused_in_strict_mode"
+      ],
+      "claims": [
+        "The owner runs `factory approve plan --note \"...\"` (with `--call-limit N` when a contract uses an outside service): it approves every contract as it is now, with the same refusals as `factory contracts approve`, and is refused in strict mode."
+      ]
+    },
+    {
+      "id": "f5-one-at-a-time",
+      "status": "enforced",
+      "text": "Factory 5: in build mode the driver runs one piece at a time, in plan order (limits.parallel, default 1); strict mode keeps three side by side (or limits.max_agents).",
+      "tests": [
+        "test_f5_parallel_is_one_in_build_mode_and_three_in_strict",
+        "test_f5_the_driver_starts_one_ready_piece_in_plan_order"
+      ],
+      "claims": [
+        "`factory drive` runs one piece at a time, in plan order (`limits.parallel`, default 1)."
+      ]
+    },
+    {
+      "id": "f5-no-breaks-no-outside",
+      "status": "enforced",
+      "text": "Factory 5: in build mode Factory plants no breaks and makes no harmless change unless limits.breaks is above 0, and runs no outside diagnosis or research during the build unless outside_reviews is true; strict mode is unchanged.",
+      "tests": [
+        "test_f5_build_mode_gate_runs_only_what_matters",
+        "test_f5_strict_gate_plans_breaks_and_a_control_as_before",
+        "test_f5_parallel_is_one_in_build_mode_and_three_in_strict",
+        "test_f5_mode_limits"
+      ],
+      "claims": [
+        "Factory plants no small bugs and makes no harmless change unless the owner sets `limits.breaks` above 0, and runs no outside diagnosis or research during the build unless the owner sets `\"outside_reviews\": true`."
+      ]
+    },
+    {
+      "id": "f5-meter",
+      "status": "enforced",
+      "text": "Factory 5: the board and factory status show the build's time so far, the agent calls, the tokens in and out per role where the runner reported them (Claude stream-json, Codex usage) or not readable, and the real calls to outside services the gateway recorded.",
+      "tests": [
+        "test_f5_the_meter_counts_calls_tokens_and_service_calls_and_says_not_readable",
+        "test_f5_tokens_are_read_from_claude_and_codex_events"
+      ],
+      "claims": [
+        "`factory status` and the board show the build's time so far, the agent calls, and the tokens in and out per role where the runner reported them (Claude's stream-json, Codex's usage events), \"not readable\" where it did not, and the real calls to outside services the gateway recorded."
       ]
     }
   ]

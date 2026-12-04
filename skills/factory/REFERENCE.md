@@ -21,6 +21,40 @@ Rule labels. Every rule the docs state is marked `[enforced by code]` (the rule 
 
 Project specifics (tests, eval metrics, optional rules file) live in a settings file, not in the kit; release commands live in your machine settings file (see "The sandbox (macOS)").
 
+## Build mode and strict mode (Factory 5)
+
+Factory 5 adds a setting, `mode`, in `factory.json`. `"build"` (written by `factory init` and in `factory.example.json`) means build first and prove what matters. `"strict"` is everything this page describes, exactly as before Factory 5. A settings file with no `mode` is strict, so a project made before Factory 5 does not change.
+
+| Setting | Build mode | Strict mode |
+|---|---|---|
+| `limits.breaks` | 0: no small bugs planted and no harmless change, so no badge Caught Factory's code changes. Set it above 0 to ask for them. | 8 breaks per goal, as before |
+| `limits.parallel` | 1: one piece at a time, in plan order | 3, or `limits.max_agents` when set, as before |
+| `limits.plan_rounds` | 2: one planner pass and one review round; `factory contracts review` refuses a later round | not used |
+| `outside_reviews` | false: no outside diagnosis when a goal fails twice, no researcher call during the build | always on, as before |
+| Approval | `factory approve plan --note "..."`: the whole plan once | `factory contracts approve`, as before |
+| Contracts | the essentials only (below); `check_dir` and the rest optional | every field |
+| Plan reviewer | from any model company (the one review round is part of planning) | from a model company other than the maker's, as before |
+
+What both modes keep: Factory runs every check itself and an agent's word counts for nothing; a goal about an AI model or an outside service uses the real one through the gateway (fingerprints and the sealed record work as before, whenever a contract names a service); the sandbox and the machine safety rules; the honest board.
+
+**The three check kinds.** Each build-mode contract names `check_kind`:
+
+- `"factory"`: Factory runs `action.check_cmd` itself, like every strict check. Board label: **Factory ran it**.
+- `"explorer"`: after the piece merges, Factory starts the explorer on it (even when `explorer.after_goals` is false; it needs the `explorer` role). Its findings never pass or fail on their own. The goal counts once the explorer's run is on the sealed record and the owner accepts it with `factory checked <goal> --note "what I read"`. Board label: **AI tried it like a person**.
+- `"owner"`: the owner checks it in real life, for example in their own Chrome with their own login, and records it with `factory checked <goal> --note "what I saw"`. Board label: **You checked it**. It is never shown as Factory ran it.
+
+Strict mode refuses any check kind but `factory`.
+
+**A build-mode contract** needs `goal`, `claim` (the goal in the owner's words), `check_kind`, `expect.must` (what the owner will see) and the check: `action.check_cmd` for factory, `subject.start_cmd` and `subject.ready` for explorer, `action.how` (what to do, in the owner's words) for owner. Any other field it gives is checked as in strict mode. `templates/CONTRACTS.build.json` shows one goal of each kind, and `templates/planner-prompt.md` is the planner's prompt.
+
+**Commands (owner only).** `factory approve plan --note "..." [--call-limit N] [--plan folder] [--build project/id]` approves every contract as it is now; a contract changed later stops its piece until the plan is approved again. `factory checked <goal> --note "..." [--plan folder] [--build project/id]` records the owner's check (owner goals) or the owner's yes to the explorer's recorded run (explorer goals) as a sealed `owner_check` line. Both refuse a command started by an agent (its environment markers or an agent program above it), while the build's driver or an agent call runs, and without `--note`. `checked` also refuses a goal Factory checks itself, a goal whose piece is not built yet, and a contract changed since its piece was built; an owner check counts only for the contract approved now.
+
+**Merging.** A piece merges when the goals Factory checks itself pass. Its owner and explorer goals get a sealed `goal_result` line `waiting` (with `mode: build` and the tested tree), which the merge guard and `factory check` accept for exactly the tested files; the board shows them as Waiting for you until the owner records them. In the piece's own check, a goal checked by the owner or the explorer fails only when a test that names it fails.
+
+**What should I do next.** After a piece merges, the board's first steps are the goals that wait for the owner: "Try it: ..." with the contract's own words and the exact `factory checked` command, or "Read what the AI found ..." for an explorer goal whose run is recorded.
+
+**Time and cost.** `factory status` (the METER line) and the board's Time and cost box show the build's time so far, the number of agent calls, the tokens in and out per role where the runner reported them (Claude's stream-json result event, with cached input counted as input; Codex's `turn.completed` usage), "not readable" for a call whose output carried no usage (a text-only call, another program), and the real calls to each outside service from the gateway's own record. Each agent call's closing line holds its `tokens` (`{"in", "out", ...}` or `{"readable": false}`).
+
 ## What ships in this release: the engine
 
 Until now the kit only logged what the orchestrator did. This release adds an engine that runs the plan itself. Everything in this list was built piece by piece, checked by a separate model, merged, and the full test suite was green. The label on each line says how it is kept; the tests that check each one are listed under "Rules the engine enforces" in Known limits.
@@ -29,7 +63,7 @@ Until now the kit only logged what the orchestrator did. This release adds an en
 - **Each piece gets its own copy** of the project, and may change only the files the plan gives it. A change outside them sends the round back.
 - **The kit judges first.** The pass tests run before any checker is asked. A round that misses a test goes straight back to the builder with the failing lines. A checker's "approved" counts only when every criterion is marked passed. [enforced by code]
 - **Stop rules.** A piece stops at its round limit, its time limit, after two rounds with no progress, when the checker gives no readable answer, or when outside help is needed and cannot start. Then the driver asks you one plain question. You can allow more rounds, stop the piece, or change a criterion.
-- **Tests first, then locked.** For a piece with a test writer, the tests are written before the builder starts, and the kit records a fingerprint of each test file. If a locked test changes, the piece stops before any agent runs. [enforced by code] The test writer is told up front that Factory plants small bugs in the goal's files and rejects tests that miss them, and is asked for exact values and behaviour, the negative and edge cases the contract names, no mock or fake of the thing the goal is about, and, for a goal about a web page, the real page driven in a headless browser. [enforced by code]
+- **Tests first, then locked.** For a piece with a test writer, the tests are written before the builder starts, and the kit records a fingerprint of each test file. If a locked test changes, the piece stops before any agent runs. [enforced by code] In strict mode (and in build mode when the owner allows breaks), the test writer is told up front that Factory plants small bugs in the goal's files and rejects tests that miss them, and is asked for exact values and behaviour, the negative and edge cases the contract names, no mock or fake of the thing the goal is about, and, for a goal about a web page, the real page driven in a headless browser. [enforced by code]
 - **Merge only after the project's tests pass.** Approved work is merged by the kit, the fast tests run again, and a failure sends the piece back and holds the pieces that wait on it. [enforced by code]
 - **Survives restarts.** Start the driver again after a crash or a stop: rounds that already have a verdict do not run twice, and a call whose process is gone is closed as stopped. `factory.py stop --driver` stops it on purpose.
 - **Models picked by role.** `factory.py run --role <role>` builds the launch from your settings. The kit picks the most capable model that answers a short test, outside checks stay with another company than the builder, and a builder that failed twice moves up one level. A typed model is refused; a different one needs `--override-model` and a written reason. [enforced by code]
@@ -84,7 +118,7 @@ The release gate stays yours: no release step runs until you have said yes for t
 
 ## Commands
 
-`init`, `new`, `phase`, `log`, `run`, `step`, `wait`, `gate`, `check`, `status`, `dashboard`, `finish`, `preflight`, `trace-report`, `report-card`, `plain` and `eval` (`eval run`, `eval show`, `eval diagnose`, `eval improve`).
+`init`, `new`, `phase`, `log`, `run`, `step`, `wait`, `gate`, `check`, `status`, `dashboard`, `finish`, `preflight`, `trace-report`, `report-card`, `plain`, `eval` (`eval run`, `eval show`, `eval diagnose`, `eval improve`), and for build mode `approve plan` and `checked` (owner only; see "Build mode and strict mode").
 
 `log end`, `log event`, `run` and `step` take `--plain` (a one to three sentence summary in plain words), `--stop-reason` (`on_purpose`, `usage_limit`, `stuck`, `error`), and `--next-step`; `run` also takes `--plain-file` and `--group`. `step` also takes `--owner-unsandboxed`, which every release step (`release.preflight.*`, `release.steps.*`, `release.smoke.*`) needs and every other step refuses: release steps run outside Factory's sandbox, with your keys and network, and are never evidence. `factory plain` writes summaries for steps that have none (`--dry-run`, `--limit`, `--timeout`, `--fallback-only`). `factory new --from-graph` writes `plan.json` from the graph's `stages:` block, and `--stop-plain "GATE B=Release decision"` names a deadline in plain words. `gate open --node <piece>` ties a question to a piece.
 
@@ -637,6 +671,7 @@ Keeping what was there (issue 27). A merge that deletes or replaces a file that 
    - On the engine path the driver locks the tests itself. On a build run by hand the orchestrator must run `factory lock add`; nothing makes it do so, and a test that was never locked is not checked. A locked file is compared with its fingerprint only when a command that checks locks runs (the tests, a checker launch, a gate, `factory check`, `factory conform`); an edit in between is caught at the next one, not when it is made. `factory lock change` checks that the planner and test writer calls are sealed lines on a record with no changed, removed or hand-typed line, in the right order, not what they said.
    - The goals board is built ahead of the engine that writes `goal_result` lines; it reads the shape described under "Goal results on the board". A service's request id shows that a call happened, not that the reply was used. Factory's own wrong reply is a simulation of a bad answer, not a real fault of the service. The board shows the runs of the latest result only (earlier runs are counted).
    - The dashboard test for the default port fails when that port is busy, and a few older tests can fail under heavy machine load. Run them again on a quiet machine.
+   - Build mode (Factory 5): what an owner check says is the owner's own word, recorded as given; Factory cannot see the owner's browser. `factory checked` is refused while the driver runs, like approve, so the owner records a check when the driver has stopped (the board shows the goal as Waiting for you until then). An explorer goal counts on the owner's yes to a recorded run whatever the run found, so read its findings first. The meter counts only what the runners print: a text-only call shows "not readable", and money is not shown, since neither runner reports a price Factory can check.
 
 ### Rules the code enforces
 
@@ -697,6 +732,9 @@ These rules are instructions to the agents. No code stops an agent that breaks t
 28. A contract's `action.check_files` and `evidence.confirm_files` list every project file its commands run. Factory cannot tell whether the list is complete; a file left off it is not locked. Every check must use `action.check_dir`, which locks the whole check folder, and with the sandbox on the check cannot read the files its piece owns outside `subject.files`. Code a check loads at run time from the system, the language runtime, the dependency folders or files no piece owns is not locked, and Factory cannot see what it does. A package manager that links files from its store (pnpm does by default) cannot install for a contract run, since a file with two names stops the run; set it to copy files (pnpm: `package-import-method=copy`).
 29. The designer searches the reference library with general words only and never sends the project's own names, text or data there. Factory records every query it sent, but cannot stop a model from putting project words in one.
 30. The design reviewer is from another company than the builder when the settings list one; Factory only notes on the record when it is not.
+31. In build mode every goal is a real product journey in the owner's words and is never replaced by an easier thing to check; a goal Factory cannot check gets the check kind owner or explorer. The planner's prompt and this skill say so; no code can tell a stand-in from the real journey.
+32. In build mode the orchestrator runs the planner once, with the planner's prompt from templates/planner-prompt.md and the owner's request word for word. The kit counts the review rounds, not the planner passes.
+33. In build mode the plan reviewer blocks only when a goal cannot be checked at all, is not what the owner asked for, or is unsafe. Its prompt says so; the kit cannot make a model follow it.
 
 ### Rules the engine enforces
 

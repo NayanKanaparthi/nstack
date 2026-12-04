@@ -1473,6 +1473,78 @@ async function lookCases(browser, temp) {
   });
 }
 
+/* ---------- Factory 5, build mode: who checked each goal, what waits for the owner, and the time and cost ---------- */
+async function buildModeCases(browser, temp) {
+  const home = path.join(temp, 'build-home');
+  const made = runSync('/usr/bin/python3', ['-I', OLDER_FIXTURE, home, 'build'], {FACTORY_OSASCRIPT_BIN: '/usr/bin/true'}, 180000);
+  if (made.status !== 0) fail(`build mode fixture generation failed: ${made.stdout}${made.stderr}`);
+  const now = new Date(Date.now() + 5 * 60000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const open = (suffix) => openState(browser, home, 'build-mode', {seen: true, now, path: suffix});
+
+  await test('T-DB-130', async () => {
+    const state = await open('/?build=shop/build-mode'); await settleData(state.page);
+    equal(await state.page.locator('[data-fx=build-word]').innerText(), 'Needs you');
+    equal(await answerOf(state.page), '1 of 3 things you asked for work. 1 waits for you to try it. 1 the AI tried like a person.');
+    equal(await headlineAgreesWithWord(state.page), 'Needs you');
+    // one goal of each kind, each saying plainly who checked it; never "Factory ran it" for a goal Factory did not run
+    equal(await state.page.locator('[data-fx=thing]').evaluateAll((nodes) => nodes.map((n) => [n.getAttribute('data-thing'),
+      n.getAttribute('data-kind'), n.getAttribute('data-check'), n.querySelector('[data-fx=thing-word]').textContent])),
+      [['G1.2', 'try', 'owner', 'Waiting for you to try it'], ['G1.3', 'ai', 'explorer', 'AI tried it like a person'],
+       ['G1.1', 'works', 'factory', 'Works']]);
+    equal(await state.page.locator('[data-fx=thing][data-thing="G1.1"] [data-fx=thing-check]').innerText(), 'Factory ran it');
+    equal(await state.page.locator('[data-fx=thing][data-thing="G1.2"] [data-fx=thing-check]').count(), 0);
+    equal(await state.page.locator('[data-fx=thing][data-thing="G1.3"] [data-fx=thing-check]').count(), 0);
+    equal(await state.page.locator('[data-fx=thing][data-thing="G1.2"] [data-fx=thing-why]').innerText(),
+      'Factory built this but cannot check it itself. Try it, then tell Factory what you saw.');
+    equal(await state.page.locator('[data-fx=thing][data-thing="G1.3"] [data-fx=owner-words]').innerText(),
+      'I read its run: it added three items, each showed its count.');
+    const ran = await state.page.locator('[data-fx=thing]').evaluateAll((nodes) => nodes.filter((n) => n.getAttribute('data-check') !== 'factory')
+      .map((n) => n.textContent).join(' '));
+    check(!/Factory ran it/.test(ran), 'a goal Factory did not run says Factory ran it');
+    // What should I do next: try it yourself, with the command only the owner runs
+    equal(await state.page.locator('[data-fx=next-title]').allInnerTexts(),
+      ['Try it: the list looks right on your own phone. Then tell Factory what you saw.']);
+    equal(await state.page.locator('[data-fx=next-how]').innerText(), 'Open the list on your phone and add two items');
+    equal(await state.page.locator('[data-fx=next-how]').getAttribute('data-exempt-kind'), 'owner-reason');
+    equal(await state.page.locator('[data-fx=next-step] [data-fx=command-words]').allInnerTexts(), ['factory checked G1.2 --note "What I saw"']);
+    // the time and cost box: real counts, and "not readable" where the agent's numbers could not be read
+    equal(await state.page.locator('[data-fx=meter] h2').innerText(), 'Time and cost');
+    const meter = await state.page.locator('[data-fx=meter-line]').allInnerTexts();
+    equal(meter.slice(1), ['Agent calls: 2.', 'AI usage so far: 12,400 pieces of text in, 1,800 out; some calls were not readable.',
+      'Calls to outside services: none.']);
+    check(/^Time so far: /.test(meter[0]), `time line: ${meter[0]}`);
+    equal(await state.page.locator('[data-fx=meter-role]').allInnerTexts(),
+      ['The builder: 1 call, 12,400 pieces of text in, 1,800 out.', 'The checker: 1 call, not readable.']);
+    // Level 2 of the owner goal says who checks it
+    await state.page.locator('[data-fx=thing][data-thing="G1.2"] [data-fx=thing-row]').click();
+    equal(await state.page.locator('[data-fx=thing][data-thing="G1.2"] [data-fx=fact]').allInnerTexts(),
+      ['Factory cannot check this one itself, so you check it in real life.',
+       'Factory built it. Nothing counts this as working until you say what you saw.']);
+    equal(await unmarkedText(state.page), [], 'unmarked text');
+    for (const line of await levelOneTwoStrings(state.page)) check(!LEVEL3_WORDS.test(line), `Level 3 word on the first screen: ${line}`);
+    const dump = [];
+    await collectMarked(state.page, 'build-mode', dump, 'shop/build-mode');
+    const file = path.join(EVIDENCE, 'dashboard-text-build-mode.json');
+    fs.writeFileSync(file, `${JSON.stringify(dump, null, 2)}\n`);
+    const checker = [
+      'import importlib.util, json, sys',
+      'spec = importlib.util.spec_from_file_location("fl", sys.argv[1]); lib = importlib.util.module_from_spec(spec); spec.loader.exec_module(lib)',
+      'bad = []',
+      'for item in json.load(open(sys.argv[2])):',
+      '    found = (lib.plain_check if item["kind"] == "plain" else lib.plain_label_check)(item["text"])',
+      '    if found: bad.append([item, found])',
+      'print(json.dumps(bad))'].join('\n');
+    const result = runSync('/usr/bin/python3', ['-I', '-c', checker, FACTORYLIB, file], {PYTHONDONTWRITEBYTECODE: '1'}, 60000);
+    equal(result.status, 0, result.stderr);
+    equal(JSON.parse(result.stdout), [], 'strings that fail the plain-words check');
+    dump.forEach((item) => check(!/\u2014/.test(item.text), `bad word in ${item.text}`));
+    await settleMotion(state.page);
+    await state.page.screenshot({path: shot('T-DB-130-build-mode.png'), fullPage: true});
+    await finishGuards(state);
+    await cleanupState(state);
+  });
+}
+
 /* ---------- the build list grouped under each project (display only) ---------- */
 async function projectCases(browser, temp) {
   const home = path.join(temp, 'projects-home');
@@ -1569,6 +1641,7 @@ async function main() {
     await honestCases(browser, temp);
     await lookCases(browser, temp);
     await projectCases(browser, temp);
+    await buildModeCases(browser, temp);
   } finally {
     for (const server of Array.from(liveServers)) await stopServer(server);
     await browser.close();

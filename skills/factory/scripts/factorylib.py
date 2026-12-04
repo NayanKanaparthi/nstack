@@ -1904,6 +1904,8 @@ def append(build_dir, fields, messages=None):
 # ---------------------------------------------------------------------------
 
 PROJECT_ONLY_KEYS = ("project", "constitution", "plan_dir", "tier_default", "tests", "evals")
+# Factory 5: how much proof a build asks for (factory_mode below). Only the project file sets it.
+PROJECT_ONLY_KEYS += ("mode", "outside_reviews")
 KNOWN_KEYS = PROJECT_ONLY_KEYS + ("roles", "vendors", "runners", "public_roots", "notify", "timers",
                                   "private_safe_prefixes", "probe_model", "private_patterns_file",
                                   "preflight", "plain_words_ok")
@@ -1925,6 +1927,59 @@ RELEASE_IN_PROJECT_WARNING = (
     'factory.json: "release" was ignored. Release commands run outside Factory\'s sandbox with your own keys, so '
     'Factory reads them only from your machine settings file (%s), under the project folder\'s path. A project '
     'file anyone working on the project could change never defines them.')
+
+# ---------------------------------------------------------------------------
+# Factory 5: the mode (build first, prove what matters) and the three check kinds
+# ---------------------------------------------------------------------------
+# "build": one owner approval of the whole plan, short contracts, no planted breaks unless the owner asks, one piece
+# at a time, planning stops after limits.plan_rounds, no automatic outside reviews. "strict": everything as before
+# Factory 5 (contracts approved one by one, breaks on every goal, three pieces side by side). A settings file with
+# no "mode" is strict, so a project made before Factory 5 keeps exactly what it had; `factory init` and
+# factory.example.json write "build".
+MODES = ("build", "strict")
+MODE_DEFAULTS = {"build": {"breaks": 0, "parallel": 1, "plan_rounds": 2},
+                 "strict": {"breaks": 8, "parallel": 3, "plan_rounds": None}}
+# How a goal is checked. "factory": Factory runs the check itself. "explorer": the explorer AI uses the running app
+# like a person; its run is recorded and the owner accepts it. "owner": the owner checks it in real life and records
+# what was seen with `factory checked`. Only "factory" is allowed in strict mode.
+CHECK_KINDS = ("factory", "explorer", "owner")
+CHECK_LABELS = {"factory": "Factory ran it", "explorer": "AI tried it like a person", "owner": "You checked it"}
+OWNER_CHECK_KIND = "owner_check"
+
+
+def factory_mode(cfg):
+    """"build" or "strict" for these settings. Anything but "build" is strict (fail closed)."""
+    return "build" if isinstance(cfg, dict) and cfg.get("mode") == "build" else "strict"
+
+
+def is_build_mode(cfg):
+    return factory_mode(cfg) == "build"
+
+
+def mode_limit(cfg, name):
+    """limits.<name> (breaks, parallel, plan_rounds) with the mode's default. In strict mode, parallel keeps the older
+    limits.max_agents setting when limits.parallel is not set, so a strict build runs exactly as before."""
+    mode = factory_mode(cfg)
+    limits = cfg.get("limits") if isinstance(cfg, dict) and isinstance(cfg.get("limits"), dict) else {}
+    value = limits.get(name)
+    if name == "parallel" and value is None and mode == "strict":
+        value = limits.get("max_agents", 3)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= (0 if name == "breaks" else 1):
+        return value
+    return MODE_DEFAULTS[mode][name] if name != "parallel" or mode == "build" else 3
+
+
+def outside_reviews_on(cfg):
+    """True when automatic outside help runs: always in strict mode; in build mode only when the owner sets
+    "outside_reviews": true (the stuck diagnosis by another company and research during the build)."""
+    return not is_build_mode(cfg) or (isinstance(cfg, dict) and cfg.get("outside_reviews") is True)
+
+
+def check_kind_of(contract):
+    """The contract's check kind: "factory" (the default), "explorer" or "owner"."""
+    value = contract.get("check_kind") if isinstance(contract, dict) else None
+    return value if value in CHECK_KINDS else "factory"
+
 
 DEFAULT_TIMERS = {
     "wake_s": 480, "quiet_s": 600, "stale_s": 1800, "node_timebox_s": 2400,
@@ -2135,6 +2190,19 @@ def _check_layer(raw, label, is_project, base_dir, effective_notify):
     if is_project:
         for key in _machine_only_keys(raw):
             bad('"%s" belongs in the machine settings file, not in the project' % key)
+        if "mode" in raw and raw["mode"] not in MODES:
+            bad('"mode" must be "build" (build first, prove what matters) or "strict" (every guarantee), not %s'
+                % json.dumps(raw["mode"]))
+        if "outside_reviews" in raw and not isinstance(raw["outside_reviews"], bool):
+            bad('"outside_reviews" must be true or false')
+        limits = raw.get("limits")
+        if isinstance(limits, dict):
+            for key in ("breaks", "parallel", "plan_rounds"):
+                value = limits.get(key)
+                if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 0
+                                          or (key != "breaks" and value < 1)):
+                    bad('"limits.%s" must be a whole number%s' % (key, " (0 or more)" if key == "breaks"
+                                                                  else ", 1 or more"))
 
     defined_runners = tuple(
         name for name, entry in (raw.get("runners") if isinstance(raw.get("runners"), dict) else {}).items()
@@ -2426,6 +2494,8 @@ def _check_outside_roles(cfg):
         return
     maker_family = model_family(maker.get("runner"), maker.get("model"))
     for role in OUTSIDE_ROLES:
+        # Factory 5: in build mode the one plan review round may come from any company (still a named one)
+        any_company = role == "plan-reviewer" and is_build_mode(cfg)
         entry = roles.get(role)
         if not isinstance(entry, dict):
             continue
@@ -2442,7 +2512,7 @@ def _check_outside_roles(cfg):
             if family == "unknown":
                 raise ConfigError('factory: "%s" names %s, and the kit cannot tell which company made it. '
                                   'Name the model.' % (key, named))
-            if family == maker_family:
+            if family == maker_family and not any_company:
                 raise ConfigError('factory: "%s" names %s, from the same company as the maker (%s). '
                                   'This role must come from another company. Use another model or remove it.'
                                   % (key, named, maker_family))
@@ -4371,7 +4441,15 @@ GOAL_RESULT_LABELS = {
     "not_checked": "Not checked for real",
     "undecided": "No result yet",
     "not_yet": "Not checked yet",
+    # Factory 5: goals Factory does not check itself (check kinds "owner" and "explorer")
+    "waiting": "Waiting for you",
+    "checked": "Checked",
 }
+# What each check kind means, before and after it happened (Factory 5). The done label is the one the owner sees
+# on the goal; it is never "Factory ran it" for a goal Factory did not run.
+CHECK_HOW = {"factory": "Factory runs the check itself.",
+             "explorer": "The AI tries it like a person, then you accept its run.",
+             "owner": "You check it yourself, in real life."}
 # Red team 5, O-H1: Factory does not read the contract's expect and judge words; the goal's locked check
 # is the authority. The pass is named for what Factory saw, and this is its tooltip and word guide entry.
 PASS_TIP = ("Factory ran the goal's locked check itself and it reported the expected results in every run. "
@@ -4382,6 +4460,7 @@ _RESULT_ALIASES = {
     "failed": "failed", "fail": "failed",
     "couldnt_tell": "couldnt_tell", "could_not_tell": "couldnt_tell",
     "not_checked": "not_checked", "not_checked_for_real": "not_checked", "waived": "not_checked",
+    "waiting": "waiting", "checked": "checked",
 }
 REVIEW_WORDS = {"person": "a person", "security": "a security review", "accessibility": "an accessibility review",
                 "performance": "a performance review"}
@@ -4932,7 +5011,7 @@ def _breaks_enough(caught, valid):
     return caught >= int(-(-(BREAKS_MIN_RATIO * valid - 1e-9) // 1))
 
 
-def _pass_gaps(views, contract, faults, services):
+def _pass_gaps(views, contract, faults, services, need_control=True):
     """What a claimed pass lacks in its sealed runs, in plain words (an empty list when it adds up).
 
     Every normal run passed; every fault run the contract asks for is there and did what it asks, with the
@@ -4947,7 +5026,7 @@ def _pass_gaps(views, contract, faults, services):
         gaps.append("not every normal run passed")
     if any(not v["evidence_ok"] for v in views):
         gaps.append("a run has no sealed evidence")
-    if not any(v["mode"] == "unrelated" and v["outcome"] == "pass" for v in views):
+    if need_control and not any(v["mode"] == "unrelated" and v["outcome"] == "pass" for v in views):
         gaps.append("there is no passing run with a harmless change")
     if faults.get("code_break") == "fail":
         breaks = [v for v in views if v["mode"] == "code_break"]
@@ -4998,7 +5077,7 @@ def _stale_gap(round_runs, decision, current_hash, current_known):
 
 
 def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, waiver, build_dir, key, now_e,
-               notes, current_hash=None, current_known=True):
+               notes, current_hash=None, current_known=True, owner_checks=None, explorer_runs=None):
     """One goal as the board shows it. `notes` collects (kind, plain sentence) for what does not add up.
 
     `current_hash` is the fingerprint of the goal's contract in the plan file now (None when the goal is not
@@ -5049,7 +5128,11 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
         reasons.append("the recorded result does not match the recorded runs")
     elif result == "passed":
         # the board does its own sums from the sealed runs (red team 3, item 12)
-        missing = _pass_gaps(views, contract, faults, services)
+        # Factory 5, build mode: no planted breaks unless the owner asked, so no harmless change either; a build-mode
+        # result says so on its sealed line, and a harmless change that did run must still have passed
+        need_control = not (latest is not None and latest.get("mode") == "build"
+                            and not any(v["mode"] == "unrelated" for v in views))
+        missing = _pass_gaps(views, contract, faults, services, need_control)
         stale = _stale_gap(round_runs, approvals[-1] if approvals else None, current_hash, current_known)
         if missing:
             notes.append(("adds_up", "The record says this goal passed its check, but its sealed runs do not "
@@ -5082,6 +5165,24 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
                     reasons.append(plain)
         if not reasons:
             reasons.append("Factory did not write down why")
+
+    # Factory 5: a goal Factory does not check itself (check kind owner or explorer). Its result comes only from the
+    # sealed owner_check line `factory checked` writes (owner only), after the piece was built; never from a run.
+    check_kind = check_kind_of(contract)
+    if latest is not None and latest.get("check_kind") in CHECK_KINDS:
+        check_kind = latest["check_kind"]
+    owner_check = None
+    explored = list(explorer_runs or [])
+    if check_kind != "factory":
+        latest_e = to_epoch((latest or {}).get("ts")) if latest else None
+        for line in owner_checks or []:
+            if line.get("check_kind") == check_kind and (latest_e is None or (to_epoch(line.get("ts")) or 0) >= latest_e):
+                owner_check = line
+        if owner_check is not None and (decision_hash_ok(owner_check, approvals, current_hash)):
+            result = "checked"
+        elif result not in ("not_checked",):
+            result = "waiting" if latest is not None else "not_yet"
+        reasons = []
 
     # badges: recorded ones, only when the runs back them; a sandbox badge always
     badges = []
@@ -5148,7 +5249,20 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
     badges.sort(key=lambda b: BADGE_ORDER.index(b["key"]))
 
     # plain words for the result
-    if result == "passed":
+    if result == "checked" and check_kind == "owner":
+        text = "You checked it yourself and wrote down what you saw. Factory did not run a check for this goal."
+    elif result == "checked":
+        text = ("The AI tried it like a person, and you accepted its run. What it found is never a pass on its own; "
+                "your yes is.")
+    elif result == "waiting" and check_kind == "owner":
+        text = "Factory built it but cannot check it itself. Try it, then tell Factory what you saw."
+    elif result == "waiting" and explored:
+        text = "The AI tried it like a person. Read what it found, then accept its run if it is right."
+    elif result == "waiting":
+        text = "The AI will try it like a person once it is built. Then you accept its run."
+    elif result == "not_yet" and check_kind != "factory":
+        text = "Not built yet. %s" % CHECK_HOW[check_kind]
+    elif result == "passed":
         text = "Factory ran the goal's locked check itself, and it reported the expected results in every run."
     elif result == "failed":
         bad = [v for v in views if v["tone"] == "bad"]
@@ -5226,7 +5340,43 @@ def _goal_view(goal, runs, results, approvals, contract, contract_from, piece, w
         "recorded_badges": [item if isinstance(item, str) else str(item) for item in (latest or {}).get("badges") or []],
         "result_raw": latest.get("result") if latest else None,
         "notes": [text for _kind, text in notes],
+        # Factory 5: how this goal is checked, and the label once that happened (never "Factory ran it" for a goal
+        # Factory did not run)
+        "check_kind": check_kind, "check_how": CHECK_HOW[check_kind],
+        # (strict builds show exactly what they showed before Factory 5: no check label on their goals)
+        "check_label": (CHECK_LABELS[check_kind] if (check_kind == "factory" and runs and (latest or {}).get("mode")
+                                                     == "build") or result == "checked" else None),
+        "mode": (latest or {}).get("mode") if (latest or {}).get("mode") in MODES else None,
+        "try_text": _try_text(contract) if check_kind != "factory" else None,
+        "owner_check": ({"note": redact_plain(str(owner_check.get("note") or ""))[:300] or None,
+                         "when": owner_check.get("ts"), "session": owner_check.get("session")}
+                        if owner_check is not None and result == "checked" else None),
+        "explorer_runs": len(explored),
     }
+
+
+def _try_text(contract):
+    """What the owner (or the explorer) does to check a goal, in the contract's own words: action.how, else the
+    first thing that must be seen. None when the contract says neither."""
+    if not isinstance(contract, dict):
+        return None
+    action = contract.get("action") if isinstance(contract.get("action"), dict) else {}
+    how = action.get("how")
+    if isinstance(how, str) and how.strip():
+        return redact_plain(" ".join(how.split()))[:300]
+    must = (contract.get("expect") or {}).get("must") if isinstance(contract.get("expect"), dict) else None
+    if isinstance(must, list) and must and isinstance(must[0], str):
+        return redact_plain(" ".join(must[0].split()))[:300]
+    return None
+
+
+def decision_hash_ok(check_line, approvals, current_hash):
+    """True when an owner check was made for the contract the owner approved and that is in the plan now."""
+    decision = approvals[-1] if approvals else None
+    if decision is None or decision.get("decision") != "approved":
+        return False
+    digest = check_line.get("contract_sha256")
+    return bool(digest) and digest == decision.get("hash") and (current_hash is None or digest == current_hash)
 
 
 def _contract_from_plan_file(path, goal, cache):
@@ -5279,8 +5429,17 @@ def goals_board(build_dir, plan_pieces=None, now_e=None):
                                       "%d lines about goals in the record are not sealed or were changed, so "
                                       "they are not shown"))
     runs, results, approvals, approval_files = {}, {}, {}, {}
+    owner_checks, explored = {}, {}
     for line in trusted:
         kind = line.get("kind")
+        if kind == OWNER_CHECK_KIND and isinstance(line.get("goal"), str):
+            owner_checks.setdefault(line["goal"], []).append(line)
+            continue
+        if kind == "explorer_run" and line.get("result") in ("done", "no_findings"):
+            for goal in line.get("goal_ids") or []:
+                if isinstance(goal, str):
+                    explored.setdefault(goal, []).append(line)
+            continue
         if kind == "contract_run" and isinstance(line.get("goal"), str):
             runs.setdefault(line["goal"], []).append(line)
         elif kind == GOAL_RESULT_KIND and isinstance(line.get("goal"), str):
@@ -5334,7 +5493,8 @@ def goals_board(build_dir, plan_pieces=None, now_e=None):
         piece = latest.get("piece") if latest is not None and isinstance(latest.get("piece"), str) else piece_of.get(goal)
         notes = []
         items.append(_goal_view(goal, runs.get(goal, []), results.get(goal, []), decisions, contract, source,
-                                piece, waiver, build_dir, key, now_e, notes, current_hash, current_known))
+                                piece, waiver, build_dir, key, now_e, notes, current_hash, current_known,
+                                owner_checks.get(goal), explored.get(goal)))
         for kind, _text in notes:
             note_counts[kind] = note_counts.get(kind, set()) | {goal}
     names = {p.get("id"): p.get("name") for p in plan_pieces or [] if isinstance(p, dict)}
@@ -5394,7 +5554,7 @@ def goals_summary(items):
     plain-words check on its own; owner_words is the owner's own reason, shown as given."""
     total = len(items)
     by = {key: [i for i in items if i["result"] == key] for key in
-          ("passed", "failed", "couldnt_tell", "not_checked", "undecided", "not_yet")}
+          ("passed", "failed", "couldnt_tell", "not_checked", "undecided", "not_yet", "waiting", "checked")}
     passed = len(by["passed"])
     if total == 1:
         headline = "%d of 1 goal passed its check." % passed
@@ -5422,6 +5582,18 @@ def goals_summary(items):
         given = [i["waiver"]["reason"] for i in by["not_checked"] if i.get("waiver") and i["waiver"].get("reason")]
         parts.append({"kind": "not_checked", "text": "%d of %d not checked for real, by your choice%s" % (
             count, total, ":" if given else "."), "owner_words": "; ".join(given[:2]) if given else None})
+    # Factory 5: goals checked by the owner or the AI explorer are counted on their own, never as passed checks
+    you = [i for i in by["checked"] if i.get("check_kind") == "owner"]
+    tried = [i for i in by["checked"] if i.get("check_kind") == "explorer"]
+    if you:
+        parts.append({"kind": "you_checked", "text": "%d of %d you checked yourself." % (len(you), total),
+                      "owner_words": None})
+    if tried:
+        parts.append({"kind": "ai_tried", "text": "%d of %d the AI tried like a person, and you accepted." % (
+            len(tried), total), "owner_words": None})
+    if by["waiting"]:
+        parts.append({"kind": "waiting_you", "text": "%d of %d %s for you to try." % (
+            len(by["waiting"]), total, "waits" if len(by["waiting"]) == 1 else "wait"), "owner_words": None})
     waiting = len(by["undecided"]) + len(by["not_yet"])
     if waiting:
         parts.append({"kind": "waiting", "text": "%d of %d not checked yet." % (waiting, total), "owner_words": None})
@@ -5452,7 +5624,8 @@ def goals_summary(items):
         pieces.append(part["text"] + (" " + part["owner_words"].rstrip(".") + "." if part["owner_words"] else ""))
     return {"headline": headline, "parts": parts, "text": " ".join(pieces), "total": total,
             "passed": passed, "failed": len(by["failed"]), "couldnt_tell": len(by["couldnt_tell"]),
-            "not_checked": len(by["not_checked"]), "waiting": waiting}
+            "not_checked": len(by["not_checked"]), "waiting": waiting, "you_checked": len(you),
+            "ai_tried": len(tried), "waiting_you": len(by["waiting"])}
 
 
 def _first_sentence_lower(item):
@@ -5474,8 +5647,10 @@ def _first_sentence_lower(item):
 # board computed, and technical words stay in the technical details (Level 3).
 
 SIMPLE_WORDS = {"works": "Works", "broken": "Broken", "untested": "Not tested yet",
-                "choice": "Not tested, your choice", "person": "Needs a person to check"}
-SIMPLE_ORDER = ("broken", "untested", "choice", "person", "works")
+                "choice": "Not tested, your choice", "person": "Needs a person to check",
+                # Factory 5: the two check kinds Factory does not run itself, and the goals waiting on the owner
+                "try": "Waiting for you to try it", "you": CHECK_LABELS["owner"], "ai": CHECK_LABELS["explorer"]}
+SIMPLE_ORDER = ("broken", "try", "untested", "choice", "person", "ai", "you", "works")
 SIMPLE_BUILD_WORDS = {"working": "Working", "needs": "Needs you", "stuck": "Stuck", "done": "Done",
                       "old": "Old, not finished"}
 PART_WORDS = {"done": "Done", "working": "Working", "stopped": "Stopped", "waiting": "Waits",
@@ -5916,6 +6091,24 @@ def _how_known(item):
     runs = item.get("runs") or []
     real = any(b.get("key") == "real_service" for b in item.get("badges") or [])
     facts = []
+    kind = item.get("check_kind") or "factory"
+    if kind != "factory":
+        # Factory 5: a goal Factory does not check itself. Never "Factory tested this".
+        if kind == "owner":
+            facts.append("Factory cannot check this one itself, so you check it in real life.")
+            if result == "checked":
+                facts.append("You checked it and wrote down what you saw. That note is the only proof here.")
+            else:
+                facts.append("Factory built it. Nothing counts this as working until you say what you saw.")
+        else:
+            facts.append("The AI uses the running app like a person and reports what it finds.")
+            if result == "checked":
+                facts.append("Its run was recorded, and you accepted it. What it found is never a pass on its own.")
+            elif item.get("explorer_runs"):
+                facts.append("Its run was recorded. It counts only once you accept it.")
+            else:
+                facts.append("It has not tried it yet.")
+        return facts
     if result == "not_checked":
         facts.append("Factory did not test this. You chose to skip it for now.")
         facts.append("Factory never counts a skipped thing as working.")
@@ -5983,7 +6176,11 @@ def _agreed_line(item):
 def _goal_item(item, live_pieces):
     result = item["result"]
     name, name_from = _thing_name(item)
-    if result == "passed":
+    if result == "checked":
+        kind = "you" if item.get("check_kind") == "owner" else "ai"
+    elif result == "waiting":
+        kind = "try"
+    elif result == "passed":
         kind = "person" if item.get("review") else "works"
     elif result == "failed":
         kind = "broken"
@@ -6015,6 +6212,17 @@ def _goal_item(item, live_pieces):
             why = "You chose to skip this test. You did not say why."
     elif kind == "person":
         why = "The test passed. A person must still check it (%s)." % REVIEW_WORDS.get(item.get("review"), "a person")
+    elif kind == "try" and item.get("check_kind") == "owner":
+        why = "Factory built this but cannot check it itself. Try it, then tell Factory what you saw."
+    elif kind == "try":
+        why = ("The AI tried it like a person. Read what it found, then accept its run." if item.get("explorer_runs")
+               else "The AI tries it like a person once it is built. Then you accept its run.")
+    elif kind == "you":
+        why = "You checked it yourself. Factory did not run a check for it."
+        owner_words = (item.get("owner_check") or {}).get("note")
+    elif kind == "ai":
+        why = "The AI tried it like a person, and you accepted its run."
+        owner_words = (item.get("owner_check") or {}).get("note")
     live = None
     who = live_pieces.get(item.get("piece")) if kind != "works" else None
     if who:
@@ -6022,7 +6230,43 @@ def _goal_item(item, live_pieces):
     return {"id": item["id"], "kind": kind, "word": SIMPLE_WORDS[kind], "result": result, "name": name,
             "name_from": name_from, "why": why, "owner_words": owner_words, "live": live,
             "facts": _how_known(item), "asked": item.get("claim"), "agreed": _agreed_line(item), "say": say,
-            "piece": item.get("piece")}
+            "piece": item.get("piece"), "check_kind": item.get("check_kind") or "factory",
+            "explorer_runs": item.get("explorer_runs") or 0,
+            "check_label": item.get("check_label"), "try_text": item.get("try_text")}
+
+
+def _simple_meter(meter):
+    """The time and cost box of the first screen (Factory 5), or None before any agent ran."""
+    if not isinstance(meter, dict) or not (meter.get("agent_calls") or meter.get("service_calls")):
+        return None
+    return {"title": "Time and cost", "lines": list(meter.get("plain_lines") or []),
+            "roles": [r.get("plain") for r in meter.get("roles") or [] if r.get("plain")]}
+
+
+def closed_gaps_any(gaps):
+    return any(gaps)
+
+
+def _try_actions(items):
+    """One step per goal that waits for the owner (Factory 5): try it yourself, or read what the AI found, then
+    record it with `factory checked`, which only the owner can run."""
+    out = []
+    for item in items:
+        if item.get("kind") != "try":
+            continue
+        owner = item.get("check_kind") == "owner"
+        if not owner and not item.get("explorer_runs"):
+            continue  # the AI has not tried it yet: Factory's turn, not the owner's
+        name = _in_sentence(item["name"])
+        title = ("Try it: %s. Then tell Factory what you saw." % name if owner else
+                 "Read what the AI found when it tried %s. Then accept its run if it is right." % name)
+        step = {"title": title, "commands": [
+            {"label": "Then run this in your own terminal:" if owner else "To accept it, run this in your own terminal:",
+             "text": 'factory checked %s --note "%s"' % (item["id"], "What I saw" if owner else "What I read")}]}
+        if item.get("try_text"):
+            step["how"] = item["try_text"]
+        out.append(step)
+    return out
 
 
 def _plural_things(count):
@@ -6051,6 +6295,15 @@ def _goal_answer(items):
     if by["person"]:
         tail.append({"text": "1 needs a person to check." if by["person"] == 1 else
                      "%d need a person to check." % by["person"], "tone": "person"})
+    if by["try"]:
+        tail.append({"text": "1 waits for you to try it." if by["try"] == 1 else
+                     "%d wait for you to try them." % by["try"], "tone": "untested"})
+    if by["you"]:
+        tail.append({"text": "1 you checked yourself." if by["you"] == 1 else
+                     "%d you checked yourself." % by["you"], "tone": ""})
+    if by["ai"]:
+        tail.append({"text": "1 the AI tried like a person." if by["ai"] == 1 else
+                     "%d the AI tried like a person." % by["ai"], "tone": ""})
     for index, part in enumerate(tail):
         part["text"] = (" " if index else "") + part["text"]
         part["break"] = index == 0
@@ -6060,7 +6313,8 @@ def _goal_answer(items):
     said = []
     for count, one, many in ((by["broken"], "%s is broken.", "%s are broken."),
                              (untested, "%s is not tested.", "%s are not tested."),
-                             (by["person"], "%s needs a person to check.", "%s need a person to check.")):
+                             (by["person"], "%s needs a person to check.", "%s need a person to check."),
+                             (by["try"], "%s waits for you to try it.", "%s wait for you to try them.")):
         if count:
             subject = _plural_things(count) if not said else str(count)
             said.append((one if count == 1 else many) % subject)
@@ -6681,6 +6935,11 @@ def simple_board(board_out, build_dir, spans, states, now_e, era=ERA_CURRENT, ol
                 actions = extra + [a for a in actions if a.get("say") != "Close the build."]
             else:
                 actions = actions + extra
+    tries = _try_actions(items) if goal_items and not closed_gaps_any(gaps) else []
+    if tries:
+        # Factory 5: a goal only the owner (or the owner's yes to the AI's run) can settle is the owner's next step,
+        # also while Factory builds the next part
+        actions = tries + [a for a in actions if a.get("say") != "Close the build."]
     rows = _activity_rows(spans, states, plan_out, goal_items, names, steps, refusals, now_e)
     if older:
         missing = OLDER_ACTIVITY
@@ -6702,6 +6961,7 @@ def simple_board(board_out, build_dir, spans, states, now_e, era=ERA_CURRENT, ol
                   "missing": None if asked is not None else (ASKED_DOUBT if in_doubt else ASKED_MISSING)},
         "answer": answer, "list": listing, "looks": looks,
         "next": {"title": NEXT_TITLE, "actions": actions[:2], "later": later, "text": busy},
+        "meter": _simple_meter(board_out.get("meter")),
         "now": _now_panel(board_out, spans, states, names, steps, now_e, in_doubt),
         "stuck": stuck, "safety": {"text": SAFETY_OLDER, "tone": "none"} if older else _safety(goals),
         "activity": {"rows": rows, "missing": missing, "steps_recorded": bool(steps), "in_doubt": in_doubt,
@@ -7007,11 +7267,11 @@ def board(build_dir, now_value=None, cfg=None):
                          running_any=running_any, quiet_s=timers["quiet_s"], stale=work_stale)
     # The top card never says "nothing needs you" while a goal failed, could not be judged, or was never
     # checked: the pieces may be done, but the work is not shown to do what its contracts ask.
-    unsettled = [g for g in goals["items"] if g.get("result") in ("failed", "couldnt_tell", "not_yet")]
+    unsettled = [g for g in goals["items"] if g.get("result") in ("failed", "couldnt_tell", "not_yet", "waiting")]
     if unsettled and isinstance(owner, dict) and owner.get("calm") is not None:
         parts = []
         for key, word in (("failed", "failed"), ("couldnt_tell", "couldn't tell"),
-                          ("not_yet", "not checked yet")):
+                          ("not_yet", "not checked yet"), ("waiting", "waiting for you to try")):
             n = sum(1 for g in unsettled if g.get("result") == key)
             if n:
                 parts.append("%d %s" % (n, word))
@@ -7062,6 +7322,7 @@ def board(build_dir, now_value=None, cfg=None):
         "deviations": _deviation_counts(build_dir),
         "goals": goals,
         "explorer_findings": _explorer_board(build_dir),
+        "meter": build_meter(spans, build_dir, elapsed_total),
         "generated": now_text,
         "record": {"era": era, "label": OLDER_LABEL if era == ERA_OLDER else None,
                    "note": OLDER_NOTE if era == ERA_OLDER else None},
@@ -7073,6 +7334,111 @@ def board(build_dir, now_value=None, cfg=None):
     out["simple"] = simple_board(out, build_dir, spans, states, now_e, era=era,
                                  old_s=old_after_s(cfg, factory_home))
     return out
+
+
+METER_NOT_READABLE = "not readable"
+
+
+def _token_pair(value):
+    """(in, out) from a call's recorded tokens, or None when they were not readable."""
+    if not isinstance(value, dict):
+        return None
+    got_in, got_out = value.get("in"), value.get("out")
+    if all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in (got_in, got_out)):
+        return got_in, got_out
+    return None
+
+
+def _service_calls(build_dir):
+    """{service: real calls the gateway forwarded} from the gateway's own record files of this build."""
+    out = {}
+    folder = Path(build_dir) / "gateway"
+    try:
+        files = sorted(folder.glob("*.jsonl")) if folder.is_dir() else []
+    except OSError:
+        files = []
+    for path in files:
+        for line in read_jsonl_tail(path):
+            if line.get("kind") == "gateway_call" and line.get("upstream_called") and isinstance(line.get("service"), str):
+                out[line["service"]] = out.get(line["service"], 0) + 1
+    return out
+
+
+def build_meter(spans, build_dir, elapsed_s):
+    """Time and cost so far (Factory 5): the build's elapsed time, the agent calls, the tokens in and out per role
+    where the runner reported them (Claude's stream-json and Codex's usage events; agents.py records them on the
+    call's closing line), and the real calls to outside services the gateway recorded. A number Factory could not
+    read is said to be not readable, never guessed. Never raises."""
+    try:
+        roles, order = {}, []
+        for span in spans:
+            if span.get("kind") != "agent_call":
+                continue
+            role = span.get("actor") if isinstance(span.get("actor"), str) and span.get("actor") else "unknown"
+            if role not in roles:
+                roles[role] = {"role": role, "role_label": role_label(role), "calls": 0, "tokens_in": 0,
+                               "tokens_out": 0, "readable": 0, "not_readable": 0, "running": 0}
+                order.append(role)
+            entry = roles[role]
+            entry["calls"] += 1
+            pair = _token_pair(span.get("tokens"))
+            if pair is not None:
+                entry["tokens_in"] += pair[0]
+                entry["tokens_out"] += pair[1]
+                entry["readable"] += 1
+            elif span.get("status") == "running":
+                entry["running"] += 1
+            else:
+                entry["not_readable"] += 1
+        rows = []
+        for role in order:
+            entry = roles[role]
+            if entry["readable"] and not entry["not_readable"]:
+                text = "%s in, %s out" % (format(entry["tokens_in"], ","), format(entry["tokens_out"], ","))
+            elif entry["readable"]:
+                text = "%s in, %s out from %d of %d calls; %s for the rest" % (
+                    format(entry["tokens_in"], ","), format(entry["tokens_out"], ","), entry["readable"],
+                    entry["calls"], METER_NOT_READABLE)
+            elif entry["running"] and not entry["not_readable"]:
+                text = "still running"
+            else:
+                text = METER_NOT_READABLE
+            entry["tokens_text"] = text
+            rows.append(entry)
+        services = _service_calls(build_dir)
+        calls = sum(r["calls"] for r in rows)
+        readable = [r for r in rows if r["readable"]]
+        total_in = sum(r["tokens_in"] for r in readable)
+        total_out = sum(r["tokens_out"] for r in readable)
+        lines = ["Time so far: %s." % (words_for_duration(elapsed_s) if elapsed_s is not None else "not recorded"),
+                 "Agent calls: %d." % calls]
+        if readable:
+            lines.append("Tokens read from the agents: %s in, %s out%s." % (
+                format(total_in, ","), format(total_out, ","),
+                "" if all(not r["not_readable"] for r in rows) else "; some calls were not readable"))
+        elif calls:
+            lines.append("Tokens: %s." % METER_NOT_READABLE)
+        lines.append("Calls to outside services: %s." % (
+            ", ".join("%s %d" % (name, count) for name, count in sorted(services.items())) if services else "none"))
+        # the same in the owner's words for the dashboard (tokens are "pieces of text")
+        plain_lines = [lines[0], lines[1]]
+        if readable:
+            plain_lines.append("AI usage so far: %s pieces of text in, %s out%s." % (
+                format(total_in, ","), format(total_out, ","),
+                "" if all(not r["not_readable"] for r in rows) else "; some calls were not readable"))
+        elif calls:
+            plain_lines.append("AI usage: %s." % METER_NOT_READABLE)
+        plain_lines.append(lines[-1])
+        for row in rows:
+            row["plain"] = "The %s: %d call%s, %s." % (
+                row["role_label"].lower(), row["calls"], "" if row["calls"] == 1 else "s",
+                row["tokens_text"].replace(" in,", " pieces of text in,", 1) if row["readable"] else row["tokens_text"])
+        return {"elapsed_s": elapsed_s, "agent_calls": calls, "roles": rows, "tokens_in": total_in if readable else None,
+                "tokens_out": total_out if readable else None, "service_calls": services, "lines": lines,
+                "plain_lines": plain_lines}
+    except Exception:
+        return {"elapsed_s": elapsed_s, "agent_calls": None, "roles": [], "tokens_in": None, "tokens_out": None,
+                "service_calls": {}, "lines": ["Time and cost: %s." % METER_NOT_READABLE]}
 
 
 def _explorer_board(build_dir):

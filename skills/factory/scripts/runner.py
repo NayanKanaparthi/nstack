@@ -2058,11 +2058,18 @@ class _Run(object):
         return outcome, reason
 
     def execute(self, candidate, mutation, infra_check):
-        from contracts import check_one, lock_problems
-        problems = check_one(self.contract) if isinstance(self.contract, dict) else ["the contract is not an object"]
+        from contracts import check_one, lock_needed, lock_problems
+        # Factory 5: a build-mode project (settings "mode": "build") needs only the essentials of a contract, and
+        # locks the check's folder only when the contract names one
+        mode = lib.factory_mode(self.settings)
+        problems = check_one(self.contract, mode) if isinstance(self.contract, dict) else ["the contract is not an object"]
         if problems:
             raise RunProblem("the contract is not whole: %s" % " | ".join(problems))
-        problems = lock_problems(self.contract)  # red team 7, H1: every check names its folder and runs inside it
+        if lib.check_kind_of(self.contract) != "factory":
+            raise RunProblem("this goal is checked by %s, so Factory does not run a check for it" % (
+                "the owner" if lib.check_kind_of(self.contract) == "owner" else "the AI explorer and the owner"))
+        # red team 7, H1: every check names its folder and runs inside it
+        problems = lock_problems(self.contract) if lock_needed(self.contract, mode) else []
         if problems:
             raise RunProblem("Factory cannot lock what judges the goal: %s" % " | ".join(problems))
         if self.mode not in MODES:
